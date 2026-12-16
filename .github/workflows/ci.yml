@@ -11,12 +11,17 @@ jobs:
         with:
           dotnet-version: '10.0.x'
       - run: dotnet build src/MediCareAI.Api -c Release
-      - name: API smoke tests and restart persistence
+      - name: Install MQTT test client
+        run: |
+          python3 -m venv /tmp/medicare-mqtt-venv
+          /tmp/medicare-mqtt-venv/bin/pip install paho-mqtt==2.1.0
+      - name: API and MQTT smoke tests and restart persistence
         shell: bash
         run: |
           set -euo pipefail
           temp=$(mktemp -d)
           export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
+          export MEDICARE_MQTT_ENABLED=true
           export MEDICARE_DB_PATH="$temp/medicare.db"
           trap 'if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi; cat "$temp/server.log"; rm -rf "$temp"' EXIT
           start() {
@@ -30,6 +35,7 @@ jobs:
           }
           start
           pwsh -NoProfile -File scripts/smoke.ps1 -StateFile "$temp/state.json"
+          /tmp/medicare-mqtt-venv/bin/python scripts/mqtt_smoke.py
           kill "$pid"
           wait "$pid" || true
           pid=

@@ -1,4 +1,4 @@
-# MediCareAI — Backend 0.2.0
+# MediCareAI — Backend 0.3.0
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
@@ -50,3 +50,13 @@ pwsh -NoProfile -File scripts/smoke.ps1
 - الذكاء الاصطناعي والمحادثة العربية دون تشخيص نهائي أو وصف أدوية.
 
 GitHub لحفظ الشفرة والاختبارات، وليس لتشغيل خادم ASP.NET دائمًا.
+
+## MQTT simulation ingress (opt-in)
+
+Set `MEDICARE_MQTT_ENABLED=true` before starting the backend. Broker listens only on IPv4/IPv6 loopback, TCP port 1883. No TLS yet: do not expose via port forwarding, proxy or LAN. HTTP and MQTT share the same device registry, validation and SQLite store. Register each simulated device via HTTP first. MQTT client ID and username must both equal the registered deviceId, password is its device key. Use a clean session.
+
+Topic: `medicare/v1/simulation/devices/{deviceId}/readings`. Payload: same JSON as HTTP (deviceId must match). Retain=false, QoS 0 or 1. Subscriptions and other topics are denied; server-to-device commands are deferred. A revoked key is checked on every ingestion even for an already-connected client. No raw patient data or actual sensors in this stage. Retransmissions may create duplicates; an MQTT acknowledgment alone is not a durable application receipt, especially on MQTT 3.1.1. Verify persistence through the HTTP history API. No device audio is transported through this telemetry topic.
+
+MQTT regression test: install paho-mqtt==2.1.0 in a Python virtual environment, set MEDICARE_ADMIN_KEY to the same value as the running server, then execute `python scripts/mqtt_smoke.py` with a fresh test database. GitHub Actions runs these tests automatically.
+
+Reference: https://github.com/dotnet/MQTTnet/tree/master/Samples/Server and https://www.nuget.org/packages/MQTTnet.Server/5.2.0.1603.
