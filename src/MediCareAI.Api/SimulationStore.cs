@@ -65,6 +65,12 @@ public sealed class SimulationStore
         while (reader.Read()) result.Add(new DeviceInfo(reader.GetString(0), reader.GetInt64(1) == 1));
         return result;
     }
+    public bool Authenticate(string id, byte[] hash)
+    {
+        using var connection = Open();
+        using var cmd = Command(connection, "SELECT key_hash FROM devices WHERE id=$id AND active=1;", ("$id", id));
+        return cmd.ExecuteScalar() is byte[] stored && CryptographicOperations.FixedTimeEquals(stored, hash);
+    }
     public bool Exists(string id)
     {
         using var connection = Open();

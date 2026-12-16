@@ -11,6 +11,12 @@ var adminHash = KeyHash(adminKey);
 var dbPath = builder.Configuration["MEDICARE_DB_PATH"] ?? Path.Combine(builder.Environment.ContentRootPath, "data", "medicare.db");
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 16384);
 var store = new SimulationStore(dbPath);
+var mqttEnabled = builder.Configuration.GetValue<bool>("MEDICARE_MQTT_ENABLED");
+if (mqttEnabled)
+{
+    builder.Services.AddSingleton(store);
+    builder.Services.AddHostedService<LocalMqttBroker>();
+}
 var app = builder.Build();
 app.Use(async (context, next) =>
 {
@@ -23,10 +29,10 @@ app.Use(async (context, next) =>
     context.Response.Headers.CacheControl = "no-store";
     await next(context);
 });
-app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.2.0" }));
+app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.3.0" }));
 var api = app.MapGroup("/api/v1");
 api.MapGet("/capabilities", () => Results.Ok(new {
-    mode = "simulation", realPatientData = false, mqtt = false, persistence = true,
+    mode = "simulation", realPatientData = false, mqtt = mqttEnabled, mqttMode = mqttEnabled ? "local-simulation-ingress" : "disabled", persistence = true,
     deviceAuthentication = true, ai = false, voice = false,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
 }));
@@ -56,16 +62,7 @@ api.MapPost("/simulation/readings", (HttpContext context, ReadingInput input) =>
     var key = Header(context, "X-Device-Key");
     if (!ValidId(input.DeviceId) || key is null)
         return Results.Unauthorized();
-    var errors = new Dictionary<string, string[]>();
-    // Input sanity limits, NOT clinical thresholds.
-    if (input.TemperatureC is not null && (input.TemperatureC < 0 || input.TemperatureC > 60))
-        errors["temperatureC"] = ["Expected 0–60 Celsius or null."];
-    if (input.HeartRateBpm is not null && (input.HeartRateBpm < 0 || input.HeartRateBpm > 300))
-        errors["heartRateBpm"] = ["Expected 0–300 or null."];
-    if (input.Spo2Percent is not null && (input.Spo2Percent < 0 || input.Spo2Percent > 100))
-        errors["spo2Percent"] = ["Expected 0–100 or null."];
-    if (input.TemperatureC is null && input.HeartRateBpm is null && input.Spo2Percent is null && input.ObjectDetected is null)
-        errors["measurements"] = ["Provide at least one measurement or objectDetected."];
+    var errors = ReadingValidation.Validate(input);
     var reading = new Reading(Guid.NewGuid(), input.DeviceId!, DateTimeOffset.UtcNow,
         input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation");
     var result = store.TryIngest(reading, KeyHash(key), errors.Count == 0);
