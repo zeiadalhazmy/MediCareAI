@@ -1,0 +1,10 @@
+**/bin/
+**/obj/
+.vs/
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.pfx
+appsettings.Local.json
