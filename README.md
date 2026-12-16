@@ -1,4 +1,4 @@
-# MediCareAI — Backend 0.3.0
+# MediCareAI — Backend 0.4.0
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
@@ -60,3 +60,16 @@ Topic: `medicare/v1/simulation/devices/{deviceId}/readings`. Payload: same JSON 
 MQTT regression test: install paho-mqtt==2.1.0 in a Python virtual environment, set MEDICARE_ADMIN_KEY to the same value as the running server, then execute `python scripts/mqtt_smoke.py` with a fresh test database. GitHub Actions runs these tests automatically.
 
 Reference: https://github.com/dotnet/MQTTnet/tree/master/Samples/Server and https://www.nuget.org/packages/MQTTnet.Server/5.2.0.1603.
+
+## Examination sessions (simulation only)
+
+Admin endpoints (X-Admin-Key):
+- POST /api/v1/simulation/sessions {"deviceId":"registered-device"} starts an exam.
+- GET /api/v1/simulation/sessions?deviceId=registered-device lists sessions (filter optional).
+- GET /api/v1/simulation/sessions/{id} returns session metadata and its readings in arrival order.
+- POST /api/v1/simulation/sessions/{id}/finish completes an exam.
+- POST /api/v1/simulation/sessions/{id}/cancel cancels an exam.
+
+One active session per active device; a device revocation cancels its active session atomically. Session ID is a server-generated GUID. Add "sessionId":"<guid>" to a reading over either HTTP or MQTT; it must reference an active session owned by the authenticated device. Unscoped telemetry remains supported and never attaches automatically. Late, cross-device and closed-session readings are rejected. Repeating the same end action is idempotent; contradictory outcomes return 409. Session readings are archived independently of the rolling 100-reading device history. A session is limited to 1000 readings and the database to 100 sessions; new writes are rejected when full, never silently trimmed. These are development-only limits; there is no purge UI or session expiry yet. A session can survive restart and be explicitly finished/cancelled. The results are raw simulation measurements, not a diagnosis. This additive schema preserves prior simulation records.
+
+Session API regression tests: python3 scripts/session_smoke.py <state-file> then --restart after restarting with the same database.

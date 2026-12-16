@@ -36,8 +36,10 @@ jobs:
           start
           pwsh -NoProfile -File scripts/smoke.ps1 -StateFile "$temp/state.json"
           /tmp/medicare-mqtt-venv/bin/python scripts/mqtt_smoke.py
+          python3 scripts/session_smoke.py "$temp/session-state.json"
           kill "$pid"
           wait "$pid" || true
           pid=
           start
           pwsh -NoProfile -File scripts/smoke.ps1 -StateFile "$temp/state.json" -VerifyRestart
+          python3 scripts/session_smoke.py "$temp/session-state.json" --restart

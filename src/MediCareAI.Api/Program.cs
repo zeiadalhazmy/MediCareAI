@@ -29,11 +29,11 @@ app.Use(async (context, next) =>
     context.Response.Headers.CacheControl = "no-store";
     await next(context);
 });
-app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.3.0" }));
+app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.4.0" }));
 var api = app.MapGroup("/api/v1");
 api.MapGet("/capabilities", () => Results.Ok(new {
     mode = "simulation", realPatientData = false, mqtt = mqttEnabled, mqttMode = mqttEnabled ? "local-simulation-ingress" : "disabled", persistence = true,
-    deviceAuthentication = true, ai = false, voice = false,
+    deviceAuthentication = true, examSessions = true, ai = false, voice = false,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
 }));
 var admin = api.MapGroup("");
@@ -64,10 +64,11 @@ api.MapPost("/simulation/readings", (HttpContext context, ReadingInput input) =>
         return Results.Unauthorized();
     var errors = ReadingValidation.Validate(input);
     var reading = new Reading(Guid.NewGuid(), input.DeviceId!, DateTimeOffset.UtcNow,
-        input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation");
+        input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation", input.SessionId);
     var result = store.TryIngest(reading, KeyHash(key), errors.Count == 0);
     if (result == IngestResult.Unauthorized) return Results.Unauthorized();
     if (result == IngestResult.Invalid) return Results.ValidationProblem(errors);
+    if (result == IngestResult.SessionConflict) return Results.Conflict(new { error = "Session unavailable, belongs to another device, closed or full." });
     return Results.Ok(reading);
 });
 admin.MapGet("/simulation/readings/{deviceId}/latest", (string deviceId) =>
@@ -81,7 +82,36 @@ admin.MapGet("/simulation/readings/{deviceId}/history", (string deviceId, int? l
     if (!store.Exists(deviceId)) return Results.NotFound();
     return Results.Ok(store.Readings(deviceId, limit ?? 20));
 });
+admin.MapPost("/simulation/sessions", (SessionStart input) =>
+{
+    if (!ValidId(input.DeviceId))
+        return Results.ValidationProblem(new Dictionary<string, string[]> { ["deviceId"] = ["Invalid device ID."] });
+    var result = store.StartSession(input.DeviceId!);
+    return result.Status switch
+    {
+        SessionChange.NotFound => Results.NotFound(),
+        SessionChange.Conflict => Results.Conflict(new { error = "Device inactive, already examining, or simulation session limit reached." }),
+        _ => Results.Created("/api/v1/simulation/sessions/" + result.Session!.Id, result.Session)
+    };
+});
+admin.MapGet("/simulation/sessions/{id:guid}", (Guid id) =>
+{
+    var result = store.SessionDetails(id);
+    return result is null ? Results.NotFound() : Results.Ok(result);
+});
+admin.MapGet("/simulation/sessions", (string? deviceId) => Results.Ok(store.Sessions(deviceId)));
+admin.MapPost("/simulation/sessions/{id:guid}/finish", (Guid id) =>
+    SessionResponse(store.EndSession(id, "completed")));
+admin.MapPost("/simulation/sessions/{id:guid}/cancel", (Guid id) =>
+    SessionResponse(store.EndSession(id, "cancelled")));
 app.Run();
+
+static IResult SessionResponse((SessionChange Status, ExamSession? Session) result) => result.Status switch
+{
+    SessionChange.NotFound => Results.NotFound(),
+    SessionChange.Conflict => Results.Conflict(new { error = "Session already closed with a different outcome." }),
+    _ => Results.Ok(result.Session)
+};
 
 static bool ValidId(string? id) => id is not null && Regex.IsMatch(id, @"\A[A-Za-z0-9_-]{1,64}\z");
 static byte[] KeyHash(string key) => SHA256.HashData(Encoding.UTF8.GetBytes(key));
@@ -91,6 +121,6 @@ static string? Header(HttpContext context, string name) =>
 public sealed record DeviceRegistration(string? DeviceId);
 public sealed record DeviceInfo(string DeviceId, bool Active);
 public sealed record ReadingInput(string? DeviceId, decimal? TemperatureC, int? HeartRateBpm,
-    decimal? Spo2Percent, bool? ObjectDetected);
+    decimal? Spo2Percent, bool? ObjectDetected, Guid? SessionId = null);
 public sealed record Reading(Guid Id, string DeviceId, DateTimeOffset ReceivedAtUtc,
-    decimal? TemperatureC, int? HeartRateBpm, decimal? Spo2Percent, bool? ObjectDetected, string Source);
+    decimal? TemperatureC, int? HeartRateBpm, decimal? Spo2Percent, bool? ObjectDetected, string Source, Guid? SessionId = null);

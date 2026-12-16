@@ -68,7 +68,7 @@ public sealed class LocalMqttBroker(SimulationStore store) : IHostedService
             if (input is null || input.DeviceId != e.ClientId)
                 return Task.CompletedTask;
             var reading = new Reading(Guid.NewGuid(), e.ClientId, DateTimeOffset.UtcNow,
-                input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation");
+                input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation", input.SessionId);
             var result = store.TryIngest(reading, hash, ReadingValidation.Validate(input).Count == 0);
             e.Response.ReasonCode = result switch
             {

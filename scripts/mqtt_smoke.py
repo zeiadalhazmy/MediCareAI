@@ -80,9 +80,14 @@ try:
     client.on_subscribe = on_subscribe
     assert client.subscribe("#", qos=1)[0] == mqtt.MQTT_ERR_SUCCESS
     assert event.wait(8) and reasons and all(r.is_failure for r in reasons)
+    session = api("/simulation/sessions", {"deviceId": a})["id"]
+    publish(client, topic(a), {**data, "sessionId": session})
+    assert len(api(f"/simulation/sessions/{session}")["readings"]) == 1
+    api(f"/simulation/sessions/{session}/finish", {})
+    publish(client, topic(a), {**data, "sessionId": session}, False)
     api(f"/devices/{a}/revoke", {})
     publish(client, topic(a), data, False)
-    assert len(history(a)) == 1
+    assert len(history(a)) == 2
 finally:
     client.disconnect()
     client.loop_stop()

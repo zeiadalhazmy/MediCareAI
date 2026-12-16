@@ -2,9 +2,9 @@ using Microsoft.Data.Sqlite;
 using System.Security.Cryptography;
 using System.Text.Json;
 
-public enum IngestResult { Accepted, Unauthorized, Invalid }
+public enum IngestResult { Accepted, Unauthorized, Invalid, SessionConflict }
 
-public sealed class SimulationStore
+public sealed partial class SimulationStore
 {
     private readonly string _connectionString;
     private readonly object _gate = new();
@@ -29,6 +29,7 @@ public sealed class SimulationStore
             CREATE INDEX IF NOT EXISTS ix_readings_device_seq ON readings(device_id, seq DESC);
             """;
         cmd.ExecuteNonQuery();
+        InitializeSessions(connection);
     }
     private SqliteConnection Open()
     {
@@ -82,8 +83,16 @@ public sealed class SimulationStore
         lock (_gate)
         {
             using var connection = Open();
+            using var tx = connection.BeginTransaction();
             using var cmd = Command(connection, "UPDATE devices SET active=0 WHERE id=$id;", ("$id", id));
-            return cmd.ExecuteNonQuery() == 1;
+            cmd.Transaction = tx;
+            if (cmd.ExecuteNonQuery() != 1) return false;
+            using var cancel = Command(connection, "UPDATE exam_sessions SET status='cancelled', ended_utc=$now WHERE device_id=$id AND status='active';",
+                ("$id", id), ("$now", DateTimeOffset.UtcNow.ToString("O")));
+            cancel.Transaction = tx;
+            cancel.ExecuteNonQuery();
+            tx.Commit();
+            return true;
         }
     }
     public IngestResult TryIngest(Reading reading, byte[] hash, bool valid)
@@ -99,6 +108,8 @@ public sealed class SimulationStore
                     return IngestResult.Unauthorized;
             }
             if (!valid) return IngestResult.Invalid;
+            if (reading.SessionId is not null && !AppendSessionReading(connection, tx, reading))
+                return IngestResult.SessionConflict;
             using (var insert = Command(connection, "INSERT INTO readings(device_id,payload) VALUES($id,$payload);",
                 ("$id", reading.DeviceId), ("$payload", JsonSerializer.Serialize(reading))))
             {
