@@ -8,8 +8,10 @@ public sealed partial class SimulationStore
 {
     private readonly string _connectionString;
     private readonly object _gate = new();
-    public SimulationStore(string path)
+    private readonly RealtimeEventBus? _events;
+    public SimulationStore(string path, RealtimeEventBus? events = null)
     {
+        _events = events;
         var fullPath = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
         _connectionString = new SqliteConnectionStringBuilder { DataSource = fullPath, ForeignKeys = true }.ToString();
@@ -54,7 +56,9 @@ public sealed partial class SimulationStore
                 SELECT $id,$hash,1 WHERE (SELECT COUNT(*) FROM devices) < 32
                 ON CONFLICT(id) DO NOTHING;
                 """, ("$id", id), ("$hash", hash));
-            return cmd.ExecuteNonQuery() == 1;
+            if (cmd.ExecuteNonQuery() != 1) return false;
+            _events?.PublishDevice(new DeviceInfo(id, true));
+            return true;
         }
     }
     public IReadOnlyList<DeviceInfo> Devices()
@@ -84,14 +88,20 @@ public sealed partial class SimulationStore
         {
             using var connection = Open();
             using var tx = connection.BeginTransaction();
-            using var cmd = Command(connection, "UPDATE devices SET active=0 WHERE id=$id;", ("$id", id));
+            using (var check = Command(connection, "SELECT active FROM devices WHERE id=$id;", ("$id", id)))
+            {
+                check.Transaction = tx;
+                var active = check.ExecuteScalar();
+                if (active is null) return false;
+                if (Convert.ToInt64(active) == 0) return true;
+            }
+            using var cmd = Command(connection, "UPDATE devices SET active=0 WHERE id=$id AND active=1;", ("$id", id));
             cmd.Transaction = tx;
-            if (cmd.ExecuteNonQuery() != 1) return false;
-            using var cancel = Command(connection, "UPDATE exam_sessions SET status='cancelled', ended_utc=$now WHERE device_id=$id AND status='active';",
-                ("$id", id), ("$now", DateTimeOffset.UtcNow.ToString("O")));
-            cancel.Transaction = tx;
-            cancel.ExecuteNonQuery();
+            if (cmd.ExecuteNonQuery() != 1) return true;
+            var cancelled = CancelActiveSession(connection, tx, id);
             tx.Commit();
+            _events?.PublishDevice(new DeviceInfo(id, false));
+            if (cancelled is not null) _events?.PublishSession(cancelled);
             return true;
         }
     }
@@ -125,6 +135,7 @@ public sealed partial class SimulationStore
                 trim.ExecuteNonQuery();
             }
             tx.Commit();
+            _events?.PublishReading(reading);
             return IngestResult.Accepted;
         }
     }

@@ -1,4 +1,4 @@
-# MediCareAI — Backend 0.4.0
+# MediCareAI — Backend 0.5.0
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
@@ -44,7 +44,7 @@ pwsh -NoProfile -File scripts/smoke.ps1
 
 ## المراحل القادمة
 
-- HTTPS ومصادقة الشبكة، MQTT وSignalR وإدارة جلسات الفحص.
+- HTTPS ومصادقة الشبكة، المساعد الذكي، واجهة الويب العربية، وتأمين ربط ESP32.
 - اختبار MLX90614 وMAX301xx وHW-511 والتحقق من جودة القياس.
 - الصوت عبر ESP32 الثانية والميكروفون والسماعتين بعد تحديد دائرة التشغيل.
 - الذكاء الاصطناعي والمحادثة العربية دون تشخيص نهائي أو وصف أدوية.
@@ -73,3 +73,16 @@ Admin endpoints (X-Admin-Key):
 One active session per active device; a device revocation cancels its active session atomically. Session ID is a server-generated GUID. Add "sessionId":"<guid>" to a reading over either HTTP or MQTT; it must reference an active session owned by the authenticated device. Unscoped telemetry remains supported and never attaches automatically. Late, cross-device and closed-session readings are rejected. Repeating the same end action is idempotent; contradictory outcomes return 409. Session readings are archived independently of the rolling 100-reading device history. A session is limited to 1000 readings and the database to 100 sessions; new writes are rejected when full, never silently trimmed. These are development-only limits; there is no purge UI or session expiry yet. A session can survive restart and be explicitly finished/cancelled. The results are raw simulation measurements, not a diagnosis. This additive schema preserves prior simulation records.
 
 Session API regression tests: python3 scripts/session_smoke.py <state-file> then --restart after restarting with the same database.
+
+## Realtime SignalR simulation hub
+
+Endpoint: `/hubs/simulation` (loopback only, SignalR JSON Hub Protocol v1). Both `/hubs/simulation/negotiate` and WebSocket connections require the `X-Admin-Key` HTTP header; device keys, missing/invalid headers, and query-string secrets are rejected with HTTP 401. Never embed long-lived admin keys in browser JavaScript or URLs.
+
+Events broadcast strictly after SQLite commit (no secrets, hashes, or AI context):
+- `ReadingReceived`: full `Reading` payload for accepted HTTP and MQTT readings.
+- `SessionChanged`: full `ExamSession` payload (`id`, `deviceId`, `status`, `startedAtUtc`, `endedAtUtc`, `source`) on start, finish, cancel, and revocation-triggered cancellation. Repeated identical end actions remain idempotent without re-emitting.
+- `DeviceChanged`: `DeviceInfo` (`deviceId`, `active`) on registration and actual revocation (`active: true -> false`). Repeated revoke keeps HTTP 204 without re-emitting. Note: `active` reflects registration status only, not online/offline presence; heartbeat/lastSeen is deferred.
+
+Delivery is best-effort and non-durable via a bounded in-memory channel (capacity 256, `DropOldest` when full) processed by a background broadcaster so SQLite writes never block on slow or disconnected SignalR clients. After any disconnect or reconnect, resynchronize devices, active sessions, and readings via the REST API.
+
+Realtime regression test: install `paho-mqtt==2.1.0` and `websockets==15.0.1` in a Python virtual environment, set `MEDICARE_ADMIN_KEY` to the running server's key (with `MEDICARE_MQTT_ENABLED=true`), and run `python scripts/realtime_smoke.py` against a fresh test database. GitHub Actions runs all HTTP, MQTT, session, realtime, and restart persistence tests automatically.
