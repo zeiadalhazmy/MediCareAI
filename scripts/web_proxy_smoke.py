@@ -164,11 +164,11 @@ def main():
     # 6. Verify authorized same-origin REST & SignalR WebSocket flow works without client holding X-Admin-Key.
     _, raw_health = fetch(f"{WEB_ROOT}/health", expected=200)
     health = json.loads(raw_health)
-    assert health["status"] == "ready" and health["version"] == "0.7.0", health
+    assert health["status"] == "ready" and health["version"] == "0.8.0", health
 
     _, raw_caps = fetch(f"{WEB_ROOT}/api/v1/capabilities", expected=200)
     caps = json.loads(raw_caps)
-    assert caps["realtime"] is True and caps["ai"] is True, caps
+    assert caps["realtime"] is True and caps["ai"] is True and caps["voice"] is False and caps["voiceMode"] == "browser-client-optional", caps
 
     _, raw_neg = fetch(
         f"{WEB_ROOT}/hubs/simulation/negotiate?negotiateVersion=1",

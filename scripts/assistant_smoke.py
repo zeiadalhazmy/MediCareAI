@@ -72,7 +72,7 @@ def run_restart_check():
 def run_provider_unavailable_check():
     state = json.loads(statefile.read_text(encoding="utf-8"))
     health = req(f"{ROOT}/health", headers={}, expected=200)
-    assert health["status"] == "ready" and health["version"] == "0.7.0", health
+    assert health["status"] == "ready" and health["version"] == "0.8.0", health
     caps = req(f"{API}/capabilities", headers={}, expected=200)
     assert caps["ai"] is False and caps["aiMode"] == "unavailable", caps
 
@@ -134,7 +134,7 @@ def main():
         return
 
     health = req(f"{ROOT}/health", headers={}, expected=200)
-    assert health["status"] == "ready" and health["mode"] == "simulation" and health["version"] == "0.7.0", health
+    assert health["status"] == "ready" and health["mode"] == "simulation" and health["version"] == "0.8.0", health
     caps = req(f"{API}/capabilities", headers={}, expected=200)
     assert caps["ai"] is True and caps["aiMode"] == "fake-simulation", caps
 

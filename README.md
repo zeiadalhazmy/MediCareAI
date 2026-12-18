@@ -1,4 +1,4 @@
-# MediCareAI — Backend & Web UI 0.7.0
+# MediCareAI — Backend & Web UI 0.8.0
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
@@ -46,7 +46,7 @@ pwsh -NoProfile -File scripts/smoke.ps1
 
 ## المراحل القادمة
 
-- الصوت (P08)، تأمين الشبكة والمصادقة (P09)، وتوصيل وبرمجة ESP32 (P10–P11).
+- تأمين الشبكة والمصادقة (P09)، وتوصيل وبرمجة ESP32 (P10–P11).
 - اختبار MLX90614 وMAX301xx وHW-511 والتحقق من جودة القياس.
 - الصوت عبر ESP32 الثانية والميكروفون والسماعتين بعد تحديد دائرة التشغيل.
 - الذكاء الاصطناعي والمحادثة العربية دون تشخيص نهائي أو وصف أدوية.
@@ -110,12 +110,20 @@ Assistant regression tests: `python3 scripts/assistant_smoke.py <state-file>`, t
 
 ## Web UI (Arabic RTL — React + TypeScript + Vite)
 
-Located in `src/MediCareAI.Web/` (`0.7.0`). Provides an Arabic RTL responsive dashboard for desktop and mobile covering:
+Located in `src/MediCareAI.Web/` (`0.8.0`). Provides an Arabic RTL responsive dashboard for desktop and mobile covering:
 - Clear simulation/educational disclaimer banner and live service/SignalR/AI status indicators.
 - Devices panel (register simulated devices with a one-time dismissible key display never persisted in the browser, select device, revoke access; `active` explicitly noted as registration validity only).
 - Exam session controls (start/finish/cancel with in-flight locks preventing duplicate creation) and live vital metric cards (strictly distinguishing `0` from absent `null` = `غير متاح`, flagging missing/stale/unreliable measurements, and isolating devices).
 - Exam session archive and general device readings history.
-- Arabic text chat interface bound to the selected session, handling `429`/`503`/`504` gracefully and explicitly distinguishing non-persisted emergency replies delivered after reaching the 20-turn session limit (`persisted: false` / `not_persisted_storage_limit`). Voice input/output is deferred to Phase P08.
+- Arabic text and browser voice chat interface bound to the selected session, handling `429`/`503`/`504` gracefully and explicitly distinguishing non-persisted emergency replies delivered after reaching the 20-turn session limit (`persisted: false` / `not_persisted_storage_limit`).
+
+### Arabic voice interaction (browser Push-to-talk STT & TTS)
+
+Implemented via the testable `VoiceAdapter` (`src/MediCareAI.Web/src/voice/voiceAdapter.ts`) using browser Web Speech APIs (`SpeechRecognition` / `webkitSpeechRecognition` and `speechSynthesis`) on the user's phone or computer microphone and speaker:
+- **Explicit Push-to-talk (`تحدث بالعربية`):** starts listening only when clicked (`continuous=false`, `lang=ar-SA`), displays a live recording indicator with finish/cancel controls, and places the recognized Arabic transcript into the message input so the user can review and edit before sending.
+- **TTS playback (`تشغيل الصوت` / `إيقاف الصوت`):** plays or stops any assistant reply aloud (with an optional off-by-default auto-read toggle).
+- **Half-duplex anti-overlap & session isolation:** starting STT immediately cancels active TTS playback, and starting TTS immediately cancels active STT listening. STT, TTS, drafts, and in-flight chat responses are strictly isolated per session with generation/operation guards that drop late callbacks from cancelled or prior operations, and active recording automatically stops when switching sessions, leaving the chat view, or hiding the browser tab.
+- **Privacy & browser-support boundaries:** MediCareAI never records automatically, never persists audio, and never uploads audio to the MediCareAI backend or any paid provider (`capabilities.voice=false`, `capabilities.voiceMode="browser-client-optional"`). Note that browser-native Web Speech `SpeechRecognition` may be processed by the browser vendor's speech service over the network, Arabic STT/TTS availability and voice quality depend on the browser and OS, and mobile microphone access requires HTTPS (deferred to Phase P09). Denied microphone permissions or unsupported browsers fall back cleanly to full text chat. Hardware audio via ESP32 remains deferred.
 
 ### Security boundary (no secrets in browser, hardened loopback proxy)
 

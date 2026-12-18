@@ -16,7 +16,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: src/MediCareAI.Web/package-lock.json
       - run: dotnet build src/MediCareAI.Api -c Release
-      - name: Web UI install, typecheck, tests and build
+      - name: Web UI and Voice install, typecheck, tests and build
         working-directory: src/MediCareAI.Web
         run: |
           npm ci
