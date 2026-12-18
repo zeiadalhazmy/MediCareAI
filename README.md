@@ -117,9 +117,13 @@ Located in `src/MediCareAI.Web/` (`0.7.0`). Provides an Arabic RTL responsive da
 - Exam session archive and general device readings history.
 - Arabic text chat interface bound to the selected session, handling `429`/`503`/`504` gracefully and explicitly distinguishing non-persisted emergency replies delivered after reaching the 20-turn session limit (`persisted: false` / `not_persisted_storage_limit`). Voice input/output is deferred to Phase P08.
 
-### Security boundary (no secrets in browser)
+### Security boundary (no secrets in browser, hardened loopback proxy)
 
-The browser bundle contains **no** secret keys (`MEDICARE_ADMIN_KEY` and `X-Admin-Key` are never embedded in `VITE_*` variables, JS bundles, URLs, or `localStorage`). During local simulation development/preview, `vite.config.ts` binds strictly to `127.0.0.1:5173` and proxies `/health`, `/api`, and `/hubs` (including SignalR WebSockets) to `http://127.0.0.1:5100`, injecting `X-Admin-Key` on the Node.js server side only from the local shell environment.
+The browser bundle contains **no** secret keys (`MEDICARE_ADMIN_KEY` and `X-Admin-Key` are never embedded in `VITE_*` variables, JS bundles, URLs, or `localStorage`). During local simulation development/preview, `vite.config.ts` + `proxySecurity.ts` enforce:
+- Strict loopback binding (`127.0.0.1:5173`, `strictPort: true`, `allowedHosts: ['127.0.0.1']`).
+- Strict upstream target validation: `MEDICARE_API_URL` is restricted exclusively to a literal local loopback endpoint (`127.0.0.1` or `[::1]`, default `http://127.0.0.1:5100`) without embedded credentials or path/query suffixes; untrusted targets fail fast on startup.
+- Strict `Host`, `Origin`, and `Sec-Fetch-Site` enforcement on HTTP proxy routes (`/health`, `/api`, `/hubs`) and WebSocket `upgrade` handshakes **before** `http-proxy` runs, rejecting DNS-rebinding hosts, cross-site/missing-origin state changes, and unauthorized WebSocket origins with HTTP `403 Forbidden` without ever forwarding `X-Admin-Key`.
+- `X-Admin-Key` is read only from the local Node.js shell environment and attached only after request validation succeeds.
 
 ### Running and testing Web UI locally
 
