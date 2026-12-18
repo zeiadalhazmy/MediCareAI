@@ -66,6 +66,7 @@ public sealed partial class SimulationStore
             cmd.Transaction = tx;
             if (cmd.ExecuteNonQuery() != 1) return (SessionChange.Conflict, null);
             tx.Commit();
+            _events?.PublishSession(session);
             return (SessionChange.Success, session);
         }
     }
@@ -85,8 +86,27 @@ public sealed partial class SimulationStore
             cmd.Transaction = tx;
             if (cmd.ExecuteNonQuery() != 1) return (SessionChange.Conflict, null);
             tx.Commit();
-            return (SessionChange.Success, session with { Status = outcome, EndedAtUtc = now });
+            var updated = session with { Status = outcome, EndedAtUtc = now };
+            _events?.PublishSession(updated);
+            return (SessionChange.Success, updated);
         }
+    }
+    private static ExamSession? CancelActiveSession(SqliteConnection connection, SqliteTransaction tx, string deviceId)
+    {
+        ExamSession? active;
+        using (var find = Command(connection, "SELECT id,device_id,status,started_utc,ended_utc FROM exam_sessions WHERE device_id=$device AND status='active';",
+            ("$device", deviceId)))
+        {
+            find.Transaction = tx;
+            using var reader = find.ExecuteReader();
+            active = reader.Read() ? ReadSession(reader) : null;
+        }
+        if (active is null) return null;
+        var now = DateTimeOffset.UtcNow;
+        using var cancel = Command(connection, "UPDATE exam_sessions SET status='cancelled', ended_utc=$now WHERE id=$id AND status='active';",
+            ("$id", active.Id.ToString("D")), ("$now", now.ToString("O")));
+        cancel.Transaction = tx;
+        return cancel.ExecuteNonQuery() == 1 ? active with { Status = "cancelled", EndedAtUtc = now } : null;
     }
     private static bool AppendSessionReading(SqliteConnection connection, SqliteTransaction tx, Reading reading)
     {

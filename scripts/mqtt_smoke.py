@@ -57,45 +57,50 @@ def topic(identity):
 def history(identity):
     return api(f"/simulation/readings/{identity}/history")
 
-a, ka = device()
-b, kb = device()
-bad = connect(a, "wrong", False)
-bad.disconnect()
-bad.loop_stop()
-client = connect(a, ka)
-try:
-    data = {"deviceId": a, "temperatureC": 36.8, "heartRateBpm": 78, "spo2Percent": 98}
-    publish(client, topic(a), data)
-    assert len(history(a)) == 1 and history(a)[0]["heartRateBpm"] == 78
-    publish(client, topic(b), {**data, "deviceId": b}, False)
-    publish(client, topic(a), {**data, "deviceId": b}, False)
-    publish(client, topic(a), {**data, "spo2Percent": 101}, False)
-    publish(client, topic(a), data, False, retain=True)
-    assert len(history(a)) == 1 and history(b) == []
-    event = threading.Event()
-    reasons = []
-    def on_subscribe(client, userdata, mid, codes, properties):
-        reasons.extend(codes)
-        event.set()
-    client.on_subscribe = on_subscribe
-    assert client.subscribe("#", qos=1)[0] == mqtt.MQTT_ERR_SUCCESS
-    assert event.wait(8) and reasons and all(r.is_failure for r in reasons)
-    session = api("/simulation/sessions", {"deviceId": a})["id"]
-    publish(client, topic(a), {**data, "sessionId": session})
-    assert len(api(f"/simulation/sessions/{session}")["readings"]) == 1
-    api(f"/simulation/sessions/{session}/finish", {})
-    publish(client, topic(a), {**data, "sessionId": session}, False)
-    api(f"/devices/{a}/revoke", {})
-    publish(client, topic(a), data, False)
-    assert len(history(a)) == 2
-finally:
-    client.disconnect()
-    client.loop_stop()
-other = connect(b, kb)
-try:
-    publish(other, topic(b), {"deviceId": b, "objectDetected": True})
-    assert len(history(b)) == 1
-finally:
-    other.disconnect()
-    other.loop_stop()
-print("PASS: MQTT authentication, telemetry, isolation, validation, retained rejection, subscription denial, revocation and second device")
+def main():
+    a, ka = device()
+    b, kb = device()
+    bad = connect(a, "wrong", False)
+    bad.disconnect()
+    bad.loop_stop()
+    client = connect(a, ka)
+    try:
+        data = {"deviceId": a, "temperatureC": 36.8, "heartRateBpm": 78, "spo2Percent": 98}
+        publish(client, topic(a), data)
+        assert len(history(a)) == 1 and history(a)[0]["heartRateBpm"] == 78
+        publish(client, topic(b), {**data, "deviceId": b}, False)
+        publish(client, topic(a), {**data, "deviceId": b}, False)
+        publish(client, topic(a), {**data, "spo2Percent": 101}, False)
+        publish(client, topic(a), data, False, retain=True)
+        assert len(history(a)) == 1 and history(b) == []
+        event = threading.Event()
+        reasons = []
+        def on_subscribe(client, userdata, mid, codes, properties):
+            reasons.extend(codes)
+            event.set()
+        client.on_subscribe = on_subscribe
+        assert client.subscribe("#", qos=1)[0] == mqtt.MQTT_ERR_SUCCESS
+        assert event.wait(8) and reasons and all(r.is_failure for r in reasons)
+        session = api("/simulation/sessions", {"deviceId": a})["id"]
+        publish(client, topic(a), {**data, "sessionId": session})
+        assert len(api(f"/simulation/sessions/{session}")["readings"]) == 1
+        api(f"/simulation/sessions/{session}/finish", {})
+        publish(client, topic(a), {**data, "sessionId": session}, False)
+        api(f"/devices/{a}/revoke", {})
+        publish(client, topic(a), data, False)
+        assert len(history(a)) == 2
+    finally:
+        client.disconnect()
+        client.loop_stop()
+    other = connect(b, kb)
+    try:
+        publish(other, topic(b), {"deviceId": b, "objectDetected": True})
+        assert len(history(b)) == 1
+    finally:
+        other.disconnect()
+        other.loop_stop()
+    print("PASS: MQTT authentication, telemetry, isolation, validation, retained rejection, subscription denial, revocation and second device")
+
+
+if __name__ == "__main__":
+    main()

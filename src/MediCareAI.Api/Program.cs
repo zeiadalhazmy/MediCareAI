@@ -10,11 +10,15 @@ if (string.IsNullOrWhiteSpace(adminKey) || adminKey.Length < 32)
 var adminHash = KeyHash(adminKey);
 var dbPath = builder.Configuration["MEDICARE_DB_PATH"] ?? Path.Combine(builder.Environment.ContentRootPath, "data", "medicare.db");
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 16384);
-var store = new SimulationStore(dbPath);
+var realtime = new RealtimeEventBus();
+var store = new SimulationStore(dbPath, realtime);
+builder.Services.AddSingleton(realtime);
+builder.Services.AddSingleton(store);
+builder.Services.AddSignalR(o => o.MaximumReceiveMessageSize = 4096);
+builder.Services.AddHostedService<RealtimeBroadcaster>();
 var mqttEnabled = builder.Configuration.GetValue<bool>("MEDICARE_MQTT_ENABLED");
 if (mqttEnabled)
 {
-    builder.Services.AddSingleton(store);
     builder.Services.AddHostedService<LocalMqttBroker>();
 }
 var app = builder.Build();
@@ -29,11 +33,26 @@ app.Use(async (context, next) =>
     context.Response.Headers.CacheControl = "no-store";
     await next(context);
 });
-app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.4.0" }));
+app.UseRouting();
+app.Use(async (context, next) =>
+{
+    if (context.GetEndpoint()?.Metadata.GetMetadata<RequireAdminKeyMetadata>() is not null)
+    {
+        var key = Header(context, "X-Admin-Key");
+        if (key is null || !CryptographicOperations.FixedTimeEquals(adminHash, KeyHash(key)))
+        {
+            context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+            return;
+        }
+    }
+    await next(context);
+});
+app.MapHub<SimulationHub>("/hubs/simulation").WithMetadata(new RequireAdminKeyMetadata());
+app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.5.0" }));
 var api = app.MapGroup("/api/v1");
 api.MapGet("/capabilities", () => Results.Ok(new {
     mode = "simulation", realPatientData = false, mqtt = mqttEnabled, mqttMode = mqttEnabled ? "local-simulation-ingress" : "disabled", persistence = true,
-    deviceAuthentication = true, examSessions = true, ai = false, voice = false,
+    deviceAuthentication = true, examSessions = true, realtime = true, ai = false, voice = false,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
 }));
 var admin = api.MapGroup("");
