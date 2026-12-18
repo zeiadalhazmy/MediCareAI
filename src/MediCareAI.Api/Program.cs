@@ -12,8 +12,21 @@ var dbPath = builder.Configuration["MEDICARE_DB_PATH"] ?? Path.Combine(builder.E
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 16384);
 var realtime = new RealtimeEventBus();
 var store = new SimulationStore(dbPath, realtime);
+var aiProviderName = builder.Configuration["MEDICARE_AI_PROVIDER"];
+IAiProvider aiProvider = string.IsNullOrWhiteSpace(aiProviderName) || string.Equals(aiProviderName.Trim(), "Fake", StringComparison.OrdinalIgnoreCase)
+    ? new FakeAiProvider()
+    : new UnavailableAiProvider(aiProviderName);
+var aiTimeoutSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_AI_TIMEOUT_SECONDS") ?? 10, 1, 60);
+var staleReadingSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_READING_STALE_SECONDS") ?? 300, 1, 86400);
 builder.Services.AddSingleton(realtime);
 builder.Services.AddSingleton(store);
+builder.Services.AddSingleton<IAiProvider>(aiProvider);
+builder.Services.AddSingleton(sp => new AssistantService(
+    store,
+    aiProvider,
+    TimeSpan.FromSeconds(aiTimeoutSeconds),
+    TimeSpan.FromSeconds(staleReadingSeconds),
+    sp.GetRequiredService<ILogger<AssistantService>>()));
 builder.Services.AddSignalR(o => o.MaximumReceiveMessageSize = 4096);
 builder.Services.AddHostedService<RealtimeBroadcaster>();
 var mqttEnabled = builder.Configuration.GetValue<bool>("MEDICARE_MQTT_ENABLED");
@@ -48,11 +61,11 @@ app.Use(async (context, next) =>
     await next(context);
 });
 app.MapHub<SimulationHub>("/hubs/simulation").WithMetadata(new RequireAdminKeyMetadata());
-app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.5.0" }));
+app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.6.0" }));
 var api = app.MapGroup("/api/v1");
 api.MapGet("/capabilities", () => Results.Ok(new {
     mode = "simulation", realPatientData = false, mqtt = mqttEnabled, mqttMode = mqttEnabled ? "local-simulation-ingress" : "disabled", persistence = true,
-    deviceAuthentication = true, examSessions = true, realtime = true, ai = false, voice = false,
+    deviceAuthentication = true, examSessions = true, realtime = true, ai = aiProvider.IsAvailable, aiMode = aiProvider.Mode, voice = false,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
 }));
 var admin = api.MapGroup("");
@@ -123,6 +136,10 @@ admin.MapPost("/simulation/sessions/{id:guid}/finish", (Guid id) =>
     SessionResponse(store.EndSession(id, "completed")));
 admin.MapPost("/simulation/sessions/{id:guid}/cancel", (Guid id) =>
     SessionResponse(store.EndSession(id, "cancelled")));
+admin.MapPost("/assistant/chat", (AssistantChatRequest input, AssistantService assistant, CancellationToken cancellationToken) =>
+    assistant.ChatAsync(input, cancellationToken));
+admin.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, AssistantService assistant) =>
+    assistant.GetHistory(sessionId));
 app.Run();
 
 static IResult SessionResponse((SessionChange Status, ExamSession? Session) result) => result.Status switch

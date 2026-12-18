@@ -1,4 +1,4 @@
-# MediCareAI — Backend 0.5.0
+# MediCareAI — Backend 0.6.0
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
@@ -31,6 +31,8 @@ pwsh -NoProfile -File scripts/smoke.ps1
 | POST | /api/v1/simulation/readings | X-Device-Key |
 | GET | /api/v1/simulation/readings/{deviceId}/latest | X-Admin-Key |
 | GET | /api/v1/simulation/readings/{deviceId}/history?limit=20 | X-Admin-Key |
+| POST | /api/v1/assistant/chat | X-Admin-Key |
+| GET | /api/v1/assistant/sessions/{sessionId}/messages | X-Admin-Key |
 
 التسجيل: أرسل {"deviceId":"esp32-medical-demo"} بمفتاح المسؤول. يعود مفتاح جهاز عشوائي مرة واحدة ويُخزن ملخص SHA-256 فقط. لكل جهاز مفتاح مستقل، ولا يمكن له إرسال قراءات باسم جهاز آخر أو قراءة السجل. الإلغاء نهائي في هذه النسخة. تدوير المفاتيح وإعادة تفعيل الأجهزة مرحلة لاحقة.
 
@@ -44,7 +46,7 @@ pwsh -NoProfile -File scripts/smoke.ps1
 
 ## المراحل القادمة
 
-- HTTPS ومصادقة الشبكة، المساعد الذكي، واجهة الويب العربية، وتأمين ربط ESP32.
+- HTTPS ومصادقة الشبكة، واجهة الويب العربية، الصوت، وتأمين ربط ESP32.
 - اختبار MLX90614 وMAX301xx وHW-511 والتحقق من جودة القياس.
 - الصوت عبر ESP32 الثانية والميكروفون والسماعتين بعد تحديد دائرة التشغيل.
 - الذكاء الاصطناعي والمحادثة العربية دون تشخيص نهائي أو وصف أدوية.
@@ -86,3 +88,22 @@ Events broadcast strictly after SQLite commit (no secrets, hashes, or AI context
 Delivery is best-effort and non-durable via a bounded in-memory channel (capacity 256, `DropOldest` when full) processed by a background broadcaster so SQLite writes never block on slow or disconnected SignalR clients. After any disconnect or reconnect, resynchronize devices, active sessions, and readings via the REST API.
 
 Realtime regression test: install `paho-mqtt==2.1.0` and `websockets==15.0.1` in a Python virtual environment, set `MEDICARE_ADMIN_KEY` to the running server's key (with `MEDICARE_MQTT_ENABLED=true`), and run `python scripts/realtime_smoke.py` against a fresh test database. GitHub Actions runs all HTTP, MQTT, session, realtime, and restart persistence tests automatically.
+
+## AI assistant core (simulation only)
+
+Admin endpoints (`X-Admin-Key`, loopback only):
+- `POST /api/v1/assistant/chat` accepts `{"sessionId":"<guid>","message":"<arabic-text>","deviceId":"<optional>"}` and returns an educational Arabic reply grounded in the session's persisted readings.
+- `GET /api/v1/assistant/sessions/{sessionId}/messages` returns stored conversation turns for that session in chronological order.
+
+Provider architecture and environment variables:
+- `IAiProvider` decouples the assistant from external LLM vendors.
+- Default `MEDICARE_AI_PROVIDER=Fake` runs `FakeAiProvider` locally with zero external or paid API calls (`capabilities.ai=true`, `capabilities.aiMode="fake-simulation"`). Any unconfigured/unsupported provider falls back cleanly to `UnavailableAiProvider` (`capabilities.ai=false`, HTTP `503` on normal chat with `localDataAvailable: true`) while local measurements and sessions remain fully operational.
+- Optional `MEDICARE_AI_TIMEOUT_SECONDS` (default `10`, range `1–60`) and `MEDICARE_READING_STALE_SECONDS` (default `300`, range `1–86400`).
+
+Safety, validation, and limits:
+- Input validation enforces a valid session GUID, trimmed message length `1–1000`, disallowed control-character rejection, and optional `deviceId` ownership matching (`409` on mismatch, `404` on unknown session).
+- `SessionContextBuilder` passes only session metadata and latest reading summary (never keys, hashes, or unrelated records) and flags missing (`null`), stale, or unreliable readings (`objectDetected=false` or implausible sensor artifacts) so they are never presented as normal.
+- `AssistantPolicy` enforces educational non-diagnostic framing, refuses medical diagnosis or medication prescriptions, blocks prompt-injection and hardware-control requests, and deterministically escalates emergency symptoms to local emergency services without waiting on any AI provider.
+- Usage is capped at 20 user turns per session (`429 Too Many Requests` when exceeded), with the latest 12 messages supplied as conversation context. Assistant conversations are persisted in SQLite (`assistant_messages`) and are never broadcast over SignalR.
+
+Assistant regression tests: `python3 scripts/assistant_smoke.py <state-file>`, then `--restart` after restarting with the same database, and `--provider-unavailable` with `MEDICARE_AI_PROVIDER=Unavailable`.
