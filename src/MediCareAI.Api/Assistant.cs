@@ -37,7 +37,8 @@ public sealed record AssistantChatResponse(
     bool Simulation,
     DateTimeOffset CreatedAtUtc,
     SessionContextSummary ContextSummary,
-    IReadOnlyList<string> SafetyFlags);
+    IReadOnlyList<string> SafetyFlags,
+    bool Persisted = true);
 
 public sealed record AiPromptContext(
     ExamSession Session,
@@ -408,6 +409,11 @@ public sealed class AssistantService(
             if (emergencySaved == AssistantStoreResult.NotFound)
                 return Results.NotFound(new { error = "Exam session not found." });
 
+            var persisted = emergencySaved == AssistantStoreResult.Saved;
+            IReadOnlyList<string> safetyFlags = persisted
+                ? assessment.SafetyFlags
+                : [.. assessment.SafetyFlags, "not_persisted_storage_limit"];
+
             // Emergency guidance remains available even if the 20-turn storage limit was already reached,
             // without invoking the AI provider or exceeding the stored turn cap.
             return Results.Ok(new AssistantChatResponse(
@@ -421,7 +427,8 @@ public sealed class AssistantService(
                 true,
                 emergencyTimestamp,
                 summary,
-                assessment.SafetyFlags));
+                safetyFlags,
+                persisted));
         }
 
         var currentTurns = store.CountAssistantUserTurns(sessionId);

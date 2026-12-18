@@ -61,7 +61,7 @@ app.Use(async (context, next) =>
     await next(context);
 });
 app.MapHub<SimulationHub>("/hubs/simulation").WithMetadata(new RequireAdminKeyMetadata());
-app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.6.0" }));
+app.MapGet("/health", () => Results.Ok(new { status = "ready", mode = "simulation", version = "0.7.0" }));
 var api = app.MapGroup("/api/v1");
 api.MapGet("/capabilities", () => Results.Ok(new {
     mode = "simulation", realPatientData = false, mqtt = mqttEnabled, mqttMode = mqttEnabled ? "local-simulation-ingress" : "disabled", persistence = true,

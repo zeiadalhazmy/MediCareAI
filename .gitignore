@@ -8,3 +8,6 @@
 *.db-shm
 *.pfx
 appsettings.Local.json
+node_modules/
+src/MediCareAI.Web/dist/
+__pycache__/

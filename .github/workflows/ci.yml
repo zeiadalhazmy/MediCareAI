@@ -10,12 +10,24 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: src/MediCareAI.Web/package-lock.json
       - run: dotnet build src/MediCareAI.Api -c Release
+      - name: Web UI install, typecheck, tests and build
+        working-directory: src/MediCareAI.Web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run test
+          npm run build
       - name: Install MQTT and SignalR test clients
         run: |
           python3 -m venv /tmp/medicare-test-venv
           /tmp/medicare-test-venv/bin/pip install paho-mqtt==2.1.0 websockets==15.0.1
-      - name: API, MQTT, session, realtime and AI assistant smoke tests and restart persistence
+      - name: API, MQTT, session, realtime, AI assistant and Web UI proxy smoke tests
         shell: bash
         run: |
           set -euo pipefail
@@ -23,12 +35,21 @@ jobs:
           export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
           export MEDICARE_MQTT_ENABLED=true
           export MEDICARE_DB_PATH="$temp/medicare.db"
-          trap 'if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi; cat "$temp/server.log"; rm -rf "$temp"' EXIT
+          trap 'if [[ -n "${web_pid:-}" ]]; then kill "$web_pid" 2>/dev/null || true; fi; if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi; cat "$temp/server.log" 2>/dev/null || true; cat "$temp/web.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
           start() {
             dotnet src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll --urls http://127.0.0.1:5100 >> "$temp/server.log" 2>&1 &
             pid=$!
             for i in {1..30}; do
               if curl -fsS http://127.0.0.1:5100/health >/dev/null 2>&1; then return; fi
+              sleep 1
+            done
+            return 1
+          }
+          start_web() {
+            npm --prefix src/MediCareAI.Web run preview >> "$temp/web.log" 2>&1 &
+            web_pid=$!
+            for i in {1..30}; do
+              if curl -fsS http://127.0.0.1:5173/ >/dev/null 2>&1; then return; fi
               sleep 1
             done
             return 1
@@ -39,6 +60,11 @@ jobs:
           python3 scripts/session_smoke.py "$temp/session-state.json"
           /tmp/medicare-test-venv/bin/python scripts/realtime_smoke.py
           python3 scripts/assistant_smoke.py "$temp/assistant-state.json"
+          start_web
+          /tmp/medicare-test-venv/bin/python scripts/web_proxy_smoke.py
+          kill "$web_pid"
+          wait "$web_pid" || true
+          web_pid=
           kill "$pid"
           wait "$pid" || true
           pid=
