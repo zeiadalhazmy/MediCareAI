@@ -1,4 +1,4 @@
-# MediCareAI — Backend 0.6.0
+# MediCareAI — Backend & Web UI 0.7.0
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
@@ -46,7 +46,7 @@ pwsh -NoProfile -File scripts/smoke.ps1
 
 ## المراحل القادمة
 
-- HTTPS ومصادقة الشبكة، واجهة الويب العربية، الصوت، وتأمين ربط ESP32.
+- الصوت (P08)، تأمين الشبكة والمصادقة (P09)، وتوصيل وبرمجة ESP32 (P10–P11).
 - اختبار MLX90614 وMAX301xx وHW-511 والتحقق من جودة القياس.
 - الصوت عبر ESP32 الثانية والميكروفون والسماعتين بعد تحديد دائرة التشغيل.
 - الذكاء الاصطناعي والمحادثة العربية دون تشخيص نهائي أو وصف أدوية.
@@ -107,3 +107,35 @@ Safety, validation, and limits:
 - Usage is capped at 20 user turns per session (`429 Too Many Requests` when exceeded for normal chat), with the latest 12 messages supplied as conversation context. Deterministic emergency guidance remains available even after the 20-turn limit is reached (still requiring authentication and valid session checks), without invoking `IAiProvider` or exceeding the 20-turn storage limit. Assistant conversations are persisted in SQLite (`assistant_messages`) and are never broadcast over SignalR.
 
 Assistant regression tests: `python3 scripts/assistant_smoke.py <state-file>`, then `--restart` after restarting with the same database, and `--provider-unavailable` with `MEDICARE_AI_PROVIDER=Unavailable`.
+
+## Web UI (Arabic RTL — React + TypeScript + Vite)
+
+Located in `src/MediCareAI.Web/` (`0.7.0`). Provides an Arabic RTL responsive dashboard for desktop and mobile covering:
+- Clear simulation/educational disclaimer banner and live service/SignalR/AI status indicators.
+- Devices panel (register simulated devices with a one-time dismissible key display never persisted in the browser, select device, revoke access; `active` explicitly noted as registration validity only).
+- Exam session controls (start/finish/cancel with in-flight locks preventing duplicate creation) and live vital metric cards (strictly distinguishing `0` from absent `null` = `غير متاح`, flagging missing/stale/unreliable measurements, and isolating devices).
+- Exam session archive and general device readings history.
+- Arabic text chat interface bound to the selected session, handling `429`/`503`/`504` gracefully and explicitly distinguishing non-persisted emergency replies delivered after reaching the 20-turn session limit (`persisted: false` / `not_persisted_storage_limit`). Voice input/output is deferred to Phase P08.
+
+### Security boundary (no secrets in browser, hardened loopback proxy)
+
+The browser bundle contains **no** secret keys (`MEDICARE_ADMIN_KEY` and `X-Admin-Key` are never embedded in `VITE_*` variables, JS bundles, URLs, or `localStorage`). During local simulation development/preview, `vite.config.ts` + `proxySecurity.ts` enforce:
+- Strict loopback binding (`127.0.0.1:5173`, `strictPort: true`, `allowedHosts: ['127.0.0.1']`).
+- Strict upstream target validation: `MEDICARE_API_URL` is restricted exclusively to a literal local loopback endpoint (`127.0.0.1` or `[::1]`, default `http://127.0.0.1:5100`) without embedded credentials or path/query suffixes; untrusted targets fail fast on startup.
+- Strict `Host`, `Origin`, and `Sec-Fetch-Site` enforcement on HTTP proxy routes (`/health`, `/api`, `/hubs`) and WebSocket `upgrade` handshakes **before** `http-proxy` runs, rejecting DNS-rebinding hosts, cross-site/missing-origin state changes, and unauthorized WebSocket origins with HTTP `403 Forbidden` without ever forwarding `X-Admin-Key`.
+- `X-Admin-Key` is read only from the local Node.js shell environment and attached only after request validation succeeds.
+
+### Running and testing Web UI locally
+
+In the same PowerShell session where `MEDICARE_ADMIN_KEY` matches the running backend:
+
+```powershell
+cd src/MediCareAI.Web
+npm ci
+npm run typecheck
+npm run test
+npm run build
+npm run dev
+```
+
+Open `http://127.0.0.1:5173`. End-to-end proxy and secret-isolation smoke check: `python3 scripts/web_proxy_smoke.py` against `npm run preview` and the running backend. GitHub Actions runs frontend typecheck, unit/component tests, production build, bundle secret checks, and live proxy integration alongside all backend tests.

@@ -59,6 +59,8 @@ def run_restart_check():
         expected=200,
     )
     assert "emergency_escalation" in emergency["safetyFlags"]
+    assert "not_persisted_storage_limit" in emergency["safetyFlags"]
+    assert emergency["persisted"] is False
     assert emergency["provider"] == "policy" and emergency["providerStatus"] == "emergency_override"
     assert "الطوارئ" in emergency["reply"]
     history_after = req(f"{API}/assistant/sessions/{sid}/messages", headers=ADMIN, expected=200)
@@ -70,7 +72,7 @@ def run_restart_check():
 def run_provider_unavailable_check():
     state = json.loads(statefile.read_text(encoding="utf-8"))
     health = req(f"{ROOT}/health", headers={}, expected=200)
-    assert health["status"] == "ready" and health["version"] == "0.6.0", health
+    assert health["status"] == "ready" and health["version"] == "0.7.0", health
     caps = req(f"{API}/capabilities", headers={}, expected=200)
     assert caps["ai"] is False and caps["aiMode"] == "unavailable", caps
 
@@ -102,6 +104,7 @@ def run_provider_unavailable_check():
         expected=200,
     )
     assert "emergency_escalation" in emergency["safetyFlags"]
+    assert emergency["persisted"] is True
     assert emergency["provider"] == "policy" and emergency["providerStatus"] == "emergency_override"
     assert "الطوارئ" in emergency["reply"]
 
@@ -112,6 +115,8 @@ def run_provider_unavailable_check():
         expected=200,
     )
     assert "emergency_escalation" in emergency_at_limit["safetyFlags"]
+    assert "not_persisted_storage_limit" in emergency_at_limit["safetyFlags"]
+    assert emergency_at_limit["persisted"] is False
     assert emergency_at_limit["provider"] == "policy" and emergency_at_limit["providerStatus"] == "emergency_override"
     assert "الطوارئ" in emergency_at_limit["reply"]
     history_after = req(f"{API}/assistant/sessions/{sid}/messages", headers=ADMIN, expected=200)
@@ -129,7 +134,7 @@ def main():
         return
 
     health = req(f"{ROOT}/health", headers={}, expected=200)
-    assert health["status"] == "ready" and health["mode"] == "simulation" and health["version"] == "0.6.0", health
+    assert health["status"] == "ready" and health["mode"] == "simulation" and health["version"] == "0.7.0", health
     caps = req(f"{API}/capabilities", headers={}, expected=200)
     assert caps["ai"] is True and caps["aiMode"] == "fake-simulation", caps
 
@@ -269,6 +274,8 @@ def main():
         expected=200,
     )
     assert "emergency_escalation" in emergency_at_limit["safetyFlags"]
+    assert "not_persisted_storage_limit" in emergency_at_limit["safetyFlags"]
+    assert emergency_at_limit["persisted"] is False
     assert emergency_at_limit["provider"] == "policy" and emergency_at_limit["providerStatus"] == "emergency_override"
     assert "الطوارئ" in emergency_at_limit["reply"]
 
