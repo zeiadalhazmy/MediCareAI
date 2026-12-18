@@ -32,6 +32,7 @@ public sealed partial class SimulationStore
             """;
         cmd.ExecuteNonQuery();
         InitializeSessions(connection);
+        InitializeAssistant(connection);
     }
     private SqliteConnection Open()
     {

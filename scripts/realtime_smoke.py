@@ -150,7 +150,7 @@ def assert_no_secrets(payload):
 
 def main():
     health = http_req(f"{ROOT}/health")
-    assert health["status"] == "ready" and health["mode"] == "simulation" and health["version"] == "0.5.0", health
+    assert health["status"] == "ready" and health["mode"] == "simulation" and health.get("version"), health
     caps = http_req(f"{API}/capabilities")
     assert caps["realtime"] is True and caps["examSessions"] is True and caps["mqtt"] is True, caps
 

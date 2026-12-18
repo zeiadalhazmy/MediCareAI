@@ -15,7 +15,7 @@ jobs:
         run: |
           python3 -m venv /tmp/medicare-test-venv
           /tmp/medicare-test-venv/bin/pip install paho-mqtt==2.1.0 websockets==15.0.1
-      - name: API, MQTT, session and realtime smoke tests and restart persistence
+      - name: API, MQTT, session, realtime and AI assistant smoke tests and restart persistence
         shell: bash
         run: |
           set -euo pipefail
@@ -38,9 +38,17 @@ jobs:
           /tmp/medicare-test-venv/bin/python scripts/mqtt_smoke.py
           python3 scripts/session_smoke.py "$temp/session-state.json"
           /tmp/medicare-test-venv/bin/python scripts/realtime_smoke.py
+          python3 scripts/assistant_smoke.py "$temp/assistant-state.json"
           kill "$pid"
           wait "$pid" || true
           pid=
           start
           pwsh -NoProfile -File scripts/smoke.ps1 -StateFile "$temp/state.json" -VerifyRestart
           python3 scripts/session_smoke.py "$temp/session-state.json" --restart
+          python3 scripts/assistant_smoke.py "$temp/assistant-state.json" --restart
+          kill "$pid"
+          wait "$pid" || true
+          pid=
+          export MEDICARE_AI_PROVIDER=Unavailable
+          start
+          python3 scripts/assistant_smoke.py "$temp/assistant-state.json" --provider-unavailable
