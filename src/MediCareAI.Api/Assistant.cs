@@ -390,38 +390,59 @@ public sealed class AssistantService(
         if (input.DeviceId is not null && !string.Equals(details.Session.DeviceId, input.DeviceId, StringComparison.Ordinal))
             return Results.Conflict(new { error = "Session does not belong to the specified device." });
 
+        var nowUtc = DateTimeOffset.UtcNow;
+        var summary = SessionContextBuilder.Build(details, nowUtc, staleThreshold);
+        var assessment = AssistantPolicy.Assess(message);
+
+        if (assessment.IsEmergency)
+        {
+            var emergencyReply = AssistantPolicy.BuildEmergencyReply();
+            var emergencyReplyId = Guid.NewGuid();
+            var emergencyTimestamp = DateTimeOffset.UtcNow;
+            var emergencySaved = store.TryAppendAssistantTurn(
+                sessionId,
+                new AssistantMessageRecord(Guid.NewGuid(), "user", message, "policy", nowUtc),
+                new AssistantMessageRecord(emergencyReplyId, "assistant", emergencyReply, "policy", emergencyTimestamp),
+                AssistantPolicy.MaxUserTurnsPerSession);
+
+            if (emergencySaved == AssistantStoreResult.NotFound)
+                return Results.NotFound(new { error = "Exam session not found." });
+
+            // Emergency guidance remains available even if the 20-turn storage limit was already reached,
+            // without invoking the AI provider or exceeding the stored turn cap.
+            return Results.Ok(new AssistantChatResponse(
+                emergencyReplyId,
+                sessionId,
+                details.Session.DeviceId,
+                "ar",
+                emergencyReply,
+                "policy",
+                "emergency_override",
+                true,
+                emergencyTimestamp,
+                summary,
+                assessment.SafetyFlags));
+        }
+
         var currentTurns = store.CountAssistantUserTurns(sessionId);
         if (currentTurns >= AssistantPolicy.MaxUserTurnsPerSession)
             return Results.Json(
                 new { error = $"Session conversation limit reached ({AssistantPolicy.MaxUserTurnsPerSession} messages)." },
                 statusCode: StatusCodes.Status429TooManyRequests);
 
-        var nowUtc = DateTimeOffset.UtcNow;
-        var summary = SessionContextBuilder.Build(details, nowUtc, staleThreshold);
-        var assessment = AssistantPolicy.Assess(message);
+        var recentHistory = store.RecentAssistantMessages(sessionId, AssistantPolicy.RecentHistoryMessageLimit);
+        var latestReading = details.Readings.Count > 0 ? details.Readings[^1] : null;
+        var promptContext = new AiPromptContext(
+            details.Session,
+            latestReading,
+            summary,
+            recentHistory,
+            message,
+            assessment.SafetyFlags);
 
         AiProviderResult providerResult;
-        if (assessment.IsEmergency)
+        using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted))
         {
-            providerResult = new AiProviderResult(
-                AssistantPolicy.BuildEmergencyReply(),
-                "policy",
-                "emergency_override",
-                IsSimulated: true);
-        }
-        else
-        {
-            var recentHistory = store.RecentAssistantMessages(sessionId, AssistantPolicy.RecentHistoryMessageLimit);
-            var latestReading = details.Readings.Count > 0 ? details.Readings[^1] : null;
-            var promptContext = new AiPromptContext(
-                details.Session,
-                latestReading,
-                summary,
-                recentHistory,
-                message,
-                assessment.SafetyFlags);
-
-            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted);
             timeoutCts.CancelAfter(providerTimeout);
             try
             {

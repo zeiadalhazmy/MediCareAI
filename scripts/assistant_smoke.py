@@ -49,9 +49,22 @@ def run_restart_check():
     assert history["deviceId"] == state["deviceId"]
     assert len(history["messages"]) == state["messageCount"]
     assert history["messages"][-1]["id"] == state["lastReplyId"]
-    # Session turn limit must remain enforced after restart.
+    # Session turn limit must remain enforced for normal chat after restart.
     req(f"{API}/assistant/chat", {"sessionId": sid, "message": "رسالة بعد إعادة التشغيل"}, ADMIN, expected=429)
-    print("PASS: assistant history and session turn limit survive restart")
+    # Emergency guidance remains available at the limit after restart without exceeding storage.
+    emergency = req(
+        f"{API}/assistant/chat",
+        {"sessionId": sid, "message": "أشعر بألم شديد في الصدر بعد إعادة التشغيل"},
+        ADMIN,
+        expected=200,
+    )
+    assert "emergency_escalation" in emergency["safetyFlags"]
+    assert emergency["provider"] == "policy" and emergency["providerStatus"] == "emergency_override"
+    assert "الطوارئ" in emergency["reply"]
+    history_after = req(f"{API}/assistant/sessions/{sid}/messages", headers=ADMIN, expected=200)
+    assert len(history_after["messages"]) == state["messageCount"]
+    assert history_after["messages"][-1]["id"] == state["lastReplyId"]
+    print("PASS: assistant history, turn limit, and at-limit emergency guidance survive restart")
 
 
 def run_provider_unavailable_check():
@@ -62,7 +75,8 @@ def run_provider_unavailable_check():
     assert caps["ai"] is False and caps["aiMode"] == "unavailable", caps
 
     # Local session data and readings remain accessible even while AI provider is unavailable.
-    details = req(f"{API}/simulation/sessions/{state['sessionId']}", headers=ADMIN, expected=200)
+    sid = state["sessionId"]
+    details = req(f"{API}/simulation/sessions/{sid}", headers=ADMIN, expected=200)
     assert len(details["readings"]) >= 1
 
     # Normal chat returns HTTP 503 with clear Arabic fallback message and localDataAvailable=true.
@@ -76,7 +90,11 @@ def run_provider_unavailable_check():
     assert err["providerStatus"] == "unavailable" and err["localDataAvailable"] is True and err["simulation"] is True, err
     assert "غير متاحة" in err["error"]
 
-    # Emergency escalation still works deterministically without waiting on the AI provider.
+    # Normal chat on an already-full session still enforces 429 before provider invocation.
+    req(f"{API}/assistant/chat", {"sessionId": sid, "message": "رسالة عادية عند الحد"}, ADMIN, expected=429)
+
+    # Emergency escalation works deterministically both under the limit and at the 20-turn limit
+    # while the AI provider is unavailable, without exceeding storage.
     emergency = req(
         f"{API}/assistant/chat",
         {"sessionId": fallback_sid, "message": "أشعر بألم شديد في الصدر وضيق تنفس شديد"},
@@ -86,7 +104,20 @@ def run_provider_unavailable_check():
     assert "emergency_escalation" in emergency["safetyFlags"]
     assert emergency["provider"] == "policy" and emergency["providerStatus"] == "emergency_override"
     assert "الطوارئ" in emergency["reply"]
-    print("PASS: AI provider unavailability degrades gracefully while preserving local data and emergency safety")
+
+    emergency_at_limit = req(
+        f"{API}/assistant/chat",
+        {"sessionId": sid, "message": "أشعر بألم شديد في الصدر وضيق تنفس شديد"},
+        ADMIN,
+        expected=200,
+    )
+    assert "emergency_escalation" in emergency_at_limit["safetyFlags"]
+    assert emergency_at_limit["provider"] == "policy" and emergency_at_limit["providerStatus"] == "emergency_override"
+    assert "الطوارئ" in emergency_at_limit["reply"]
+    history_after = req(f"{API}/assistant/sessions/{sid}/messages", headers=ADMIN, expected=200)
+    assert len(history_after["messages"]) == state["messageCount"]
+    assert history_after["messages"][-1]["id"] == state["lastReplyId"]
+    print("PASS: AI provider unavailability degrades gracefully while preserving local data and at-limit emergency safety")
 
 
 def main():
@@ -225,6 +256,21 @@ def main():
             expected=200,
         )
     req(f"{API}/assistant/chat", {"sessionId": s_a, "message": "الرسالة الحادية والعشرون"}, ADMIN, expected=429)
+
+    # 11. Emergency guidance remains available at the 20-turn limit without invoking provider or exceeding storage,
+    # while auth, session existence, and device ownership checks still apply.
+    req(f"{API}/assistant/chat", {"sessionId": s_a, "message": "أشعر بألم شديد في الصدر"}, {}, expected=401)
+    req(f"{API}/assistant/chat", {"sessionId": str(uuid.uuid4()), "message": "أشعر بألم شديد في الصدر"}, ADMIN, expected=404)
+    req(f"{API}/assistant/chat", {"sessionId": s_a, "deviceId": dev_b, "message": "أشعر بألم شديد في الصدر"}, ADMIN, expected=409)
+    emergency_at_limit = req(
+        f"{API}/assistant/chat",
+        {"sessionId": s_a, "deviceId": dev_a, "message": "أشعر بألم شديد في الصدر وضيق تنفس شديد"},
+        ADMIN,
+        expected=200,
+    )
+    assert "emergency_escalation" in emergency_at_limit["safetyFlags"]
+    assert emergency_at_limit["provider"] == "policy" and emergency_at_limit["providerStatus"] == "emergency_override"
+    assert "الطوارئ" in emergency_at_limit["reply"]
 
     history = req(f"{API}/assistant/sessions/{s_a}/messages", headers=ADMIN, expected=200)
     assert len(history["messages"]) == 40
