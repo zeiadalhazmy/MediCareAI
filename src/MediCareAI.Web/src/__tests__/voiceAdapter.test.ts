@@ -170,4 +170,42 @@ describe('createBrowserVoiceAdapter', () => {
     expect(rec.abort).toHaveBeenCalledTimes(1);
     expect(synth.cancel).toHaveBeenCalled();
   });
+
+  it('ignores late STT and TTS callbacks from cancelled or superseded operations', () => {
+    const { host, getRecognition, getUtterance } = createMockBrowserHost();
+    const adapter = createBrowserVoiceAdapter(host);
+
+    const onResult1 = vi.fn();
+    const onError1 = vi.fn();
+    const onEnd1 = vi.fn();
+    adapter.startListening({ onResult: onResult1, onError: onError1, onEnd: onEnd1 }, 'ar-SA');
+    const rec1 = getRecognition();
+
+    adapter.cancelListening();
+
+    // Late callbacks arriving after cancelListening must be ignored.
+    rec1.onresult?.({
+      results: {
+        length: 1,
+        0: { isFinal: true, length: 1, 0: { transcript: 'نص متأخر ملغى' } },
+      },
+    });
+    rec1.onerror?.({ error: 'network' });
+    rec1.onend?.();
+    expect(onResult1).not.toHaveBeenCalled();
+    expect(onError1).not.toHaveBeenCalled();
+    expect(onEnd1).not.toHaveBeenCalled();
+
+    // Late callbacks from a stopped/superseded utterance must be ignored.
+    const onTtsEnd1 = vi.fn();
+    const onTtsError1 = vi.fn();
+    adapter.speak('الرد الأول', { onEnd: onTtsEnd1, onError: onTtsError1 }, 'ar-SA');
+    const utt1 = getUtterance();
+    adapter.stopSpeaking();
+
+    utt1.onend?.();
+    utt1.onerror?.({ error: 'synthesis-failed' });
+    expect(onTtsEnd1).not.toHaveBeenCalled();
+    expect(onTtsError1).not.toHaveBeenCalled();
+  });
 });

@@ -163,7 +163,8 @@ export function createBrowserVoiceAdapter(
   host: BrowserVoiceHost = typeof window !== 'undefined' ? (window as unknown as BrowserVoiceHost) : {},
 ): VoiceAdapter {
   let activeRecognition: BrowserSpeechRecognition | null = null;
-  let cancelledRecognition = false;
+  let sttGeneration = 0;
+  let ttsGeneration = 0;
   let speaking = false;
 
   function getRecognitionCtor(): BrowserSpeechRecognitionConstructor | null {
@@ -185,6 +186,7 @@ export function createBrowserVoiceAdapter(
   }
 
   function stopSpeaking(): void {
+    ttsGeneration += 1;
     speaking = false;
     if (host.speechSynthesis) {
       try {
@@ -196,8 +198,8 @@ export function createBrowserVoiceAdapter(
   }
 
   function cancelListening(): void {
+    sttGeneration += 1;
     if (!activeRecognition) return;
-    cancelledRecognition = true;
     const current = activeRecognition;
     activeRecognition = null;
     try {
@@ -236,7 +238,7 @@ export function createBrowserVoiceAdapter(
       cancelListening();
     }
 
-    cancelledRecognition = false;
+    const gen = ++sttGeneration;
     const recognition = new Ctor();
     recognition.lang = lang;
     recognition.continuous = false;
@@ -244,11 +246,12 @@ export function createBrowserVoiceAdapter(
     recognition.maxAlternatives = 1;
 
     recognition.onstart = () => {
+      if (gen !== sttGeneration) return;
       callbacks.onStart?.();
     };
 
     recognition.onresult = (event) => {
-      if (cancelledRecognition) return;
+      if (gen !== sttGeneration) return;
       const parts: string[] = [];
       let allFinal = event.results.length > 0;
       for (let i = 0; i < event.results.length; i += 1) {
@@ -263,13 +266,10 @@ export function createBrowserVoiceAdapter(
     };
 
     recognition.onerror = (event) => {
-      const wasCancelled = cancelledRecognition;
       if (activeRecognition === recognition) {
         activeRecognition = null;
       }
-      if (wasCancelled && event.error === 'aborted') {
-        return;
-      }
+      if (gen !== sttGeneration) return;
       callbacks.onError(mapSttError(event.error));
     };
 
@@ -277,6 +277,7 @@ export function createBrowserVoiceAdapter(
       if (activeRecognition === recognition) {
         activeRecognition = null;
       }
+      if (gen !== sttGeneration) return;
       callbacks.onEnd?.();
     };
 
@@ -284,8 +285,12 @@ export function createBrowserVoiceAdapter(
     try {
       recognition.start();
     } catch {
-      activeRecognition = null;
-      callbacks.onError(mapSttError('unknown'));
+      if (activeRecognition === recognition) {
+        activeRecognition = null;
+      }
+      if (gen === sttGeneration) {
+        callbacks.onError(mapSttError('unknown'));
+      }
     }
   }
 
@@ -312,6 +317,7 @@ export function createBrowserVoiceAdapter(
     }
 
     stopSpeaking();
+    const gen = ++ttsGeneration;
 
     const utterance = new UtteranceCtor(trimmed);
     utterance.lang = lang;
@@ -324,16 +330,19 @@ export function createBrowserVoiceAdapter(
     }
 
     utterance.onstart = () => {
+      if (gen !== ttsGeneration) return;
       speaking = true;
       callbacks.onStart?.();
     };
 
     utterance.onend = () => {
+      if (gen !== ttsGeneration) return;
       speaking = false;
       callbacks.onEnd?.();
     };
 
     utterance.onerror = (event) => {
+      if (gen !== ttsGeneration) return;
       speaking = false;
       if (event.error === 'canceled' || event.error === 'interrupted') {
         callbacks.onEnd?.();
@@ -349,11 +358,13 @@ export function createBrowserVoiceAdapter(
     try {
       synth.speak(utterance);
     } catch {
-      speaking = false;
-      callbacks.onError({
-        code: 'tts-failed',
-        message: 'تعذر تشغيل النطق الصوتي في المتصفح. يبقى الرد النصي متاحًا بالكامل.',
-      });
+      if (gen === ttsGeneration) {
+        speaking = false;
+        callbacks.onError({
+          code: 'tts-failed',
+          message: 'تعذر تشغيل النطق الصوتي في المتصفح. يبقى الرد النصي متاحًا بالكامل.',
+        });
+      }
     }
   }
 

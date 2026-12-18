@@ -80,14 +80,14 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
   const [selectedSessionDetails, setSelectedSessionDetails] = useState<ExamDetails | null>(null);
   const [deviceReadingsHistory, setDeviceReadingsHistory] = useState<Reading[]>([]);
 
-  const [persistedMessages, setPersistedMessages] = useState<ChatUiMessage[]>([]);
+  const [persistedBySession, setPersistedBySession] = useState<Record<string, ChatUiMessage[]>>({});
   const [transientBySession, setTransientBySession] = useState<Record<string, ChatUiMessage[]>>({});
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [deviceError, setDeviceError] = useState<string | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [chatError, setChatError] = useState<string | null>(null);
-  const [isSendingChat, setIsSendingChat] = useState(false);
+  const [sendingSessionId, setSendingSessionId] = useState<string | null>(null);
 
   const [mobileTab, setMobileTab] = useState<MobileTab>('exam');
 
@@ -95,6 +95,7 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
   selectedDeviceRef.current = selectedDeviceId;
   const selectedSessionRef = useRef<string | null>(null);
   selectedSessionRef.current = selectedSessionId;
+  const sessionLoadSeqRef = useRef(0);
 
   const selectedDevice = useMemo(
     () => devices.find((d) => d.deviceId === selectedDeviceId) ?? null,
@@ -113,9 +114,9 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
 
   const loadSessionContext = useCallback(
     async (sessionId: string | null) => {
+      const seq = ++sessionLoadSeqRef.current;
       if (!sessionId) {
         setSelectedSessionDetails(null);
-        setPersistedMessages([]);
         return;
       }
       try {
@@ -123,12 +124,17 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
           api.getSessionDetails(sessionId),
           api.getAssistantMessages(sessionId),
         ]);
-        if (selectedSessionRef.current === sessionId || !selectedSessionRef.current) {
+        setPersistedBySession((prev) => ({
+          ...prev,
+          [sessionId]: history.messages.map(toPersistedChatMessage),
+        }));
+        if (seq === sessionLoadSeqRef.current && selectedSessionRef.current === sessionId) {
           setSelectedSessionDetails(details);
-          setPersistedMessages(history.messages.map(toPersistedChatMessage));
         }
       } catch (err) {
-        setSessionError(err instanceof Error ? err.message : 'تعذر تحميل تفاصيل الجلسة.');
+        if (seq === sessionLoadSeqRef.current && selectedSessionRef.current === sessionId) {
+          setSessionError(err instanceof Error ? err.message : 'تعذر تحميل تفاصيل الجلسة.');
+        }
       }
     },
     [api],
@@ -139,9 +145,9 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
       if (!deviceId) {
         setSessions([]);
         setSelectedSessionId(null);
+        selectedSessionRef.current = null;
         setSelectedSessionDetails(null);
         setDeviceReadingsHistory([]);
-        setPersistedMessages([]);
         return;
       }
       try {
@@ -330,7 +336,7 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
       setSelectedSessionId(created.id);
       selectedSessionRef.current = created.id;
       setSelectedSessionDetails({ session: created, readings: [] });
-      setPersistedMessages([]);
+      setPersistedBySession((prev) => ({ ...prev, [created.id]: [] }));
     } catch (err) {
       setSessionError(err instanceof Error ? err.message : 'تعذر بدء جلسة الفحص.');
       if (err instanceof ApiError && err.status === 409) {
@@ -375,14 +381,18 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
     }
   }
 
-  async function handleSendMessage(message: string): Promise<AssistantChatResponse | null> {
-    if (!selectedSession || isSendingChat) return null;
-    setIsSendingChat(true);
+  async function handleSendMessage(
+    targetSessionId: string,
+    targetDeviceId: string,
+    message: string,
+  ): Promise<AssistantChatResponse | null> {
+    if (sendingSessionId !== null) return null;
+    setSendingSessionId(targetSessionId);
     setChatError(null);
     try {
       const response = await api.sendAssistantChat({
-        sessionId: selectedSession.id,
-        deviceId: selectedSession.deviceId,
+        sessionId: targetSessionId,
+        deviceId: targetDeviceId,
         message,
       });
 
@@ -391,8 +401,11 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
         response.providerStatus === 'emergency_override';
 
       if (response.persisted) {
-        const refreshed = await api.getAssistantMessages(selectedSession.id);
-        setPersistedMessages(refreshed.messages.map(toPersistedChatMessage));
+        const refreshed = await api.getAssistantMessages(targetSessionId);
+        setPersistedBySession((prev) => ({
+          ...prev,
+          [targetSessionId]: refreshed.messages.map(toPersistedChatMessage),
+        }));
       } else {
         const nowIso = response.createdAtUtc;
         const transientUser: ChatUiMessage = {
@@ -417,23 +430,27 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
         };
         setTransientBySession((prev) => ({
           ...prev,
-          [selectedSession.id]: [...(prev[selectedSession.id] ?? []), transientUser, transientAssistant],
+          [targetSessionId]: [...(prev[targetSessionId] ?? []), transientUser, transientAssistant],
         }));
       }
       return response;
     } catch (err) {
-      setChatError(err instanceof Error ? err.message : 'تعذر إرسال الرسالة إلى المساعد.');
+      if (selectedSessionRef.current === targetSessionId) {
+        setChatError(err instanceof Error ? err.message : 'تعذر إرسال الرسالة إلى المساعد.');
+      }
       return null;
     } finally {
-      setIsSendingChat(false);
+      setSendingSessionId((current) => (current === targetSessionId ? null : current));
     }
   }
 
   const combinedMessages = useMemo(() => {
     const sid = selectedSession?.id;
-    const transient = sid ? (transientBySession[sid] ?? []) : [];
-    return [...persistedMessages, ...transient];
-  }, [persistedMessages, transientBySession, selectedSession]);
+    if (!sid) return [];
+    const persisted = persistedBySession[sid] ?? [];
+    const transient = transientBySession[sid] ?? [];
+    return [...persisted, ...transient];
+  }, [persistedBySession, transientBySession, selectedSession]);
 
   const activeSessionDetails = useMemo(() => {
     if (!activeSession) return null;
@@ -510,9 +527,10 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
               selectedSession={selectedSession}
               messages={combinedMessages}
               aiAvailable={capabilities?.ai ?? false}
-              isSending={isSendingChat}
+              isSending={sendingSessionId !== null && sendingSessionId === selectedSession?.id}
               error={chatError}
               voiceAdapter={voice}
+              activeSection={mobileTab}
               onSendMessage={handleSendMessage}
             />
           </div>

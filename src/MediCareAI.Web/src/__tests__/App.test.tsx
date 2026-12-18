@@ -388,4 +388,189 @@ describe('App integration', () => {
     expect(screen.getByRole('button', { name: 'تحدث بالعربية' })).toBeDisabled();
     expect(screen.getByLabelText('رسالتك إلى المساعد الصحي')).not.toBeDisabled();
   });
+
+  it('isolates STT/TTS/drafts across sessions and ignores late STT callbacks from prior session', async () => {
+    const user = userEvent.setup();
+    const { api, realtime, activeSession } = buildMocks();
+    const secondSession: ExamSession = {
+      id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+      deviceId: 'esp32-demo',
+      status: 'completed',
+      startedAtUtc: '2026-12-18T10:00:00Z',
+      endedAtUtc: '2026-12-18T10:15:00Z',
+      source: 'simulation',
+    };
+    const voiceMock = buildVoiceMock();
+
+    vi.mocked(api.listSessions).mockResolvedValue([activeSession, secondSession]);
+    vi.mocked(api.getSessionDetails).mockImplementation(async (sid) => ({
+      session: sid === secondSession.id ? secondSession : activeSession,
+      readings: [],
+    }));
+    vi.mocked(api.getAssistantMessages).mockImplementation(async (sid) => ({
+      sessionId: sid,
+      deviceId: 'esp32-demo',
+      messages: [],
+    }));
+
+    render(<App apiClient={api} realtimeClient={realtime} voiceAdapter={voiceMock.adapter} />);
+    await screen.findByText(/نموذج جامعي تعليمي/);
+
+    // Start Push-to-talk in session A and capture its callbacks before switching.
+    await user.click(screen.getByRole('button', { name: 'تحدث بالعربية' }));
+    const staleSttCallbacks = voiceMock.getSttCallbacks()!;
+    act(() => {
+      staleSttCallbacks.onResult('نص الجلسة الأولى', true);
+    });
+    const textarea = screen.getByLabelText('رسالتك إلى المساعد الصحي') as HTMLTextAreaElement;
+    expect(textarea.value).toBe('نص الجلسة الأولى');
+
+    // Switch to session B -> must cancel listening, stop speaking, and isolate textarea.
+    const sessionBButton = screen.getByRole('button', { name: /bbbbbbbb/ });
+    await user.click(sessionBButton);
+
+    await waitFor(() => {
+      expect(textarea.value).toBe('');
+    });
+    expect(voiceMock.adapter.cancelListening).toHaveBeenCalled();
+    expect(voiceMock.adapter.stopSpeaking).toHaveBeenCalled();
+
+    // Late STT result and error from cancelled session A must NOT leak into session B.
+    act(() => {
+      staleSttCallbacks.onResult('تسرب متأخر من الجلسة الأولى', true);
+      staleSttCallbacks.onError({ code: 'network', message: 'خطأ متأخر من الجلسة الأولى' });
+    });
+    expect(textarea.value).toBe('');
+    expect(screen.queryByText(/خطأ متأخر من الجلسة الأولى/)).not.toBeInTheDocument();
+  });
+
+  it('prevents late async chat replies from leaking into another session or auto-speaking', async () => {
+    const user = userEvent.setup();
+    const { api, realtime, activeSession } = buildMocks();
+    const secondSession: ExamSession = {
+      id: 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb',
+      deviceId: 'esp32-demo',
+      status: 'completed',
+      startedAtUtc: '2026-12-18T10:00:00Z',
+      endedAtUtc: '2026-12-18T10:15:00Z',
+      source: 'simulation',
+    };
+    const voiceMock = buildVoiceMock();
+
+    const storedBySession: Record<string, { id: string; role: 'user' | 'assistant'; content: string; provider: string; createdAtUtc: string }[]> = {
+      [activeSession.id]: [],
+      [secondSession.id]: [],
+    };
+
+    vi.mocked(api.listSessions).mockResolvedValue([activeSession, secondSession]);
+    vi.mocked(api.getSessionDetails).mockImplementation(async (sid) => ({
+      session: sid === secondSession.id ? secondSession : activeSession,
+      readings: [],
+    }));
+    vi.mocked(api.getAssistantMessages).mockImplementation(async (sid) => ({
+      sessionId: sid,
+      deviceId: 'esp32-demo',
+      messages: storedBySession[sid] ?? [],
+    }));
+
+    let resolveChat!: (value: AssistantChatResponse) => void;
+    vi.mocked(api.sendAssistantChat).mockImplementation(
+      () =>
+        new Promise<AssistantChatResponse>((resolve) => {
+          resolveChat = resolve;
+        }),
+    );
+
+    render(<App apiClient={api} realtimeClient={realtime} voiceAdapter={voiceMock.adapter} />);
+    await screen.findByText(/نموذج جامعي تعليمي/);
+
+    // Enable auto-speak to verify stale reply won't speak in session B.
+    await user.click(screen.getByLabelText('قراءة الرد تلقائيًا'));
+
+    const textarea = screen.getByLabelText('رسالتك إلى المساعد الصحي') as HTMLTextAreaElement;
+    await user.type(textarea, 'سؤال الجلسة الأولى');
+    await user.click(screen.getByRole('button', { name: 'إرسال السؤال' }));
+
+    // Switch to session B BEFORE session A's chat request resolves, and type a draft in session B.
+    await user.click(screen.getByRole('button', { name: /bbbbbbbb/ }));
+    await waitFor(() => {
+      expect(textarea.value).toBe('');
+    });
+    await user.type(textarea, 'مسودة الجلسة الثانية');
+
+    // Now resolve session A's late response.
+    const lateReply: AssistantChatResponse = {
+      replyId: 'late-reply-a',
+      sessionId: activeSession.id,
+      deviceId: 'esp32-demo',
+      language: 'ar',
+      reply: 'رد متأخر يخص الجلسة الأولى فقط',
+      provider: 'fake',
+      providerStatus: 'ready',
+      simulation: true,
+      createdAtUtc: new Date().toISOString(),
+      contextSummary: {
+        sessionStatus: 'active',
+        readingCount: 0,
+        latestReadingId: null,
+        latestReadingAtUtc: null,
+        reliability: 'none',
+        isStale: false,
+        missingFields: [],
+        unreliableFields: [],
+      },
+      safetyFlags: ['educational_simulation_only'],
+      persisted: true,
+    };
+    storedBySession[activeSession.id] = [
+      {
+        id: 'u-a',
+        role: 'user',
+        content: 'سؤال الجلسة الأولى',
+        provider: 'fake',
+        createdAtUtc: lateReply.createdAtUtc,
+      },
+      {
+        id: lateReply.replyId,
+        role: 'assistant',
+        content: lateReply.reply,
+        provider: 'fake',
+        createdAtUtc: lateReply.createdAtUtc,
+      },
+    ];
+
+    await act(async () => {
+      resolveChat(lateReply);
+    });
+
+    // Session B must NOT display session A's reply, must keep its own draft, and must NOT auto-speak.
+    expect(screen.queryByText('رد متأخر يخص الجلسة الأولى فقط')).not.toBeInTheDocument();
+    expect(textarea.value).toBe('مسودة الجلسة الثانية');
+    expect(voiceMock.adapter.speak).not.toHaveBeenCalled();
+
+    // Switching back to session A displays session A's stored reply cleanly.
+    await user.click(screen.getByRole('button', { name: /aaaaaaaa/ }));
+    expect(await screen.findByText('رد متأخر يخص الجلسة الأولى فقط')).toBeInTheDocument();
+  });
+
+  it('stops active microphone recording when leaving the chat view or hiding the tab', async () => {
+    const user = userEvent.setup();
+    const { api, realtime } = buildMocks();
+    const voiceMock = buildVoiceMock();
+
+    render(<App apiClient={api} realtimeClient={realtime} voiceAdapter={voiceMock.adapter} />);
+    await screen.findByText(/نموذج جامعي تعليمي/);
+
+    // Switch to mobile chat tab, start recording, then leave to devices tab.
+    await user.click(screen.getByRole('button', { name: 'المحادثة' }));
+    await user.click(screen.getByRole('button', { name: 'تحدث بالعربية' }));
+    expect(screen.getByText(/جارٍ الاستماع للميكروفون/)).toBeInTheDocument();
+
+    const cancelCountBeforeLeave = vi.mocked(voiceMock.adapter.cancelListening).mock.calls.length;
+    await user.click(screen.getByRole('button', { name: 'الأجهزة' }));
+    expect(vi.mocked(voiceMock.adapter.cancelListening).mock.calls.length).toBeGreaterThan(
+      cancelCountBeforeLeave,
+    );
+    expect(screen.queryByText(/جارٍ الاستماع للميكروفون/)).not.toBeInTheDocument();
+  });
 });
