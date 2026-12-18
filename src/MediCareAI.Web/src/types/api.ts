@@ -16,6 +16,7 @@ export interface CapabilitiesResponse {
   ai: boolean;
   aiMode: string;
   voice: boolean;
+  voiceMode?: string;
   measurements: string[];
 }
 

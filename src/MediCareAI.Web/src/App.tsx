@@ -9,7 +9,9 @@ import {
   createSimulationHubClient,
   type SimulationRealtimeClient,
 } from './realtime/simulationHub';
+import { createBrowserVoiceAdapter, type VoiceAdapter } from './voice/voiceAdapter';
 import type {
+  AssistantChatResponse,
   AssistantMessageRecord,
   CapabilitiesResponse,
   ChatUiMessage,
@@ -27,6 +29,7 @@ type MobileTab = 'exam' | 'chat' | 'history' | 'devices';
 export interface AppProps {
   apiClient?: MediCareApiClient;
   realtimeClient?: SimulationRealtimeClient;
+  voiceAdapter?: VoiceAdapter;
 }
 
 function toPersistedChatMessage(record: AssistantMessageRecord): ChatUiMessage {
@@ -55,12 +58,13 @@ function upsertSession(list: ExamSession[], session: ExamSession): ExamSession[]
   );
 }
 
-export function App({ apiClient, realtimeClient }: AppProps) {
+export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
   const api = useMemo(() => apiClient ?? createApiClient(), [apiClient]);
   const realtime = useMemo(
     () => realtimeClient ?? createSimulationHubClient(),
     [realtimeClient],
   );
+  const voice = useMemo(() => voiceAdapter ?? createBrowserVoiceAdapter(), [voiceAdapter]);
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [capabilities, setCapabilities] = useState<CapabilitiesResponse | null>(null);
@@ -246,9 +250,10 @@ export function App({ apiClient, realtimeClient }: AppProps) {
     void resyncAll();
     startRealtime();
     return () => {
+      voice.dispose();
       void realtime.stop();
     };
-  }, [resyncAll, startRealtime, realtime]);
+  }, [resyncAll, startRealtime, realtime, voice]);
 
   async function handleSelectDevice(deviceId: string) {
     if (deviceId === selectedDeviceId) return;
@@ -370,8 +375,8 @@ export function App({ apiClient, realtimeClient }: AppProps) {
     }
   }
 
-  async function handleSendMessage(message: string): Promise<boolean> {
-    if (!selectedSession || isSendingChat) return false;
+  async function handleSendMessage(message: string): Promise<AssistantChatResponse | null> {
+    if (!selectedSession || isSendingChat) return null;
     setIsSendingChat(true);
     setChatError(null);
     try {
@@ -415,10 +420,10 @@ export function App({ apiClient, realtimeClient }: AppProps) {
           [selectedSession.id]: [...(prev[selectedSession.id] ?? []), transientUser, transientAssistant],
         }));
       }
-      return true;
+      return response;
     } catch (err) {
       setChatError(err instanceof Error ? err.message : 'تعذر إرسال الرسالة إلى المساعد.');
-      return false;
+      return null;
     } finally {
       setIsSendingChat(false);
     }
@@ -507,6 +512,7 @@ export function App({ apiClient, realtimeClient }: AppProps) {
               aiAvailable={capabilities?.ai ?? false}
               isSending={isSendingChat}
               error={chatError}
+              voiceAdapter={voice}
               onSendMessage={handleSendMessage}
             />
           </div>
