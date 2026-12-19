@@ -7,6 +7,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
@@ -98,6 +100,70 @@ jobs:
           kill "$pub_pid"
           wait "$pub_pid" || true
           pub_pid=
+      - name: R05 SQLite backward compatibility from R01 (0558fa9b) to published Clean Architecture build
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          r01_dir="$temp/r01"
+          pub_dir="$temp/publish"
+          db_path="$temp/r05-compat.db"
+          state_file="$temp/r05-state.json"
+          export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
+          export MEDICARE_DB_PATH="$db_path"
+          trap 'if [[ -n "${srv_pid:-}" ]]; then kill "$srv_pid" 2>/dev/null || true; fi; git worktree remove --force "$r01_dir" 2>/dev/null || true; cat "$temp/r01.log" 2>/dev/null || true; cat "$temp/r05.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          wait_ready() {
+            for i in {1..30}; do
+              if curl -fsS http://127.0.0.1:5109/health >/dev/null 2>&1; then return; fi
+              sleep 1
+            done
+            return 1
+          }
+          # 1. Seed SQLite DB using the real R01 binary at SHA 0558fa9b37b42a39fcd837adc399f6220619f283
+          git worktree add --detach "$r01_dir" 0558fa9b37b42a39fcd837adc399f6220619f283
+          dotnet build "$r01_dir/src/MediCareAI.Api/MediCareAI.Api.csproj" -c Release
+          dotnet "$r01_dir/src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll" --urls http://127.0.0.1:5109 >> "$temp/r01.log" 2>&1 &
+          srv_pid=$!
+          wait_ready
+          python3 scripts/r05_db_compat_smoke.py \
+            --phase seed-r01 \
+            --base-url http://127.0.0.1:5109 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --db-path "$db_path" \
+            --state-file "$state_file"
+          kill "$srv_pid"
+          wait "$srv_pid" || true
+          srv_pid=
+          git worktree remove --force "$r01_dir"
+
+          # 2. Publish current Clean Architecture API and open the exact R01 DB standalone from /tmp
+          dotnet publish src/MediCareAI.Api/MediCareAI.Api.csproj -c Release -o "$pub_dir"
+          (cd /tmp && exec dotnet "$pub_dir/MediCareAI.Api.dll" --urls http://127.0.0.1:5109) >> "$temp/r05.log" 2>&1 &
+          srv_pid=$!
+          wait_ready
+          python3 scripts/r05_db_compat_smoke.py \
+            --phase verify-and-extend \
+            --base-url http://127.0.0.1:5109 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --db-path "$db_path" \
+            --state-file "$state_file"
+          kill "$srv_pid"
+          wait "$srv_pid" || true
+          srv_pid=
+
+          # 3. Restart published binary and confirm persistence + SQLite integrity across restart
+          (cd /tmp && exec dotnet "$pub_dir/MediCareAI.Api.dll" --urls http://127.0.0.1:5109) >> "$temp/r05.log" 2>&1 &
+          srv_pid=$!
+          wait_ready
+          python3 scripts/r05_db_compat_smoke.py \
+            --phase verify-restart \
+            --base-url http://127.0.0.1:5109 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --db-path "$db_path" \
+            --state-file "$state_file"
+          kill "$srv_pid"
+          wait "$srv_pid" || true
+          srv_pid=
       - name: P09-A HTTPS, WSS SignalR, MQTT TLS, RBAC and Playwright E2E tests
         shell: bash
         run: |

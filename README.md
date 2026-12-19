@@ -160,6 +160,7 @@ Automated Web UI & parity test commands:
 - Unit & static security tests (Node.js built-in runner, zero npm dependencies): `node --test tests/wwwroot/wwwroot.test.mjs`
 - Live Same-Origin HTTP/HTTPS/WSS smoke test: `python3 scripts/wwwroot_smoke.py --base-url <url>`
 - Real-browser Playwright E2E parity & security test: `python3 tests/wwwroot/e2e_playwright.py --base-url <url>`
+- R01 (`0558fa9b`) -> Current SQLite backward-compatibility, publish, and restart verification: `python3 scripts/r05_db_compat_smoke.py` (executed automatically in GitHub Actions against an ephemeral R01 worktree DB opened by the published Clean Architecture binary)
 
 ## Secure network connectivity, TLS & Web Auth (P09-A — 0.9.0)
 
