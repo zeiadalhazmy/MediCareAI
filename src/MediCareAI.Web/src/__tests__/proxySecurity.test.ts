@@ -11,6 +11,7 @@ describe('resolveTrustedLoopbackTarget', () => {
     expect(resolveTrustedLoopbackTarget()).toBe('http://127.0.0.1:5100');
     expect(resolveTrustedLoopbackTarget('')).toBe('http://127.0.0.1:5100');
     expect(resolveTrustedLoopbackTarget('http://127.0.0.1:5200')).toBe('http://127.0.0.1:5200');
+    expect(resolveTrustedLoopbackTarget('https://127.0.0.1:5443')).toBe('https://127.0.0.1:5443');
     expect(resolveTrustedLoopbackTarget('http://[::1]:5100')).toBe('http://[::1]:5100');
   });
 

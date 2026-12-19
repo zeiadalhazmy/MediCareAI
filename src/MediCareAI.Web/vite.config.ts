@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import https from 'node:https';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { defineConfig, type Plugin, type ProxyOptions } from 'vite';
@@ -37,6 +39,7 @@ function attachLoopbackGuard(
     } | null;
   },
   port: number,
+  scheme: 'http' | 'https',
 ) {
   server.middlewares.use((req, res, next) => {
     if (!isAllowedHostHeader(req.headers, port)) {
@@ -44,7 +47,7 @@ function attachLoopbackGuard(
       return;
     }
     if (isProtectedProxyPath(req.url)) {
-      const check = validateProxyRequest(req, port, false);
+      const check = validateProxyRequest(req, port, false, scheme);
       if (!check.allowed) {
         writeForbiddenHttp(res, check.reason);
         return;
@@ -62,7 +65,7 @@ function attachLoopbackGuard(
     httpServer.removeAllListeners('upgrade');
     httpServer.on('upgrade', (req, socket, head) => {
       if (isProtectedProxyPath(req.url)) {
-        const check = validateProxyRequest(req, port, true);
+        const check = validateProxyRequest(req, port, true, scheme);
         if (!check.allowed) {
           writeForbiddenWs(socket);
           return;
@@ -78,14 +81,14 @@ function attachLoopbackGuard(
   };
 }
 
-function medicareLoopbackGuardPlugin(port: number): Plugin {
+function medicareLoopbackGuardPlugin(port: number, scheme: 'http' | 'https'): Plugin {
   return {
     name: 'medicare-loopback-proxy-guard',
     configureServer(server) {
-      return attachLoopbackGuard(server, port);
+      return attachLoopbackGuard(server, port, scheme);
     },
     configurePreviewServer(server) {
-      return attachLoopbackGuard(server, port);
+      return attachLoopbackGuard(server, port, scheme);
     },
   };
 }
@@ -96,13 +99,20 @@ function medicareLoopbackGuardPlugin(port: number): Plugin {
  * - MEDICARE_ADMIN_KEY is read ONLY on the Node.js server side and attached ONLY
  *   after request Host/Origin validation succeeds — never exposed to browser JS.
  */
-function buildLoopbackProxy(port: number): Record<string, ProxyOptions> {
+function buildLoopbackProxy(port: number, scheme: 'http' | 'https'): Record<string, ProxyOptions> {
   const apiTarget = resolveTrustedLoopbackTarget(process.env.MEDICARE_API_URL);
   const adminKey = process.env.MEDICARE_ADMIN_KEY;
+  const caPath = process.env.MEDICARE_TLS_CA_PATH?.trim();
+
+  // Always enforce certificate verification (secure: true); optional custom CA for local self-signed dev certs.
+  const httpsAgent =
+    apiTarget.startsWith('https://') && caPath
+      ? new https.Agent({ ca: fs.readFileSync(caPath), rejectUnauthorized: true })
+      : undefined;
 
   const configureProtectedProxy = (isHub: boolean): ProxyOptions['configure'] => (proxy) => {
     proxy.on('proxyReq', (proxyReq, req) => {
-      const check = validateProxyRequest(req, port, false);
+      const check = validateProxyRequest(req, port, false, scheme);
       if (!check.allowed) {
         proxyReq.destroy();
         return;
@@ -114,7 +124,7 @@ function buildLoopbackProxy(port: number): Record<string, ProxyOptions> {
 
     if (isHub) {
       proxy.on('proxyReqWs', (proxyReq, req) => {
-        const check = validateProxyRequest(req, port, true);
+        const check = validateProxyRequest(req, port, true, scheme);
         if (!check.allowed) {
           proxyReq.destroy();
           return;
@@ -130,15 +140,21 @@ function buildLoopbackProxy(port: number): Record<string, ProxyOptions> {
     '/health': {
       target: apiTarget,
       changeOrigin: false,
+      secure: true,
+      agent: httpsAgent,
     },
     '/api': {
       target: apiTarget,
       changeOrigin: false,
+      secure: true,
+      agent: httpsAgent,
       configure: configureProtectedProxy(false),
     },
     '/hubs': {
       target: apiTarget,
       changeOrigin: false,
+      secure: true,
+      agent: httpsAgent,
       ws: true,
       configure: configureProtectedProxy(true),
     },
@@ -147,15 +163,23 @@ function buildLoopbackProxy(port: number): Record<string, ProxyOptions> {
 
 export default defineConfig(() => {
   const port = DEFAULT_PROXY_PORT;
-  const proxy = buildLoopbackProxy(port);
+  const webCertPath = process.env.MEDICARE_WEB_TLS_CERT_PATH?.trim();
+  const webKeyPath = process.env.MEDICARE_WEB_TLS_KEY_PATH?.trim();
+  const httpsOptions =
+    webCertPath && webKeyPath
+      ? { cert: fs.readFileSync(webCertPath), key: fs.readFileSync(webKeyPath) }
+      : undefined;
+  const scheme: 'http' | 'https' = httpsOptions ? 'https' : 'http';
+  const proxy = buildLoopbackProxy(port, scheme);
 
   return {
-    plugins: [react(), medicareLoopbackGuardPlugin(port)],
+    plugins: [react(), medicareLoopbackGuardPlugin(port, scheme)],
     server: {
       host: DEFAULT_PROXY_HOST,
       port,
       strictPort: true,
       allowedHosts: [DEFAULT_PROXY_HOST],
+      https: httpsOptions,
       proxy,
     },
     preview: {
@@ -163,6 +187,7 @@ export default defineConfig(() => {
       port,
       strictPort: true,
       allowedHosts: [DEFAULT_PROXY_HOST],
+      https: httpsOptions,
       proxy,
     },
   };

@@ -81,9 +81,10 @@ export function validateProxyRequest(
   req: { method?: string; url?: string; headers: IncomingHttpHeaders },
   port: number = DEFAULT_PROXY_PORT,
   isWebSocket: boolean = false,
+  scheme: 'http' | 'https' = 'http',
 ): ProxyValidationResult {
   const expectedHost = `${DEFAULT_PROXY_HOST}:${port}`;
-  const expectedOrigin = `http://${expectedHost}`;
+  const expectedOrigin = `${scheme}://${expectedHost}`;
 
   if (!isAllowedHostHeader(req.headers, port)) {
     return {

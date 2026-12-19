@@ -72,12 +72,17 @@ function buildMocks() {
     getHealth: vi.fn().mockResolvedValue({
       status: 'ready',
       mode: 'simulation',
-      version: '0.8.0',
+      version: '0.9.0',
+      networkMode: 'loopback',
     }),
     getCapabilities: vi.fn().mockResolvedValue({
       mode: 'simulation',
+      networkMode: 'loopback',
+      httpsRequired: false,
+      webAuth: true,
       realPatientData: false,
       mqtt: true,
+      mqttTls: false,
       mqttMode: 'local-simulation-ingress',
       persistence: true,
       deviceAuthentication: true,
@@ -86,8 +91,22 @@ function buildMocks() {
       ai: true,
       aiMode: 'fake-simulation',
       voice: false,
+      voiceMode: 'browser-client-optional',
       measurements: ['temperatureC', 'heartRateBpm', 'spo2Percent'],
     }),
+    getCurrentAuth: vi.fn().mockResolvedValue({
+      authenticated: true,
+      username: 'admin-key',
+      role: 'admin',
+      authMethod: 'admin-key',
+    }),
+    login: vi.fn().mockResolvedValue({
+      authenticated: true,
+      username: 'operator',
+      role: 'user',
+      authMethod: 'cookie',
+    }),
+    logout: vi.fn().mockResolvedValue(undefined),
     listDevices: vi.fn().mockResolvedValue([{ deviceId: 'esp32-demo', active: true }]),
     registerDevice: vi.fn().mockResolvedValue({ deviceId: 'esp32-new', deviceKey: 'ONE_TIME_SECRET' }),
     revokeDevice: vi.fn().mockResolvedValue(undefined),
@@ -136,8 +155,8 @@ describe('App integration', () => {
     render(<App apiClient={api} realtimeClient={realtime} />);
 
     expect(await screen.findByText(/نموذج جامعي تعليمي/i)).toBeInTheDocument();
-    expect(screen.getByText(/الإصدار 0\.8\.0/)).toBeInTheDocument();
-    expect(screen.getByText('متصل لحظيًا (SignalR)')).toBeInTheDocument();
+    expect(await screen.findByText('متصل لحظيًا (SignalR)')).toBeInTheDocument();
+    expect(screen.getByText(/الإصدار 0\.9\.0/)).toBeInTheDocument();
 
     // Reading from another device must be ignored so device readings never mix.
     const foreignReading: Reading = {
@@ -572,5 +591,42 @@ describe('App integration', () => {
       cancelCountBeforeLeave,
     );
     expect(screen.queryByText(/جارٍ الاستماع للميكروفون/)).not.toBeInTheDocument();
+  });
+
+  it('requires login when unauthenticated, enforces User role restrictions, and logs out cleanly', async () => {
+    const user = userEvent.setup();
+    const { api, realtime } = buildMocks();
+
+    vi.mocked(api.getCurrentAuth).mockResolvedValueOnce(null);
+    vi.mocked(api.getCurrentAuth).mockResolvedValue({
+      authenticated: true,
+      username: 'operator',
+      role: 'user',
+      authMethod: 'cookie',
+    });
+
+    render(<App apiClient={api} realtimeClient={realtime} />);
+
+    // Unauthenticated view shows login panel and does not start SignalR or load devices.
+    expect(await screen.findByText('تسجيل الدخول إلى واجهة MediCareAI')).toBeInTheDocument();
+    expect(api.listDevices).not.toHaveBeenCalled();
+    expect(realtime.start).not.toHaveBeenCalled();
+
+    // Sign in as User (operator).
+    await user.type(screen.getByLabelText('اسم المستخدم'), 'operator');
+    await user.type(screen.getByLabelText('كلمة المرور'), 'StrongOperatorPass123!');
+    await user.click(screen.getByRole('button', { name: 'تسجيل الدخول' }));
+
+    expect(await screen.findByText('الدور: مستخدم (User)')).toBeInTheDocument();
+    expect(
+      screen.getByText(/تسجيل الأجهزة وإلغاء الوصول محصور بصلاحية المسؤول/),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'تسجيل جهاز محاكاة' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'إلغاء الوصول' })).not.toBeInTheDocument();
+
+    // Sign out returns to login panel and clears session.
+    await user.click(screen.getByRole('button', { name: 'تسجيل الخروج' }));
+    expect(await screen.findByText('تسجيل الدخول إلى واجهة MediCareAI')).toBeInTheDocument();
+    expect(api.logout).toHaveBeenCalledTimes(1);
   });
 });

@@ -78,3 +78,55 @@ jobs:
           export MEDICARE_AI_PROVIDER=Unavailable
           start
           python3 scripts/assistant_smoke.py "$temp/assistant-state.json" --provider-unavailable
+          kill "$pid"
+          wait "$pid" || true
+          pid=
+      - name: P09-A HTTPS, WSS SignalR, MQTT TLS and RBAC security smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'if [[ -n "${sec_pid:-}" ]]; then kill "$sec_pid" 2>/dev/null || true; fi; cat "$temp/secure-server.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=MediCareAI Test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout "$temp/ca.key" -out "$temp/ca.pem" >/dev/null 2>&1
+          cat > "$temp/san.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          req_extensions = v3_req
+          prompt = no
+          [dn]
+          CN = 127.0.0.1
+          [v3_req]
+          subjectAltName = IP:127.0.0.1,DNS:localhost
+          basicConstraints = CA:FALSE
+          keyUsage = digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          EOF
+          openssl req -newkey rsa:2048 -nodes -keyout "$temp/server.key" -out "$temp/server.csr" -config "$temp/san.cnf" >/dev/null 2>&1
+          openssl x509 -req -in "$temp/server.csr" -CA "$temp/ca.pem" -CAkey "$temp/ca.key" -CAcreateserial \
+            -out "$temp/server.pem" -days 1 -extensions v3_req -extfile "$temp/san.cnf" >/dev/null 2>&1
+          export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
+          export MEDICARE_ADMIN_USERNAME=admin
+          export MEDICARE_ADMIN_PASSWORD=$(openssl rand -hex 16)
+          export MEDICARE_USER_USERNAME=operator
+          export MEDICARE_USER_PASSWORD=$(openssl rand -hex 16)
+          export MEDICARE_NETWORK_MODE=lan-demo
+          export MEDICARE_LAN_ALLOWED_CIDRS="127.0.0.1/32,192.168.50.0/24"
+          export MEDICARE_TLS_CA_PATH="$temp/ca.pem"
+          export MEDICARE_TLS_CERT_PATH="$temp/server.pem"
+          export MEDICARE_TLS_KEY_PATH="$temp/server.key"
+          export MEDICARE_MQTT_ENABLED=true
+          export MEDICARE_MQTT_TLS_ENABLED=true
+          export MEDICARE_MQTT_TLS_PORT=8883
+          export MEDICARE_DB_PATH="$temp/secure-medicare.db"
+          export MEDICARE_API_DLL="src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll"
+          export MEDICARE_SECURE_URL="https://127.0.0.1:5443"
+          dotnet "$MEDICARE_API_DLL" --urls https://127.0.0.1:5443 >> "$temp/secure-server.log" 2>&1 &
+          sec_pid=$!
+          for i in {1..30}; do
+            if curl -fsS --cacert "$temp/ca.pem" https://127.0.0.1:5443/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          /tmp/medicare-test-venv/bin/python scripts/security_smoke.py

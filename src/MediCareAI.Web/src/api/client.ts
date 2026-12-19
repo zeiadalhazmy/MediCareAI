@@ -2,6 +2,7 @@ import type {
   AssistantChatRequest,
   AssistantChatResponse,
   AssistantHistoryResponse,
+  AuthSessionInfo,
   CapabilitiesResponse,
   DeviceInfo,
   DeviceRegistrationResponse,
@@ -36,6 +37,9 @@ export class ApiError extends Error {
 export interface MediCareApiClient {
   getHealth(): Promise<HealthResponse>;
   getCapabilities(): Promise<CapabilitiesResponse>;
+  getCurrentAuth(): Promise<AuthSessionInfo | null>;
+  login(username: string, password: string): Promise<AuthSessionInfo>;
+  logout(): Promise<void>;
   listDevices(): Promise<DeviceInfo[]>;
   registerDevice(deviceId: string): Promise<DeviceRegistrationResponse>;
   revokeDevice(deviceId: string): Promise<void>;
@@ -58,10 +62,10 @@ function extractErrorMessage(status: number, payload?: ApiErrorPayload): string 
   }
   if (payload?.title) return payload.title;
   if (status === 401) {
-    return 'فشلت المصادقة الإدارية (401). تأكد من تشغيل خادم التطوير المحلي بنفس متغير البيئة MEDICARE_ADMIN_KEY.';
+    return 'يلزم تسجيل الدخول أو التحقق من المصادقة (401).';
   }
   if (status === 403) {
-    return 'الوصول مرفوض (403): الخادم مقيد بالاتصال المحلي Loopback فقط في مرحلة المحاكاة.';
+    return 'الوصول مرفوض (403): لا تملك الصلاحية المطلوبة أو أن المصدر/البروتوكول غير مصرح به.';
   }
   if (status === 404) return 'المورد المطلوب غير موجود (404).';
   if (status === 409) return 'تعارض في حالة المورد (409). يرجى تحديث البيانات والمحاولة مجددًا.';
@@ -82,6 +86,7 @@ export function createApiClient(baseUrl = ''): MediCareApiClient {
       response = await fetch(`${baseUrl}${path}`, {
         ...init,
         headers,
+        credentials: 'same-origin',
         cache: 'no-store',
       });
     } catch {
@@ -113,6 +118,23 @@ export function createApiClient(baseUrl = ''): MediCareApiClient {
   return {
     getHealth: () => request<HealthResponse>('/health'),
     getCapabilities: () => request<CapabilitiesResponse>('/api/v1/capabilities'),
+    getCurrentAuth: async () => {
+      try {
+        return await request<AuthSessionInfo>('/api/v1/auth/me');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) return null;
+        throw err;
+      }
+    },
+    login: (username, password) =>
+      request<AuthSessionInfo>('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      }),
+    logout: () =>
+      request<void>('/api/v1/auth/logout', {
+        method: 'POST',
+      }),
     listDevices: () => request<DeviceInfo[]>('/api/v1/devices'),
     registerDevice: (deviceId) =>
       request<DeviceRegistrationResponse>('/api/v1/devices', {

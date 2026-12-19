@@ -2,12 +2,17 @@ export interface HealthResponse {
   status: string;
   mode: string;
   version: string;
+  networkMode?: string;
 }
 
 export interface CapabilitiesResponse {
   mode: string;
+  networkMode?: string;
+  httpsRequired?: boolean;
+  webAuth?: boolean;
   realPatientData: boolean;
   mqtt: boolean;
+  mqttTls?: boolean;
   mqttMode: string;
   persistence: boolean;
   deviceAuthentication: boolean;
@@ -18,6 +23,16 @@ export interface CapabilitiesResponse {
   voice: boolean;
   voiceMode?: string;
   measurements: string[];
+}
+
+export type AppRole = 'admin' | 'user';
+
+export interface AuthSessionInfo {
+  authenticated: boolean;
+  username: string;
+  role: AppRole;
+  authMethod: 'cookie' | 'admin-key';
+  expiresAtUtc?: string | null;
 }
 
 export interface DeviceInfo {

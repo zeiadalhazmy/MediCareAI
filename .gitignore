@@ -7,6 +7,8 @@
 *.db-wal
 *.db-shm
 *.pfx
+*.pem
+*.key
 appsettings.Local.json
 node_modules/
 src/MediCareAI.Web/dist/

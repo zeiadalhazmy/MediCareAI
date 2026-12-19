@@ -3,8 +3,6 @@ using Microsoft.AspNetCore.SignalR;
 
 public sealed record RealtimeEvent(string Method, object Payload);
 
-public sealed class RequireAdminKeyMetadata;
-
 public sealed class SimulationHub : Hub;
 
 public sealed class RealtimeEventBus

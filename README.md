@@ -1,4 +1,4 @@
-# MediCareAI — Backend & Web UI 0.8.0
+# MediCareAI — Backend & Web UI 0.9.0
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
@@ -46,7 +46,7 @@ pwsh -NoProfile -File scripts/smoke.ps1
 
 ## المراحل القادمة
 
-- تأمين الشبكة والمصادقة (P09)، وتوصيل وبرمجة ESP32 (P10–P11).
+- أوامر الجلسة ونبضات الاتصال للجهاز (P09-B)، وتوصيل وبرمجة ESP32 (P10–P11).
 - اختبار MLX90614 وMAX301xx وHW-511 والتحقق من جودة القياس.
 - الصوت عبر ESP32 الثانية والميكروفون والسماعتين بعد تحديد دائرة التشغيل.
 - الذكاء الاصطناعي والمحادثة العربية دون تشخيص نهائي أو وصف أدوية.
@@ -110,7 +110,7 @@ Assistant regression tests: `python3 scripts/assistant_smoke.py <state-file>`, t
 
 ## Web UI (Arabic RTL — React + TypeScript + Vite)
 
-Located in `src/MediCareAI.Web/` (`0.8.0`). Provides an Arabic RTL responsive dashboard for desktop and mobile covering:
+Located in `src/MediCareAI.Web/` (`0.9.0`). Provides an Arabic RTL responsive dashboard for desktop and mobile covering:
 - Clear simulation/educational disclaimer banner and live service/SignalR/AI status indicators.
 - Devices panel (register simulated devices with a one-time dismissible key display never persisted in the browser, select device, revoke access; `active` explicitly noted as registration validity only).
 - Exam session controls (start/finish/cancel with in-flight locks preventing duplicate creation) and live vital metric cards (strictly distinguishing `0` from absent `null` = `غير متاح`, flagging missing/stale/unreliable measurements, and isolating devices).
@@ -147,3 +147,28 @@ npm run dev
 ```
 
 Open `http://127.0.0.1:5173`. End-to-end proxy and secret-isolation smoke check: `python3 scripts/web_proxy_smoke.py` against `npm run preview` and the running backend. GitHub Actions runs frontend typecheck, unit/component tests, production build, bundle secret checks, and live proxy integration alongside all backend tests.
+
+## Secure network connectivity, TLS & Web Auth (P09-A — 0.9.0)
+
+### Network modes (Loopback default vs Safe LAN demo)
+
+- **Default (`MEDICARE_NETWORK_MODE=loopback`):** accepts loopback (`127.0.0.1` / `::1`) only. All prior HTTP/MQTT/SignalR local simulation workflows remain intact.
+- **Opt-in Safe LAN Demo (`MEDICARE_NETWORK_MODE=lan-demo`):** designed for an isolated demo Wi-Fi network (never exposed to the public internet) and fails fast on startup unless ALL of the following are configured:
+  - TLS certificate (`MEDICARE_TLS_CERT_PATH` + `MEDICARE_TLS_KEY_PATH`, or `MEDICARE_TLS_PFX_PATH` + optional `MEDICARE_TLS_PFX_PASSWORD`) enforcing TLS 1.2/1.3 for HTTPS/WSS (`--urls https://<private-lan-ip>:5443`). Plaintext HTTP is rejected with `403`.
+  - Explicit private CIDR allowlist (`MEDICARE_LAN_ALLOWED_CIDRS`, e.g. `127.0.0.1/32,192.168.50.0/24`). Only RFC1918 private networks (`10/8`, `172.16/12`, `192.168/16`), ULA IPv6 (`fc00::/7`), and loopback are accepted; `0.0.0.0/0` and public internet CIDRs are forbidden. Optional `MEDICARE_LAN_BIND_IP` must also be a literal private/loopback IPv4 address.
+  - Encrypted MQTT TLS (`MEDICARE_MQTT_TLS_ENABLED=true`, port `MEDICARE_MQTT_TLS_PORT=8883`) whenever `MEDICARE_MQTT_ENABLED=true`; plaintext port `1883` is disabled when TLS is active.
+  - At least one web account (`MEDICARE_ADMIN_PASSWORD` and/or `MEDICARE_USER_PASSWORD`, minimum 12 characters; optional `MEDICARE_ADMIN_USERNAME=admin`, `MEDICARE_USER_USERNAME=operator`).
+
+### Role separation (`Admin` / `User` / `Device`)
+
+- **`Admin`** (`X-Admin-Key` header or `admin` web cookie session): full access, including registering (`POST /api/v1/devices`) and revoking (`POST /api/v1/devices/{deviceId}/revoke`) devices.
+- **`User` / Operator** (`user` web cookie session): view devices, start/finish/cancel/inspect exam sessions, view readings, chat with the AI assistant, and receive live SignalR updates (`/hubs/simulation`); strictly denied (`403`) from device registration and revocation.
+- **`Device`** (`X-Device-Key` or MQTT TLS device credentials): telemetry ingestion only (`POST /api/v1/simulation/readings` and MQTT topic `medicare/v1/simulation/devices/{deviceId}/readings`); strictly denied (`401`) from all web/admin/session/assistant/SignalR endpoints.
+
+Web login endpoints (`POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`) issue server-hashed random tokens in `HttpOnly; SameSite=Strict` (+ `Secure` on HTTPS) cookies with failed-login rate limiting and same-origin CSRF/CSWSH enforcement — never returning secrets to browser JavaScript or storing keys in `localStorage`.
+
+### Verified TLS local proxy & testing
+
+When proxying to an HTTPS backend with Vite, set `MEDICARE_API_URL=https://127.0.0.1:5443` and `MEDICARE_TLS_CA_PATH=<path-to-ca.pem>` (certificate verification stays strictly enabled: `secure: true`, `rejectUnauthorized: true`). Never commit `.pem`, `.key`, or `.pfx` files to Git.
+
+Security regression test (HTTPS, WSS SignalR, MQTT TLS 8883, RBAC, CSRF/CSWSH denial, logout revocation, fail-fast config): `python3 scripts/security_smoke.py` (automatically executed in GitHub Actions with an ephemeral OpenSSL CA).

@@ -4,6 +4,7 @@ import { ChatPanel } from './components/ChatPanel';
 import { DevicesPanel } from './components/DevicesPanel';
 import { ExamDashboard } from './components/ExamDashboard';
 import { HistoryPanel } from './components/HistoryPanel';
+import { LoginPanel } from './components/LoginPanel';
 import { TopBanner } from './components/TopBanner';
 import {
   createSimulationHubClient,
@@ -13,6 +14,7 @@ import { createBrowserVoiceAdapter, type VoiceAdapter } from './voice/voiceAdapt
 import type {
   AssistantChatResponse,
   AssistantMessageRecord,
+  AuthSessionInfo,
   CapabilitiesResponse,
   ChatUiMessage,
   DeviceInfo,
@@ -68,7 +70,11 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
 
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [capabilities, setCapabilities] = useState<CapabilitiesResponse | null>(null);
-  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('connecting');
+  const [auth, setAuth] = useState<AuthSessionInfo | null>(null);
+  const [authChecked, setAuthChecked] = useState(false);
+  const [loginError, setLoginError] = useState<string | null>(null);
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('disconnected');
   const [realtimeDetail, setRealtimeDetail] = useState<string | undefined>(undefined);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [isSyncing, setIsSyncing] = useState(false);
@@ -177,9 +183,27 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
     setIsSyncing(true);
     setGlobalError(null);
     try {
-      const [h, caps] = await Promise.all([api.getHealth(), api.getCapabilities()]);
+      const [h, caps, currentAuth] = await Promise.all([
+        api.getHealth(),
+        api.getCapabilities(),
+        api.getCurrentAuth(),
+      ]);
       setHealth(h);
       setCapabilities(caps);
+      setAuth(currentAuth);
+      setAuthChecked(true);
+
+      if (!currentAuth) {
+        setDevices([]);
+        setSelectedDeviceId(null);
+        selectedDeviceRef.current = null;
+        setSessions([]);
+        setSelectedSessionId(null);
+        selectedSessionRef.current = null;
+        setSelectedSessionDetails(null);
+        setDeviceReadingsHistory([]);
+        return;
+      }
 
       const deviceList = sortDevices(await api.listDevices());
       setDevices(deviceList);
@@ -194,6 +218,7 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
       selectedDeviceRef.current = nextDeviceId;
       await loadDeviceContext(nextDeviceId);
     } catch (err) {
+      setAuthChecked(true);
       setGlobalError(err instanceof Error ? err.message : 'تعذر تحميل البيانات من الخادم.');
     } finally {
       setIsSyncing(false);
@@ -254,12 +279,62 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
 
   useEffect(() => {
     void resyncAll();
-    startRealtime();
     return () => {
       voice.dispose();
       void realtime.stop();
     };
-  }, [resyncAll, startRealtime, realtime, voice]);
+  }, [resyncAll, realtime, voice]);
+
+  const isAuthenticated = auth !== null;
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      void realtime.stop();
+      setRealtimeStatus('disconnected');
+      return;
+    }
+    startRealtime();
+    return () => {
+      void realtime.stop();
+    };
+  }, [isAuthenticated, startRealtime, realtime]);
+
+  async function handleLogin(username: string, password: string) {
+    setIsLoggingIn(true);
+    setLoginError(null);
+    try {
+      const info = await api.login(username, password);
+      setAuth(info);
+      setAuthChecked(true);
+      await resyncAll();
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'تعذر تسجيل الدخول.');
+    } finally {
+      setIsLoggingIn(false);
+    }
+  }
+
+  async function handleLogout() {
+    voice.dispose();
+    await realtime.stop();
+    try {
+      await api.logout();
+    } catch {
+      // Clear local UI state even if logout request encounters a network drop.
+    }
+    setAuth(null);
+    setDevices([]);
+    setSelectedDeviceId(null);
+    selectedDeviceRef.current = null;
+    setSessions([]);
+    setSelectedSessionId(null);
+    selectedSessionRef.current = null;
+    setSelectedSessionDetails(null);
+    setDeviceReadingsHistory([]);
+    setPersistedBySession({});
+    setTransientBySession({});
+    setRealtimeStatus('disconnected');
+  }
 
   async function handleSelectDevice(deviceId: string) {
     if (deviceId === selectedDeviceId) return;
@@ -467,100 +542,118 @@ export function App({ apiClient, realtimeClient, voiceAdapter }: AppProps) {
       <TopBanner
         health={health}
         capabilities={capabilities}
+        auth={auth}
         realtimeStatus={realtimeStatus}
         realtimeDetail={realtimeDetail}
         globalError={globalError}
         isSyncing={isSyncing}
         onResync={() => void resyncAll()}
         onReconnectRealtime={startRealtime}
+        onLogout={() => void handleLogout()}
       />
 
-      <nav className="mobile-tabs" aria-label="التنقل بين الأقسام">
-        <button
-          type="button"
-          className={`mobile-tab ${mobileTab === 'exam' ? 'mobile-tab-active' : ''}`}
-          onClick={() => setMobileTab('exam')}
-        >
-          الفحص المباشر
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab ${mobileTab === 'chat' ? 'mobile-tab-active' : ''}`}
-          onClick={() => setMobileTab('chat')}
-        >
-          المحادثة
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab ${mobileTab === 'history' ? 'mobile-tab-active' : ''}`}
-          onClick={() => setMobileTab('history')}
-        >
-          السجل
-        </button>
-        <button
-          type="button"
-          className={`mobile-tab ${mobileTab === 'devices' ? 'mobile-tab-active' : ''}`}
-          onClick={() => setMobileTab('devices')}
-        >
-          الأجهزة
-        </button>
-      </nav>
-
-      <main className="dashboard-grid">
-        <div className="col-primary">
-          <div className={`panel-slot ${mobileTab === 'exam' ? 'slot-active' : ''}`}>
-            <ExamDashboard
-              selectedDevice={selectedDevice}
-              activeSession={activeSession}
-              activeSessionDetails={activeSessionDetails}
-              latestDeviceReading={latestDeviceReading}
-              busyAction={busyAction}
-              error={sessionError}
-              onStartSession={handleStartSession}
-              onFinishSession={handleFinishSession}
-              onCancelSession={handleCancelSession}
-            />
-          </div>
-
-          <div className={`panel-slot ${mobileTab === 'chat' ? 'slot-active' : ''}`}>
-            <ChatPanel
-              selectedSession={selectedSession}
-              messages={combinedMessages}
-              aiAvailable={capabilities?.ai ?? false}
-              isSending={sendingSessionId !== null && sendingSessionId === selectedSession?.id}
-              error={chatError}
-              voiceAdapter={voice}
-              activeSection={mobileTab}
-              onSendMessage={handleSendMessage}
-            />
-          </div>
+      {!authChecked ? (
+        <div className="card">
+          <div className="empty-state">جارٍ التحقق من حالة الخادم والمصادقة...</div>
         </div>
+      ) : !auth ? (
+        <LoginPanel
+          capabilities={capabilities}
+          error={loginError}
+          isSubmitting={isLoggingIn}
+          onLogin={handleLogin}
+        />
+      ) : (
+        <>
+          <nav className="mobile-tabs" aria-label="التنقل بين الأقسام">
+            <button
+              type="button"
+              className={`mobile-tab ${mobileTab === 'exam' ? 'mobile-tab-active' : ''}`}
+              onClick={() => setMobileTab('exam')}
+            >
+              الفحص المباشر
+            </button>
+            <button
+              type="button"
+              className={`mobile-tab ${mobileTab === 'chat' ? 'mobile-tab-active' : ''}`}
+              onClick={() => setMobileTab('chat')}
+            >
+              المحادثة
+            </button>
+            <button
+              type="button"
+              className={`mobile-tab ${mobileTab === 'history' ? 'mobile-tab-active' : ''}`}
+              onClick={() => setMobileTab('history')}
+            >
+              السجل
+            </button>
+            <button
+              type="button"
+              className={`mobile-tab ${mobileTab === 'devices' ? 'mobile-tab-active' : ''}`}
+              onClick={() => setMobileTab('devices')}
+            >
+              الأجهزة
+            </button>
+          </nav>
 
-        <div className="col-secondary">
-          <div className={`panel-slot ${mobileTab === 'devices' ? 'slot-active' : ''}`}>
-            <DevicesPanel
-              devices={devices}
-              selectedDeviceId={selectedDeviceId}
-              busyAction={busyAction}
-              error={deviceError}
-              onSelectDevice={(id) => void handleSelectDevice(id)}
-              onRegisterDevice={handleRegisterDevice}
-              onRevokeDevice={handleRevokeDevice}
-            />
-          </div>
+          <main className="dashboard-grid">
+            <div className="col-primary">
+              <div className={`panel-slot ${mobileTab === 'exam' ? 'slot-active' : ''}`}>
+                <ExamDashboard
+                  selectedDevice={selectedDevice}
+                  activeSession={activeSession}
+                  activeSessionDetails={activeSessionDetails}
+                  latestDeviceReading={latestDeviceReading}
+                  busyAction={busyAction}
+                  error={sessionError}
+                  onStartSession={handleStartSession}
+                  onFinishSession={handleFinishSession}
+                  onCancelSession={handleCancelSession}
+                />
+              </div>
 
-          <div className={`panel-slot ${mobileTab === 'history' ? 'slot-active' : ''}`}>
-            <HistoryPanel
-              sessions={sessions}
-              selectedSessionId={selectedSession?.id ?? null}
-              selectedSessionDetails={selectedSessionDetails}
-              deviceReadingsHistory={deviceReadingsHistory}
-              selectedDeviceId={selectedDeviceId}
-              onSelectSession={(id) => void handleSelectSession(id)}
-            />
-          </div>
-        </div>
-      </main>
+              <div className={`panel-slot ${mobileTab === 'chat' ? 'slot-active' : ''}`}>
+                <ChatPanel
+                  selectedSession={selectedSession}
+                  messages={combinedMessages}
+                  aiAvailable={capabilities?.ai ?? false}
+                  isSending={sendingSessionId !== null && sendingSessionId === selectedSession?.id}
+                  error={chatError}
+                  voiceAdapter={voice}
+                  activeSection={mobileTab}
+                  onSendMessage={handleSendMessage}
+                />
+              </div>
+            </div>
+
+            <div className="col-secondary">
+              <div className={`panel-slot ${mobileTab === 'devices' ? 'slot-active' : ''}`}>
+                <DevicesPanel
+                  devices={devices}
+                  selectedDeviceId={selectedDeviceId}
+                  canManageDevices={auth.role === 'admin'}
+                  busyAction={busyAction}
+                  error={deviceError}
+                  onSelectDevice={(id) => void handleSelectDevice(id)}
+                  onRegisterDevice={handleRegisterDevice}
+                  onRevokeDevice={handleRevokeDevice}
+                />
+              </div>
+
+              <div className={`panel-slot ${mobileTab === 'history' ? 'slot-active' : ''}`}>
+                <HistoryPanel
+                  sessions={sessions}
+                  selectedSessionId={selectedSession?.id ?? null}
+                  selectedSessionDetails={selectedSessionDetails}
+                  deviceReadingsHistory={deviceReadingsHistory}
+                  selectedDeviceId={selectedDeviceId}
+                  onSelectSession={(id) => void handleSelectSession(id)}
+                />
+              </div>
+            </div>
+          </main>
+        </>
+      )}
     </div>
   );
 }
