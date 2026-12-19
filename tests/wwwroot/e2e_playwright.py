@@ -157,6 +157,7 @@ def main() -> int:
         page.locator("#login-form button[type='submit']").click()
 
         page.locator("#register-device-form").wait_for(state="visible", timeout=10000)
+        page.get_by_text("متصل لحظيًا (SignalR)").wait_for(state="visible", timeout=10000)
         # HttpOnly cookie must NOT be readable via document.cookie
         assert page.evaluate("document.cookie") == "", "Auth cookie must be HttpOnly and hidden from JS"
 

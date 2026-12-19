@@ -303,8 +303,6 @@ export function mountApp(root, deps = {}) {
         return;
       }
 
-      startRealtimeIfNeeded();
-
       const deviceList = sortDevices(await api.listDevices());
       if (destroyed) return;
       state.devices = deviceList;
@@ -317,6 +315,7 @@ export function mountApp(root, deps = {}) {
 
       state.selectedDeviceId = nextDeviceId;
       await loadDeviceContext(nextDeviceId);
+      startRealtimeIfNeeded();
     } catch (err) {
       state.authChecked = true;
       state.globalError = err instanceof Error ? err.message : 'تعذر تحميل البيانات من الخادم.';
@@ -338,16 +337,14 @@ export function mountApp(root, deps = {}) {
     state.loginUsername = trimmedUser;
     render();
     try {
-      const info = await api.login(trimmedUser, password);
+      await api.login(trimmedUser, password);
       if (destroyed) return;
-      state.auth = info;
-      state.authChecked = true;
-      state.isLoggingIn = false;
       await resyncAll();
     } catch (err) {
-      state.isLoggingIn = false;
       state.loginError = err instanceof Error ? err.message : 'تعذر تسجيل الدخول.';
-      render();
+    } finally {
+      state.isLoggingIn = false;
+      if (!destroyed) render();
     }
   }
 
