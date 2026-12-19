@@ -131,7 +131,7 @@ def main() -> int:
             "console",
             lambda msg: console_errors.append(msg.text)
             if msg.type == "error"
-            and "status of 401 (Unauthorized)" not in msg.text
+            and "status of 401 (" not in msg.text
             else None,
         )
         page.on("pageerror", lambda err: page_errors.append(str(err)))
