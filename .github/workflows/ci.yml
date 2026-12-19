@@ -144,10 +144,19 @@ jobs:
             --admin-password "$MEDICARE_ADMIN_PASSWORD" \
             --user-name "$MEDICARE_USER_USERNAME" \
             --user-password "$MEDICARE_USER_PASSWORD"
+          mkdir -p "${{ runner.temp }}/r03-ui-screenshots"
           /tmp/medicare-test-venv/bin/python tests/wwwroot/e2e_playwright.py \
             --base-url https://127.0.0.1:5443 \
             --ignore-https-errors \
             --admin-user "$MEDICARE_ADMIN_USERNAME" \
             --admin-password "$MEDICARE_ADMIN_PASSWORD" \
             --user-name "$MEDICARE_USER_USERNAME" \
-            --user-password "$MEDICARE_USER_PASSWORD"
+            --user-password "$MEDICARE_USER_PASSWORD" \
+            --screenshot-dir "${{ runner.temp }}/r03-ui-screenshots"
+      - name: Upload R03 Vanilla RTL UI screenshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r03-wwwroot-ui-screenshots
+          path: ${{ runner.temp }}/r03-ui-screenshots/*.png
+          if-no-files-found: error

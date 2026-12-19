@@ -419,6 +419,23 @@ test('voice: Arabic PTT, half-duplex anti-overlap, permission errors, and stale 
   rec1.onend?.();
   assert.deepEqual(sttEvents, [], 'stale callbacks after cancelListening must be dropped');
 
+  // Normal finish (stopListening) MUST accept final transcript arriving before onend
+  const finishEvents = [];
+  adapter.startListening({
+    onResult: (t, f) => finishEvents.push(`${f ? 'final' : 'interim'}:${t}`),
+    onError: (e) => finishEvents.push(`err:${e.code}`),
+    onEnd: () => finishEvents.push('end'),
+  });
+  const rec2 = createdRecognitions[1];
+  adapter.stopListening();
+  assert.equal(rec2.stopped, true);
+  assert.equal(rec2.aborted, false);
+  rec2.onresult?.({
+    results: [{ 0: { transcript: 'نص نهائي بعد إنهاء التسجيل' }, isFinal: true }],
+  });
+  rec2.onend?.();
+  assert.deepEqual(finishEvents, ['final:نص نهائي بعد إنهاء التسجيل', 'end']);
+
   // Permission error mapping
   const permErr = mapSttError('not-allowed');
   assert.equal(permErr.code, 'permission-denied');
