@@ -12,6 +12,14 @@ public static class MeasurementIdRule
 {
     public static bool IsValid(string? id) =>
         id is not null && Regex.IsMatch(id, @"\A[A-Za-z0-9_.:-]{1,128}\z");
+
+    public static bool MatchesOriginalPayload(Reading existing, Reading incoming) =>
+        string.Equals(existing.DeviceId, incoming.DeviceId, StringComparison.Ordinal) &&
+        existing.SessionId == incoming.SessionId &&
+        existing.TemperatureC == incoming.TemperatureC &&
+        existing.HeartRateBpm == incoming.HeartRateBpm &&
+        existing.Spo2Percent == incoming.Spo2Percent &&
+        existing.ObjectDetected == incoming.ObjectDetected;
 }
 
 public static class DeviceConnectionRule

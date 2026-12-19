@@ -10,6 +10,7 @@ public enum IngestResult
 {
     Accepted,
     Duplicate,
+    DuplicateConflict,
     Unauthorized,
     Invalid,
     SessionConflict

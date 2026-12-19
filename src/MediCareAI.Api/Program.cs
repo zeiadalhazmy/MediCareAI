@@ -254,6 +254,7 @@ api.MapPost("/simulation/readings", (HttpContext context, ReadingInput input, Te
     {
         IngestResult.Unauthorized => Results.Unauthorized(),
         IngestResult.Invalid => Results.ValidationProblem(outcome.ValidationErrors!),
+        IngestResult.DuplicateConflict => Results.Conflict(new { error = "measurementId was already used with a different payload or sessionId." }),
         IngestResult.SessionConflict => Results.Conflict(new { error = "Session unavailable, belongs to another device, closed or full." }),
         _ => Results.Ok(outcome.Reading)
     };

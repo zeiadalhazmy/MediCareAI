@@ -104,6 +104,7 @@ public sealed class MqttSimulationBroker(ISimulationStore store, NetworkSecurity
             e.Response.ReasonCode = attempt.Status switch
             {
                 IngestResult.Accepted or IngestResult.Duplicate => MqttPubAckReasonCode.Success,
+                IngestResult.DuplicateConflict => MqttPubAckReasonCode.ImplementationSpecificError,
                 IngestResult.Invalid => MqttPubAckReasonCode.PayloadFormatInvalid,
                 _ => MqttPubAckReasonCode.NotAuthorized
             };

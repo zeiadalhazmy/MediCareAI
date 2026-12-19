@@ -1,17 +1,7 @@
 #!/usr/bin/env python3
 """
-P09-B2 — Measurement Idempotency (HTTP, MQTT, Concurrency, Trim Survival, SignalR & Restart) smoke test.
-
-Verifies:
-1. Validation & auth on measurementId (invalid -> 400 / MQTT reject; unauthorized/revoked -> 401).
-2. HTTP retry idempotency: returns original Reading with X-Medicare-Duplicate: true, zero duplicate
-   DB rows, and zero duplicate SignalR ReadingReceived broadcasts.
-3. Per-device scoping: Device B can independently use the same measurementId as Device A.
-4. Cross-protocol HTTP <-> MQTT idempotency (HTTP->MQTT and MQTT->HTTP) with zero duplicate storage/SignalR.
-5. Concurrency safety: 10 parallel requests with the same measurementId store 1 row & emit 1 SignalR event.
-6. Trim survival: after 105 newer readings evict an old measurement from the 100-row readings table,
-   retrying that measurementId via HTTP or MQTT is STILL deduplicated via measurement_dedup.
-7. Persistence across restart: all deduplication keys survive server restart with clean SQLite integrity.
+P09-B2 / P09-B2-FIX-01 — Measurement Idempotency (HTTP, MQTT, Conflict, Concurrency,
+Closed Session, Revocation, Trim Survival, SignalR, lastSeenUtc & Restart) smoke test.
 """
 
 from __future__ import annotations
@@ -21,6 +11,7 @@ import concurrent.futures
 import json
 import sqlite3
 import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -38,25 +29,40 @@ def http_req(
     path: str,
     body: dict[str, Any] | None = None,
     headers: dict[str, str] | None = None,
-    expected: int = 200,
-) -> tuple[Any, dict[str, str]]:
+    expected: int | tuple[int, ...] = 200,
+) -> tuple[int, Any, dict[str, str]]:
     url = base_url.rstrip("/") + path
     hdrs = dict(headers or {})
     data = None if body is None else json.dumps(body).encode("utf-8")
     if body is not None:
         hdrs.setdefault("Content-Type", "application/json")
     req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    expected_codes = (expected,) if isinstance(expected, int) else expected
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = resp.read().decode("utf-8", errors="replace")
             resp_hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            assert resp.status == expected, (method, path, resp.status, expected, raw[:300])
-            return (json.loads(raw) if raw else None), resp_hdrs
+            assert resp.status in expected_codes, (method, path, resp.status, expected_codes, raw[:300])
+            return resp.status, (json.loads(raw) if raw else None), resp_hdrs
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", errors="replace")
         resp_hdrs = {k.lower(): v for k, v in exc.headers.items()}
-        assert exc.code == expected, (method, path, exc.code, expected, raw[:300])
-        return None, resp_hdrs
+        assert exc.code in expected_codes, (method, path, exc.code, expected_codes, raw[:300])
+        parsed = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = raw
+        return exc.code, parsed, resp_hdrs
+
+
+def get_device_last_seen(base_url: str, admin_hdr: dict[str, str], device_id: str) -> str | None:
+    _, devices, _ = http_req(base_url, "GET", "/api/v1/devices", headers=admin_hdr, expected=200)
+    for d in devices:
+        if d["deviceId"] == device_id:
+            return d["lastSeenUtc"]
+    raise AssertionError(f"Device {device_id} not found")
 
 
 class SignalRListener:
@@ -78,8 +84,6 @@ class SignalRListener:
                 self._buf.append((msg["target"], msg["arguments"][0]))
 
     def wait_reading(self, predicate, timeout: float = 5.0) -> dict[str, Any]:
-        import time
-
         deadline = time.time() + timeout
         while True:
             for idx, (target, payload) in enumerate(self._buf):
@@ -91,25 +95,21 @@ class SignalRListener:
                 raise AssertionError(f"Timed out waiting for ReadingReceived; buffered={self._buf[:5]}")
             self._poll_frames(min(rem, 0.5))
 
-    def assert_no_reading(self, device_id: str, timeout: float = 0.8) -> None:
-        import time
-
+    def assert_no_reading(self, device_id: str, timeout: float = 0.6) -> None:
         deadline = time.time() + timeout
         while True:
             for target, payload in list(self._buf):
                 if target == "ReadingReceived" and payload.get("deviceId") == device_id:
-                    raise AssertionError(f"Unexpected duplicate ReadingReceived for {device_id}: {payload}")
+                    raise AssertionError(f"Unexpected duplicate/conflict ReadingReceived for {device_id}: {payload}")
             rem = deadline - time.time()
             if rem <= 0:
                 return
             try:
-                self._poll_frames(min(rem, 0.25))
+                self._poll_frames(min(rem, 0.2))
             except TimeoutError:
                 return
 
     def drain_readings(self, device_id: str, expected_id: str, wait_sec: float = 0.8) -> int:
-        import time
-
         count = 0
         deadline = time.time() + wait_sec
         while True:
@@ -132,13 +132,30 @@ class SignalRListener:
         self._ws.close()
 
 
-def mqtt_publish_qos1(host: str, port: int, device_id: str, device_key: str, payload: dict[str, Any]) -> None:
+def mqtt_publish_qos1(
+    host: str,
+    port: int,
+    device_id: str,
+    device_key: str,
+    payload: dict[str, Any],
+    expect_success: bool = True,
+) -> int:
     connected = threading.Event()
     published = threading.Event()
+    ack_code: list[int] = []
+
+    def on_connect(_c, _u, _f, reason_code, _props):
+        if int(reason_code.value) == 0:
+            connected.set()
+
+    def on_publish(_c, _u, _mid, reason_code, _props):
+        ack_code.append(int(reason_code.value))
+        published.set()
+
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=device_id, protocol=mqtt.MQTTv5)
     client.username_pw_set(device_id, device_key)
-    client.on_connect = lambda *_: connected.set()
-    client.on_publish = lambda *_: published.set()
+    client.on_connect = on_connect
+    client.on_publish = on_publish
     client.connect(host, port, keepalive=15)
     client.loop_start()
     try:
@@ -146,7 +163,13 @@ def mqtt_publish_qos1(host: str, port: int, device_id: str, device_key: str, pay
         topic = f"medicare/v1/simulation/devices/{device_id}/readings"
         info = client.publish(topic, json.dumps(payload), qos=1, retain=False)
         info.wait_for_publish(timeout=5)
-        assert published.wait(5), f"MQTT publish did not ACK for {device_id}"
+        assert published.wait(5), f"MQTT PUBACK not received for {device_id}"
+        code = ack_code[0]
+        if expect_success:
+            assert code == 0, f"Expected MQTT PUBACK Success (0), got {code}"
+        else:
+            assert code != 0, f"Expected MQTT PUBACK rejection (!= 0), got Success (0)"
+        return code
     finally:
         client.disconnect()
         client.loop_stop()
@@ -169,18 +192,63 @@ def check_sqlite_integrity(db_path: str | None) -> None:
 def phase_run(base_url: str, admin_key: str, mqtt_port: int, state_file: Path, db_path: str | None) -> None:
     admin_hdr = {"X-Admin-Key": admin_key}
 
-    caps, _ = http_req(base_url, "GET", "/api/v1/capabilities")
+    _, caps, _ = http_req(base_url, "GET", "/api/v1/capabilities")
     assert caps.get("measurementIdempotency") is True, caps
 
     dev_a = "idem-dev-a"
     dev_b = "idem-dev-b"
-    reg_a, _ = http_req(base_url, "POST", "/api/v1/devices", {"deviceId": dev_a}, admin_hdr, 201)
-    reg_b, _ = http_req(base_url, "POST", "/api/v1/devices", {"deviceId": dev_b}, admin_hdr, 201)
+    _, reg_a, _ = http_req(base_url, "POST", "/api/v1/devices", {"deviceId": dev_a}, admin_hdr, 201)
+    _, reg_b, _ = http_req(base_url, "POST", "/api/v1/devices", {"deviceId": dev_b}, admin_hdr, 201)
     key_a = reg_a["deviceKey"]
     key_b = reg_b["deviceKey"]
 
-    sa, _ = http_req(base_url, "POST", "/api/v1/simulation/sessions", {"deviceId": dev_a}, admin_hdr, 201)
-    sb, _ = http_req(base_url, "POST", "/api/v1/simulation/sessions", {"deviceId": dev_b}, admin_hdr, 201)
+    _, sa, _ = http_req(base_url, "POST", "/api/v1/simulation/sessions", {"deviceId": dev_a}, admin_hdr, 201)
+    _, sb, _ = http_req(base_url, "POST", "/api/v1/simulation/sessions", {"deviceId": dev_b}, admin_hdr, 201)
+
+    p_http = {
+        "deviceId": dev_a,
+        "sessionId": sa["id"],
+        "temperatureC": 36.8,
+        "heartRateBpm": 75,
+        "spo2Percent": 98,
+        "objectDetected": True,
+        "measurementId": "http-m-001",
+    }
+    p_dev_b = {
+        "deviceId": dev_b,
+        "sessionId": sb["id"],
+        "temperatureC": 37.1,
+        "heartRateBpm": 80,
+        "spo2Percent": 97,
+        "objectDetected": True,
+        "measurementId": "http-m-001",
+    }
+    p_mqtt = {
+        "deviceId": dev_a,
+        "sessionId": sa["id"],
+        "temperatureC": 36.9,
+        "heartRateBpm": 76,
+        "spo2Percent": 99,
+        "objectDetected": True,
+        "measurementId": "mqtt-m-001",
+    }
+    p_race = {
+        "deviceId": dev_a,
+        "sessionId": sa["id"],
+        "temperatureC": 37.0,
+        "heartRateBpm": 79,
+        "spo2Percent": 98,
+        "objectDetected": True,
+        "measurementId": "race-m-001",
+    }
+    p_trim = {
+        "deviceId": dev_a,
+        "temperatureC": 36.6,
+        "heartRateBpm": 70,
+        "spo2Percent": 98,
+        "objectDetected": True,
+        "measurementId": "trimmed-m-001",
+    }
 
     sr = SignalRListener(base_url, admin_key)
     try:
@@ -194,209 +262,141 @@ def phase_run(base_url: str, admin_key: str, mqtt_port: int, state_file: Path, d
                 {"X-Device-Key": key_a},
                 400,
             )
-        sr.assert_no_reading(dev_a, timeout=0.4)
+        sr.assert_no_reading(dev_a, timeout=0.3)
 
         # 2. HTTP initial send -> stored once + 1 SignalR ReadingReceived
-        r_http1, h1 = http_req(
-            base_url,
-            "POST",
-            "/api/v1/simulation/readings",
-            {
-                "deviceId": dev_a,
-                "sessionId": sa["id"],
-                "temperatureC": 36.8,
-                "heartRateBpm": 75,
-                "spo2Percent": 98,
-                "objectDetected": True,
-                "measurementId": "http-m-001",
-            },
-            {"X-Device-Key": key_a},
-            200,
-        )
+        _, r_http1, h1 = http_req(base_url, "POST", "/api/v1/simulation/readings", p_http, {"X-Device-Key": key_a}, 200)
         assert "x-medicare-duplicate" not in h1
         assert r_http1["measurementId"] == "http-m-001"
         sr_evt = sr.wait_reading(lambda p: p["id"] == r_http1["id"])
         assert sr_evt["measurementId"] == "http-m-001"
 
-        # Retry same measurementId over HTTP -> returns original Reading, X-Medicare-Duplicate: true, NO SignalR broadcast
-        r_http1_dup, h1_dup = http_req(
-            base_url,
-            "POST",
-            "/api/v1/simulation/readings",
-            {
-                "deviceId": dev_a,
-                "sessionId": sa["id"],
-                "temperatureC": 36.8,
-                "heartRateBpm": 75,
-                "spo2Percent": 98,
-                "objectDetected": True,
-                "measurementId": "http-m-001",
-            },
-            {"X-Device-Key": key_a},
-            200,
-        )
+        seen_before_dup = get_device_last_seen(base_url, admin_hdr, dev_a)
+        assert seen_before_dup is not None
+        time.sleep(0.05)
+
+        # Exact matching HTTP retry -> 200 + X-Medicare-Duplicate: true + same ID + NO SignalR + NO lastSeenUtc change
+        _, r_http1_dup, h1_dup = http_req(base_url, "POST", "/api/v1/simulation/readings", p_http, {"X-Device-Key": key_a}, 200)
         assert h1_dup.get("x-medicare-duplicate") == "true"
         assert r_http1_dup["id"] == r_http1["id"]
-        sr.assert_no_reading(dev_a, timeout=0.6)
+        sr.assert_no_reading(dev_a, timeout=0.4)
+        assert get_device_last_seen(base_url, admin_hdr, dev_a) == seen_before_dup, "Duplicate HTTP retry must NOT update lastSeenUtc"
+
+        # Conflicting HTTP payloads for same measurementId -> 409 Conflict, NO SignalR, NO lastSeenUtc change
+        for variant in (
+            {**p_http, "heartRateBpm": 99},
+            {**p_http, "temperatureC": 38.5},
+            {**p_http, "spo2Percent": 91},
+            {**p_http, "objectDetected": False},
+            {**p_http, "sessionId": None},
+        ):
+            _, _, h_conf = http_req(base_url, "POST", "/api/v1/simulation/readings", variant, {"X-Device-Key": key_a}, 409)
+            assert "x-medicare-duplicate" not in h_conf
+        sr.assert_no_reading(dev_a, timeout=0.4)
+        assert get_device_last_seen(base_url, admin_hdr, dev_a) == seen_before_dup, "Conflict HTTP must NOT update lastSeenUtc"
 
         # Unauthorized key with existing measurementId still returns 401
-        http_req(
-            base_url,
-            "POST",
-            "/api/v1/simulation/readings",
-            {"deviceId": dev_a, "sessionId": sa["id"], "temperatureC": 36.8, "measurementId": "http-m-001"},
-            {"X-Device-Key": key_b},
-            401,
-        )
+        http_req(base_url, "POST", "/api/v1/simulation/readings", p_http, {"X-Device-Key": key_b}, 401)
 
         # 3. Cross-device scoping: Device B can independently use "http-m-001"
-        r_b1, hb1 = http_req(
-            base_url,
-            "POST",
-            "/api/v1/simulation/readings",
-            {
-                "deviceId": dev_b,
-                "sessionId": sb["id"],
-                "temperatureC": 37.1,
-                "heartRateBpm": 80,
-                "spo2Percent": 97,
-                "objectDetected": True,
-                "measurementId": "http-m-001",
-            },
-            {"X-Device-Key": key_b},
-            200,
-        )
+        _, r_b1, hb1 = http_req(base_url, "POST", "/api/v1/simulation/readings", p_dev_b, {"X-Device-Key": key_b}, 200)
         assert "x-medicare-duplicate" not in hb1
         assert r_b1["id"] != r_http1["id"]
         sr.wait_reading(lambda p: p["id"] == r_b1["id"])
 
-        # 4. Cross-protocol HTTP -> MQTT retry is deduplicated (no SignalR, no duplicate DB row)
+        # 4. Cross-protocol HTTP -> MQTT: exact match succeeds silently; conflict rejected via MQTT PUBACK
+        mqtt_publish_qos1("127.0.0.1", mqtt_port, dev_a, key_a, p_http, expect_success=True)
         mqtt_publish_qos1(
             "127.0.0.1",
             mqtt_port,
             dev_a,
             key_a,
-            {
-                "deviceId": dev_a,
-                "sessionId": sa["id"],
-                "temperatureC": 36.8,
-                "heartRateBpm": 75,
-                "spo2Percent": 98,
-                "objectDetected": True,
-                "measurementId": "http-m-001",
-            },
+            {**p_http, "heartRateBpm": 111},
+            expect_success=False,
         )
-        sr.assert_no_reading(dev_a, timeout=0.6)
+        sr.assert_no_reading(dev_a, timeout=0.5)
+        assert get_device_last_seen(base_url, admin_hdr, dev_a) == seen_before_dup, "Duplicate/conflict MQTT must NOT update lastSeenUtc"
 
-        # 5. Cross-protocol MQTT -> MQTT & MQTT -> HTTP deduplication
-        mqtt_publish_qos1(
-            "127.0.0.1",
-            mqtt_port,
-            dev_a,
-            key_a,
-            {
-                "deviceId": dev_a,
-                "sessionId": sa["id"],
-                "temperatureC": 36.9,
-                "heartRateBpm": 76,
-                "spo2Percent": 99,
-                "objectDetected": True,
-                "measurementId": "mqtt-m-001",
-            },
-        )
+        # Verify Heartbeat DOES update lastSeenUtc
+        _, hb_res, _ = http_req(base_url, "POST", f"/api/v1/simulation/devices/{dev_a}/heartbeat", headers={"X-Device-Key": key_a}, expected=200)
+        assert hb_res["lastSeenUtc"] != seen_before_dup, "Heartbeat must advance lastSeenUtc"
+
+        # 5. Cross-protocol MQTT -> MQTT & MQTT -> HTTP (exact match + conflict)
+        mqtt_publish_qos1("127.0.0.1", mqtt_port, dev_a, key_a, p_mqtt, expect_success=True)
         r_mqtt1 = sr.wait_reading(lambda p: p.get("measurementId") == "mqtt-m-001")
+        seen_after_mqtt = get_device_last_seen(base_url, admin_hdr, dev_a)
+        time.sleep(0.05)
 
-        # Duplicate via MQTT -> silent
-        mqtt_publish_qos1(
-            "127.0.0.1",
-            mqtt_port,
-            dev_a,
-            key_a,
-            {
-                "deviceId": dev_a,
-                "sessionId": sa["id"],
-                "temperatureC": 36.9,
-                "heartRateBpm": 76,
-                "spo2Percent": 99,
-                "objectDetected": True,
-                "measurementId": "mqtt-m-001",
-            },
-        )
-        sr.assert_no_reading(dev_a, timeout=0.6)
+        mqtt_publish_qos1("127.0.0.1", mqtt_port, dev_a, key_a, p_mqtt, expect_success=True)
+        mqtt_publish_qos1("127.0.0.1", mqtt_port, dev_a, key_a, {**p_mqtt, "spo2Percent": 88}, expect_success=False)
+        _, r_mqtt_http_dup, h_mh_dup = http_req(base_url, "POST", "/api/v1/simulation/readings", p_mqtt, {"X-Device-Key": key_a}, 200)
+        assert h_mh_dup.get("x-medicare-duplicate") == "true" and r_mqtt_http_dup["id"] == r_mqtt1["id"]
+        http_req(base_url, "POST", "/api/v1/simulation/readings", {**p_mqtt, "temperatureC": 39.2}, {"X-Device-Key": key_a}, 409)
+        sr.assert_no_reading(dev_a, timeout=0.4)
+        assert get_device_last_seen(base_url, admin_hdr, dev_a) == seen_after_mqtt
 
-        # Duplicate via HTTP -> returns exact MQTT Reading ID + X-Medicare-Duplicate: true + silent SignalR
-        r_mqtt_http_dup, h_mh_dup = http_req(
-            base_url,
-            "POST",
-            "/api/v1/simulation/readings",
-            {
-                "deviceId": dev_a,
-                "sessionId": sa["id"],
-                "temperatureC": 36.9,
-                "heartRateBpm": 76,
-                "spo2Percent": 99,
-                "objectDetected": True,
-                "measurementId": "mqtt-m-001",
-            },
-            {"X-Device-Key": key_a},
-            200,
-        )
-        assert h_mh_dup.get("x-medicare-duplicate") == "true"
-        assert r_mqtt_http_dup["id"] == r_mqtt1["id"]
-        sr.assert_no_reading(dev_a, timeout=0.6)
-
-        # 6. Concurrency: 10 parallel HTTP requests with same measurementId -> 1 stored row, 1 SignalR event
-        def _send_race(_idx: int) -> tuple[str, bool]:
-            res, hdrs = http_req(
-                base_url,
-                "POST",
-                "/api/v1/simulation/readings",
-                {
-                    "deviceId": dev_a,
-                    "sessionId": sa["id"],
-                    "temperatureC": 37.0,
-                    "heartRateBpm": 79,
-                    "spo2Percent": 98,
-                    "objectDetected": True,
-                    "measurementId": "race-m-001",
-                },
-                {"X-Device-Key": key_a},
-                200,
-            )
-            return res["id"], hdrs.get("x-medicare-duplicate") == "true"
+        # 6a. Concurrency (identical payloads): 10 parallel requests -> 1 accepted, 9 duplicates, 1 SignalR event
+        def _send_same(_idx: int) -> tuple[int, str, bool]:
+            st, res, hdrs = http_req(base_url, "POST", "/api/v1/simulation/readings", p_race, {"X-Device-Key": key_a}, 200)
+            return st, res["id"], hdrs.get("x-medicare-duplicate") == "true"
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-            race_results = [f.result() for f in [pool.submit(_send_race, i) for i in range(10)]]
+            race_results = [f.result() for f in [pool.submit(_send_same, i) for i in range(10)]]
 
-        race_ids = {rid for rid, _ in race_results}
+        race_ids = {rid for _, rid, _ in race_results}
         assert len(race_ids) == 1, f"Concurrent requests created multiple Reading IDs: {race_ids}"
         race_id = next(iter(race_ids))
-        dup_count = sum(1 for _, is_dup in race_results if is_dup)
-        assert dup_count == 9, f"Expected 9 duplicates out of 10 concurrent requests, got {dup_count}"
+        assert sum(1 for _, _, d in race_results if d) == 9
+        assert sr.drain_readings(dev_a, race_id, wait_sec=0.7) == 1
 
-        emitted_race = sr.drain_readings(dev_a, race_id, wait_sec=0.8)
-        assert emitted_race == 1, f"Expected exactly 1 SignalR ReadingReceived for race-m-001, got {emitted_race}"
+        # 6b. Concurrency (mixed payloads): 5 payload-A + 5 payload-B -> 1 accepted, 4 exact duplicates, 5 conflicts (409), 1 SignalR event
+        p_mix_a = {**p_race, "measurementId": "race-mix-001", "heartRateBpm": 81}
+        p_mix_b = {**p_race, "measurementId": "race-mix-001", "heartRateBpm": 92}
 
-        # Confirm Session SA has exactly 3 readings (http-m-001, mqtt-m-001, race-m-001)
-        sa_det, _ = http_req(base_url, "GET", f"/api/v1/simulation/sessions/{sa['id']}", headers=admin_hdr)
-        assert len(sa_det["readings"]) == 3, f"Expected 3 readings in SA, got {len(sa_det['readings'])}"
+        def _send_mix(idx: int) -> tuple[int, str | None, bool]:
+            payload = p_mix_a if idx % 2 == 0 else p_mix_b
+            st, res, hdrs = http_req(base_url, "POST", "/api/v1/simulation/readings", payload, {"X-Device-Key": key_a}, (200, 409))
+            return st, (res["id"] if st == 200 else None), hdrs.get("x-medicare-duplicate") == "true"
 
-        # 7. Trim survival: ingest trimmed-m-001 then push 105 newer readings so readings table trims it
-        r_trim, h_trim = http_req(
-            base_url,
-            "POST",
-            "/api/v1/simulation/readings",
-            {
-                "deviceId": dev_a,
-                "temperatureC": 36.6,
-                "heartRateBpm": 70,
-                "spo2Percent": 98,
-                "objectDetected": True,
-                "measurementId": "trimmed-m-001",
-            },
-            {"X-Device-Key": key_a},
-            200,
+        with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
+            mix_results = [f.result() for f in [pool.submit(_send_mix, i) for i in range(10)]]
+
+        accepted_mix = [r for r in mix_results if r[0] == 200 and not r[2]]
+        dup_mix = [r for r in mix_results if r[0] == 200 and r[2]]
+        conflict_mix = [r for r in mix_results if r[0] == 409]
+        assert len(accepted_mix) == 1 and len(dup_mix) == 4 and len(conflict_mix) == 5, (
+            len(accepted_mix), len(dup_mix), len(conflict_mix)
         )
+        mix_id = accepted_mix[0][1]
+        assert all(r[1] == mix_id for r in dup_mix)
+        assert sr.drain_readings(dev_a, mix_id, wait_sec=0.7) == 1
+
+        # Confirm Session SA has exactly 4 readings (http-m-001, mqtt-m-001, race-m-001, race-mix-001)
+        _, sa_det, _ = http_req(base_url, "GET", f"/api/v1/simulation/sessions/{sa['id']}", headers=admin_hdr)
+        assert len(sa_det["readings"]) == 4, f"Expected 4 readings in SA, got {len(sa_det['readings'])}"
+
+        # 7. Closed session: finish SA -> exact retry still 200 Duplicate, conflict still 409, NO SignalR, NO lastSeenUtc change
+        http_req(base_url, "POST", f"/api/v1/simulation/sessions/{sa['id']}/finish", headers=admin_hdr, expected=200)
+        seen_closed = get_device_last_seen(base_url, admin_hdr, dev_a)
+        time.sleep(0.05)
+
+        _, r_closed_dup, h_closed_dup = http_req(base_url, "POST", "/api/v1/simulation/readings", p_http, {"X-Device-Key": key_a}, 200)
+        assert h_closed_dup.get("x-medicare-duplicate") == "true" and r_closed_dup["id"] == r_http1["id"]
+        http_req(base_url, "POST", "/api/v1/simulation/readings", {**p_http, "heartRateBpm": 105}, {"X-Device-Key": key_a}, 409)
+        http_req(base_url, "POST", "/api/v1/simulation/readings", {**p_http, "sessionId": None}, {"X-Device-Key": key_a}, 409)
+        sr.assert_no_reading(dev_a, timeout=0.4)
+        assert get_device_last_seen(base_url, admin_hdr, dev_a) == seen_closed
+
+        # 8. Revocation: revoke dev_b -> both exact duplicate and conflict MUST return 401 (no SignalR, no lastSeenUtc change)
+        http_req(base_url, "POST", f"/api/v1/devices/{dev_b}/revoke", headers=admin_hdr, expected=204)
+        seen_revoked = get_device_last_seen(base_url, admin_hdr, dev_b)
+        http_req(base_url, "POST", "/api/v1/simulation/readings", p_dev_b, {"X-Device-Key": key_b}, 401)
+        http_req(base_url, "POST", "/api/v1/simulation/readings", {**p_dev_b, "heartRateBpm": 55}, {"X-Device-Key": key_b}, 401)
+        sr.assert_no_reading(dev_b, timeout=0.4)
+        assert get_device_last_seen(base_url, admin_hdr, dev_b) == seen_revoked
+
+        # 9. Trim survival: ingest trimmed-m-001 then push 105 newer readings so readings table trims it
+        _, r_trim, h_trim = http_req(base_url, "POST", "/api/v1/simulation/readings", p_trim, {"X-Device-Key": key_a}, 200)
         assert "x-medicare-duplicate" not in h_trim
         sr.wait_reading(lambda p: p["id"] == r_trim["id"])
 
@@ -416,98 +416,60 @@ def phase_run(base_url: str, admin_key: str, mqtt_port: int, state_file: Path, d
                 {"X-Device-Key": key_a},
                 200,
             )
-        # Drain fill broadcasts
         sr.wait_reading(lambda p: p.get("measurementId") == "fill-104", timeout=10.0)
         sr._buf.clear()
 
-        hist_a, _ = http_req(base_url, "GET", f"/api/v1/simulation/readings/{dev_a}/history?limit=100", headers=admin_hdr)
-        assert len(hist_a) == 100
-        assert all(r["id"] != r_trim["id"] for r in hist_a), "Expected trimmed-m-001 to be evicted from 100-row readings table"
+        _, hist_a, _ = http_req(base_url, "GET", f"/api/v1/simulation/readings/{dev_a}/history?limit=100", headers=admin_hdr)
+        assert len(hist_a) == 100 and all(r["id"] != r_trim["id"] for r in hist_a)
 
-        # Retry trimmed-m-001 via HTTP -> STILL deduplicated, NOT re-inserted into readings, NO SignalR broadcast!
-        r_trim_dup, h_trim_dup = http_req(
-            base_url,
-            "POST",
-            "/api/v1/simulation/readings",
-            {
-                "deviceId": dev_a,
-                "temperatureC": 36.6,
-                "heartRateBpm": 70,
-                "spo2Percent": 98,
-                "objectDetected": True,
-                "measurementId": "trimmed-m-001",
-            },
-            {"X-Device-Key": key_a},
-            200,
-        )
-        assert h_trim_dup.get("x-medicare-duplicate") == "true"
-        assert r_trim_dup["id"] == r_trim["id"]
-        sr.assert_no_reading(dev_a, timeout=0.6)
+        seen_trimmed = get_device_last_seen(base_url, admin_hdr, dev_a)
+        time.sleep(0.05)
 
-        # Retry trimmed-m-001 via MQTT -> STILL deduplicated, NO SignalR broadcast!
-        mqtt_publish_qos1(
-            "127.0.0.1",
-            mqtt_port,
-            dev_a,
-            key_a,
-            {
-                "deviceId": dev_a,
-                "temperatureC": 36.6,
-                "heartRateBpm": 70,
-                "spo2Percent": 98,
-                "objectDetected": True,
-                "measurementId": "trimmed-m-001",
-            },
-        )
-        sr.assert_no_reading(dev_a, timeout=0.6)
+        # Exact match after trim -> 200 Duplicate; conflict after trim -> 409 / MQTT reject; lastSeenUtc unchanged; SignalR silent
+        _, r_trim_dup, h_trim_dup = http_req(base_url, "POST", "/api/v1/simulation/readings", p_trim, {"X-Device-Key": key_a}, 200)
+        assert h_trim_dup.get("x-medicare-duplicate") == "true" and r_trim_dup["id"] == r_trim["id"]
+        http_req(base_url, "POST", "/api/v1/simulation/readings", {**p_trim, "heartRateBpm": 115}, {"X-Device-Key": key_a}, 409)
+        mqtt_publish_qos1("127.0.0.1", mqtt_port, dev_a, key_a, p_trim, expect_success=True)
+        mqtt_publish_qos1("127.0.0.1", mqtt_port, dev_a, key_a, {**p_trim, "temperatureC": 39.9}, expect_success=False)
+        sr.assert_no_reading(dev_a, timeout=0.5)
+        assert get_device_last_seen(base_url, admin_hdr, dev_a) == seen_trimmed
 
-        hist_a_after, _ = http_req(base_url, "GET", f"/api/v1/simulation/readings/{dev_a}/history?limit=100", headers=admin_hdr)
-        assert all(r["id"] != r_trim["id"] for r in hist_a_after), "Trimmed duplicate must NOT be re-inserted into readings"
+        _, hist_a_after, _ = http_req(base_url, "GET", f"/api/v1/simulation/readings/{dev_a}/history?limit=100", headers=admin_hdr)
+        assert all(r["id"] != r_trim["id"] for r in hist_a_after)
     finally:
         sr.close()
 
     check_sqlite_integrity(db_path)
 
     state = {
-        "devA": {"deviceId": dev_a, "deviceKey": key_a, "sessionId": sa["id"]},
-        "devB": {"deviceId": dev_b, "deviceKey": key_b, "sessionId": sb["id"]},
-        "ids": {
-            "http": r_http1["id"],
-            "mqtt": r_mqtt1["id"],
-            "race": race_id,
-            "trimmed": r_trim["id"],
-            "devBHttp": r_b1["id"],
-        },
+        "devA": {"deviceId": dev_a, "deviceKey": key_a, "sessionId": sa["id"], "lastSeenUtc": seen_trimmed},
+        "devB": {"deviceId": dev_b, "deviceKey": key_b, "payload": p_dev_b, "lastSeenUtc": seen_revoked},
+        "originals": [
+            {"name": "http-closed", "id": r_http1["id"], "payload": p_http},
+            {"name": "mqtt-closed", "id": r_mqtt1["id"], "payload": p_mqtt},
+            {"name": "race-closed", "id": race_id, "payload": p_race},
+            {"name": "trimmed", "id": r_trim["id"], "payload": p_trim},
+        ],
     }
     state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
-    print("PASS [idempotency]: HTTP/MQTT/cross-device/concurrent/trim-survival dedup and SignalR silence verified")
+    print("PASS [idempotency]: Exact match, HTTP 409/MQTT conflict, lastSeenUtc immutability, mixed race, closed session, revoke, and trim survival verified")
 
 
-def phase_restart(base_url: str, admin_key: str, state_file: Path, db_path: str | None) -> None:
+def phase_restart(base_url: str, admin_key: str, mqtt_port: int, state_file: Path, db_path: str | None) -> None:
     admin_hdr = {"X-Admin-Key": admin_key}
     state = json.loads(state_file.read_text(encoding="utf-8"))
     dev_a = state["devA"]
-    ids = state["ids"]
+    dev_b = state["devB"]
+
+    assert get_device_last_seen(base_url, admin_hdr, dev_a["deviceId"]) == dev_a["lastSeenUtc"]
+    assert get_device_last_seen(base_url, admin_hdr, dev_b["deviceId"]) == dev_b["lastSeenUtc"]
 
     sr = SignalRListener(base_url, admin_key)
     try:
-        for mid, expected_id, sid in [
-            ("http-m-001", ids["http"], dev_a["sessionId"]),
-            ("mqtt-m-001", ids["mqtt"], dev_a["sessionId"]),
-            ("race-m-001", ids["race"], dev_a["sessionId"]),
-            ("trimmed-m-001", ids["trimmed"], None),
-        ]:
-            payload: dict[str, Any] = {
-                "deviceId": dev_a["deviceId"],
-                "temperatureC": 36.8,
-                "heartRateBpm": 75,
-                "spo2Percent": 98,
-                "objectDetected": True,
-                "measurementId": mid,
-            }
-            if sid is not None:
-                payload["sessionId"] = sid
-            res, hdrs = http_req(
+        # 1. Exact original matching payloads survive restart (200 + X-Medicare-Duplicate: true, NO lastSeenUtc update, NO SignalR)
+        for item in state["originals"]:
+            payload = item["payload"]
+            _, res, hdrs = http_req(
                 base_url,
                 "POST",
                 "/api/v1/simulation/readings",
@@ -515,17 +477,40 @@ def phase_restart(base_url: str, admin_key: str, state_file: Path, db_path: str 
                 {"X-Device-Key": dev_a["deviceKey"]},
                 200,
             )
-            assert hdrs.get("x-medicare-duplicate") == "true", f"Expected duplicate after restart for {mid}"
-            assert res["id"] == expected_id, f"ID mismatch after restart for {mid}: {res['id']} != {expected_id}"
+            assert hdrs.get("x-medicare-duplicate") == "true", f"Expected duplicate after restart for {item['name']}"
+            assert res["id"] == item["id"], f"ID mismatch after restart for {item['name']}: {res['id']} != {item['id']}"
+
+            # Conflicting payload & sessionId after restart -> HTTP 409 & MQTT reject
+            conflict_payload = {**payload, "heartRateBpm": (payload["heartRateBpm"] or 70) + 13}
+            http_req(base_url, "POST", "/api/v1/simulation/readings", conflict_payload, {"X-Device-Key": dev_a["deviceKey"]}, 409)
+            mqtt_publish_qos1("127.0.0.1", mqtt_port, dev_a["deviceId"], dev_a["deviceKey"], conflict_payload, expect_success=False)
+
+        # Revoked dev_b still returns 401 on both exact and conflicting retries after restart
+        http_req(base_url, "POST", "/api/v1/simulation/readings", dev_b["payload"], {"X-Device-Key": dev_b["deviceKey"]}, 401)
+        http_req(
+            base_url,
+            "POST",
+            "/api/v1/simulation/readings",
+            {**dev_b["payload"], "heartRateBpm": 61},
+            {"X-Device-Key": dev_b["deviceKey"]},
+            401,
+        )
 
         sr.assert_no_reading(dev_a["deviceId"], timeout=0.6)
+        sr.assert_no_reading(dev_b["deviceId"], timeout=0.3)
     finally:
         sr.close()
 
-    sa_det, _ = http_req(base_url, "GET", f"/api/v1/simulation/sessions/{dev_a['sessionId']}", headers=admin_hdr)
-    assert len(sa_det["readings"]) == 3, f"Expected 3 readings in SA after restart retries, got {len(sa_det['readings'])}"
+    assert get_device_last_seen(base_url, admin_hdr, dev_a["deviceId"]) == dev_a["lastSeenUtc"], (
+        "Duplicate/conflict retries after restart must NOT update lastSeenUtc"
+    )
+    assert get_device_last_seen(base_url, admin_hdr, dev_b["deviceId"]) == dev_b["lastSeenUtc"]
+
+    _, sa_det, _ = http_req(base_url, "GET", f"/api/v1/simulation/sessions/{dev_a['sessionId']}", headers=admin_hdr)
+    assert sa_det["session"]["status"] == "completed"
+    assert len(sa_det["readings"]) == 4, f"Expected 4 readings in SA after restart retries, got {len(sa_det['readings'])}"
     check_sqlite_integrity(db_path)
-    print("PASS [idempotency-restart]: Dedup ledger (including trimmed measurements) persisted across restart")
+    print("PASS [idempotency-restart]: Exact-match dedup, HTTP 409/MQTT conflict, revoke 401, and lastSeenUtc immutability persisted across restart")
 
 
 def main() -> int:
@@ -542,7 +527,7 @@ def main() -> int:
     if args.phase == "run":
         phase_run(args.base_url, args.admin_key, args.mqtt_port, state_file, args.db_path)
     else:
-        phase_restart(args.base_url, args.admin_key, state_file, args.db_path)
+        phase_restart(args.base_url, args.admin_key, args.mqtt_port, state_file, args.db_path)
     return 0
 
 

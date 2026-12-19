@@ -264,6 +264,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             if (!valid) return new IngestAttempt(IngestResult.Invalid);
 
             // Idempotency check against permanent per-device dedup ledger (unaffected by readings 100-row trim).
+            // Never mutates last_seen_utc, storage, or SignalR on duplicate or payload/session conflict.
             if (reading.MeasurementId is not null)
             {
                 using var lookup = Command(
@@ -275,16 +276,9 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 if (lookup.ExecuteScalar() is string existingJson)
                 {
                     var existingReading = JsonSerializer.Deserialize<Reading>(existingJson)!;
-                    var dupLastSeen = MaxUtc(existingLastSeen, reading.ReceivedAtUtc);
-                    if (existingLastSeen is null || dupLastSeen > existingLastSeen.Value)
-                    {
-                        using var touch = Command(connection, "UPDATE devices SET last_seen_utc=$seen WHERE id=$id AND active=1;",
-                            ("$seen", dupLastSeen.ToString("O")), ("$id", reading.DeviceId));
-                        touch.Transaction = tx;
-                        touch.ExecuteNonQuery();
-                    }
-                    tx.Commit();
-                    return new IngestAttempt(IngestResult.Duplicate, existingReading);
+                    return MeasurementIdRule.MatchesOriginalPayload(existingReading, reading)
+                        ? new IngestAttempt(IngestResult.Duplicate, existingReading)
+                        : new IngestAttempt(IngestResult.DuplicateConflict);
                 }
             }
 
