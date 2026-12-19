@@ -9,7 +9,8 @@ if (string.IsNullOrWhiteSpace(adminKey) || adminKey.Length < 32)
     throw new InvalidOperationException("Set MEDICARE_ADMIN_KEY to a secret of at least 32 characters.");
 var adminHash = KeyHash(adminKey);
 var security = SecurityConfig.Load(builder.Configuration);
-var auth = AppAuthService.Load(builder.Configuration, adminHash, security);
+var signalRRegistry = new SignalRSessionRegistry();
+var auth = AppAuthService.Load(builder.Configuration, adminHash, security, signalRRegistry.InvalidateSession);
 var dbPath = builder.Configuration["MEDICARE_DB_PATH"] ?? Path.Combine(builder.Environment.ContentRootPath, "data", "medicare.db");
 
 builder.WebHost.ConfigureKestrel(o =>
@@ -35,6 +36,7 @@ var aiTimeoutSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE
 var staleReadingSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_READING_STALE_SECONDS") ?? 300, 1, 86400);
 
 builder.Services.AddSingleton(security);
+builder.Services.AddSingleton(signalRRegistry);
 builder.Services.AddSingleton(auth);
 builder.Services.AddSingleton(realtime);
 builder.Services.AddSingleton(store);
@@ -142,7 +144,7 @@ api.MapPost("/auth/login", (HttpContext context, LoginRequest input) =>
     if (login is null)
         return Results.Unauthorized();
 
-    AppAuthService.AppendSessionCookie(context, login.Value.Token, security.RequireHttps);
+    auth.AppendSessionCookie(context, login.Value.Token, security.RequireHttps);
     return Results.Ok(new
     {
         authenticated = true,

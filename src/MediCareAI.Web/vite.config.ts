@@ -10,6 +10,7 @@ import {
   isAllowedHostHeader,
   isProtectedProxyPath,
   resolveTrustedLoopbackTarget,
+  shouldInjectProxyAdminKey,
   validateProxyRequest,
 } from './proxySecurity';
 
@@ -117,8 +118,10 @@ function buildLoopbackProxy(port: number, scheme: 'http' | 'https'): Record<stri
         proxyReq.destroy();
         return;
       }
-      if (adminKey) {
+      if (adminKey && shouldInjectProxyAdminKey(process.env, req)) {
         proxyReq.setHeader('X-Admin-Key', adminKey);
+      } else {
+        proxyReq.removeHeader('X-Admin-Key');
       }
     });
 
@@ -129,8 +132,10 @@ function buildLoopbackProxy(port: number, scheme: 'http' | 'https'): Record<stri
           proxyReq.destroy();
           return;
         }
-        if (adminKey) {
+        if (adminKey && shouldInjectProxyAdminKey(process.env, req)) {
           proxyReq.setHeader('X-Admin-Key', adminKey);
+        } else {
+          proxyReq.removeHeader('X-Admin-Key');
         }
       });
     }

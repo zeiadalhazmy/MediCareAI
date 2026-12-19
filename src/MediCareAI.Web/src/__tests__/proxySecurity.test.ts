@@ -3,6 +3,7 @@ import {
   isAllowedHostHeader,
   isProtectedProxyPath,
   resolveTrustedLoopbackTarget,
+  shouldInjectProxyAdminKey,
   validateProxyRequest,
 } from '../../proxySecurity';
 
@@ -195,6 +196,54 @@ describe('validateProxyRequest', () => {
         5173,
         true,
       ).allowed,
+    ).toBe(false);
+  });
+});
+
+describe('shouldInjectProxyAdminKey', () => {
+  it('injects X-Admin-Key only in legacy loopback mode without web auth or session cookies', () => {
+    expect(
+      shouldInjectProxyAdminKey(
+        { MEDICARE_ADMIN_KEY: 'secret-admin-key' },
+        { url: '/api/v1/devices', headers: { host: '127.0.0.1:5173' } },
+      ),
+    ).toBe(true);
+  });
+
+  it('never injects X-Admin-Key in web auth mode, lan-demo mode, or when a session cookie is present', () => {
+    expect(
+      shouldInjectProxyAdminKey(
+        { MEDICARE_ADMIN_KEY: 'secret', MEDICARE_WEB_AUTH_MODE: 'cookie' },
+        { url: '/api/v1/devices', headers: {} },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldInjectProxyAdminKey(
+        { MEDICARE_ADMIN_KEY: 'secret', MEDICARE_NETWORK_MODE: 'lan-demo' },
+        { url: '/api/v1/devices', headers: {} },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldInjectProxyAdminKey(
+        { MEDICARE_ADMIN_KEY: 'secret', MEDICARE_USER_PASSWORD: 'StrongUserPass123!' },
+        { url: '/api/v1/devices', headers: {} },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldInjectProxyAdminKey(
+        { MEDICARE_ADMIN_KEY: 'secret' },
+        { url: '/api/v1/devices', headers: { cookie: 'medicare_session=abc123' } },
+      ),
+    ).toBe(false);
+
+    expect(
+      shouldInjectProxyAdminKey(
+        { MEDICARE_ADMIN_KEY: 'secret' },
+        { url: '/api/v1/auth/login', headers: {} },
+      ),
     ).toBe(false);
   });
 });

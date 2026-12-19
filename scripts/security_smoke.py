@@ -5,14 +5,18 @@ import socket
 import ssl
 import subprocess
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 import paho.mqtt.client as mqtt
-from websockets.exceptions import InvalidStatus
+from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect as ws_connect
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "src" / "MediCareAI.Web"
 
 SECURE_URL = os.environ.get("MEDICARE_SECURE_URL", "https://127.0.0.1:5443")
 SECURE_ORIGIN = SECURE_URL.rstrip("/")
@@ -178,6 +182,237 @@ def mqtt_publish(client, device_id, payload, accepted=True):
     assert outcomes == [accepted], (outcomes, accepted)
 
 
+def open_wss_signalr(base_origin, cookie_pair):
+    ws_base = base_origin.replace("https://", "wss://", 1)
+    _, neg, _ = https_req(
+        f"{base_origin}/hubs/simulation/negotiate?negotiateVersion=1",
+        headers={"Cookie": cookie_pair, "Origin": base_origin},
+        method="POST",
+        expected=200,
+    )
+    token = urllib.parse.quote(neg.get("connectionToken") or neg["connectionId"], safe="")
+    ws = ws_connect(
+        f"{ws_base}/hubs/simulation?id={token}",
+        ssl=TRUSTED_SSL,
+        origin=base_origin,
+        additional_headers={"Cookie": cookie_pair},
+        open_timeout=5,
+    )
+    ws.send(json.dumps({"protocol": "json", "version": 1}) + RS)
+    handshake = json.loads(ws.recv(timeout=5).split(RS)[0])
+    assert handshake == {}, handshake
+    return ws
+
+
+def recv_signalr_event(ws, target_name, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError(f"Timed out waiting for SignalR event {target_name}")
+        raw = ws.recv(timeout=remaining)
+        for chunk in raw.split(RS):
+            if not chunk:
+                continue
+            frame = json.loads(chunk)
+            if frame.get("type") == 1 and frame.get("target") == target_name:
+                return frame["arguments"][0]
+
+
+def assert_ws_closed_without_event(ws, forbidden_target, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AssertionError("Expected invalidated WSS connection to close promptly")
+        try:
+            raw = ws.recv(timeout=remaining)
+        except ConnectionClosed:
+            return
+        for chunk in raw.split(RS):
+            if not chunk:
+                continue
+            frame = json.loads(chunk)
+            if frame.get("type") == 1 and frame.get("target") == forbidden_target:
+                raise AssertionError(f"Invalidated WSS connection still received {forbidden_target}: {frame}")
+            if frame.get("type") == 7:  # SignalR close frame
+                return
+
+
+def verify_wss_eviction_and_expiration():
+    ephemeral_url = "https://127.0.0.1:5444"
+    env = {
+        **os.environ,
+        "MEDICARE_NETWORK_MODE": "lan-demo",
+        "MEDICARE_LAN_ALLOWED_CIDRS": "127.0.0.1/32",
+        "MEDICARE_TLS_CERT_PATH": CERT_PATH,
+        "MEDICARE_TLS_KEY_PATH": KEY_PATH,
+        "MEDICARE_MQTT_ENABLED": "false",
+        "MEDICARE_ADMIN_USERNAME": ADMIN_USER,
+        "MEDICARE_ADMIN_PASSWORD": ADMIN_PASS,
+        "MEDICARE_USER_USERNAME": USER_NAME,
+        "MEDICARE_USER_PASSWORD": USER_PASS,
+        "MEDICARE_MAX_WEB_SESSIONS": "1",
+        "MEDICARE_SESSION_TTL_SECONDS": "2",
+        "MEDICARE_DB_PATH": os.path.join(os.path.dirname(CA_PATH), f"lifecycle-{uuid.uuid4().hex}.db"),
+    }
+    proc = subprocess.Popen(
+        ["dotnet", API_DLL, "--urls", ephemeral_url],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        ready = False
+        for _ in range(30):
+            try:
+                https_req(f"{ephemeral_url}/health", expected=200)
+                ready = True
+                break
+            except Exception:
+                time.sleep(0.5)
+        assert ready, "Ephemeral session-lifecycle HTTPS server failed to start"
+
+        # 1. Eviction: max sessions = 1; User opens WSS, Admin login evicts User's session & closes User WSS.
+        _, _, h1 = https_req(
+            f"{ephemeral_url}/api/v1/auth/login",
+            body={"username": USER_NAME, "password": USER_PASS},
+            headers={"Origin": ephemeral_url},
+            expected=200,
+        )
+        user_cookie_1, _ = extract_session_cookie(h1)
+        ws_evicted = open_wss_signalr(ephemeral_url, user_cookie_1)
+        try:
+            _, _, h2 = https_req(
+                f"{ephemeral_url}/api/v1/auth/login",
+                body={"username": ADMIN_USER, "password": ADMIN_PASS},
+                headers={"Origin": ephemeral_url},
+                expected=200,
+            )
+            admin_cookie_2, _ = extract_session_cookie(h2)
+            ws_valid = open_wss_signalr(ephemeral_url, admin_cookie_2)
+            try:
+                evict_dev = "evict-" + uuid.uuid4().hex
+                https_req(
+                    f"{ephemeral_url}/api/v1/devices",
+                    body={"deviceId": evict_dev},
+                    headers={"Cookie": admin_cookie_2, "Origin": ephemeral_url},
+                    expected=201,
+                )
+                evt = recv_signalr_event(ws_valid, "DeviceChanged")
+                assert evt["deviceId"] == evict_dev and evt["active"] is True
+                assert_ws_closed_without_event(ws_evicted, "DeviceChanged")
+                https_req(f"{ephemeral_url}/api/v1/auth/me", headers={"Cookie": user_cookie_1}, expected=401)
+
+                # 2. Expiration: wait past 2s TTL -> ws_valid must close and stop receiving events.
+                time.sleep(2.8)
+                exp_dev = "exp-" + uuid.uuid4().hex
+                https_req(
+                    f"{ephemeral_url}/api/v1/devices",
+                    body={"deviceId": exp_dev},
+                    headers={"X-Admin-Key": ADMIN_KEY},
+                    expected=201,
+                )
+                assert_ws_closed_without_event(ws_valid, "DeviceChanged")
+                https_req(f"{ephemeral_url}/api/v1/auth/me", headers={"Cookie": admin_cookie_2}, expected=401)
+            finally:
+                ws_valid.close()
+        finally:
+            ws_evicted.close()
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def verify_proxy_does_not_escalate_user_role(active_device_id):
+    proxy_origin = "https://127.0.0.1:5173"
+    env = {
+        **os.environ,
+        "MEDICARE_API_URL": SECURE_ORIGIN,
+        "MEDICARE_TLS_CA_PATH": CA_PATH,
+        "MEDICARE_WEB_TLS_CERT_PATH": CERT_PATH,
+        "MEDICARE_WEB_TLS_KEY_PATH": KEY_PATH,
+        "MEDICARE_NETWORK_MODE": "lan-demo",
+        "MEDICARE_ADMIN_KEY": ADMIN_KEY,
+        "MEDICARE_USER_PASSWORD": USER_PASS,
+    }
+    proc = subprocess.Popen(
+        ["node", "node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", "5173"],
+        cwd=str(WEB_DIR),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        ready = False
+        for _ in range(30):
+            try:
+                with urllib.request.urlopen(f"{proxy_origin}/health", timeout=3, context=TRUSTED_SSL) as res:
+                    if res.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                time.sleep(0.5)
+        assert ready, "HTTPS Vite preview proxy failed to start against HTTPS backend"
+
+        def proxy_http(path, body=None, headers=None, expected=200):
+            hdrs = dict(headers or {})
+            data = None if body is None else json.dumps(body).encode("utf-8")
+            if body is not None:
+                hdrs.setdefault("Content-Type", "application/json")
+            req = urllib.request.Request(f"{proxy_origin}{path}", data=data, headers=hdrs)
+            try:
+                with urllib.request.urlopen(req, timeout=10, context=TRUSTED_SSL) as res:
+                    raw = res.read().decode("utf-8", errors="ignore")
+                    assert res.status == expected, (path, res.status, expected, raw[:200])
+                    return (json.loads(raw) if raw else None), res.headers
+            except urllib.error.HTTPError as exc:
+                raw = exc.read().decode("utf-8", errors="ignore")
+                assert exc.code == expected, (path, exc.code, expected, raw[:200])
+                return None, exc.headers
+
+        # Unauthenticated /auth/me must return 401 (proxy must NOT inject X-Admin-Key in web auth mode).
+        proxy_http("/api/v1/auth/me", expected=401)
+
+        # Login as User through HTTPS proxy -> remains role="user" and can start a session (201),
+        # while Admin-only device registration is denied (403) despite MEDICARE_ADMIN_KEY in proxy env.
+        login_body, login_headers = proxy_http(
+            "/api/v1/auth/login",
+            body={"username": USER_NAME, "password": USER_PASS},
+            headers={"Origin": proxy_origin},
+            expected=200,
+        )
+        assert login_body["role"] == "user" and login_body["authMethod"] == "cookie", login_body
+        proxy_cookie = [c for c in (login_headers.get_all("Set-Cookie") or []) if c.startswith("medicare_session=")][0].split(";", 1)[0]
+
+        me_body, _ = proxy_http("/api/v1/auth/me", headers={"Cookie": proxy_cookie}, expected=200)
+        assert me_body["role"] == "user" and me_body["authMethod"] == "cookie", me_body
+
+        proxy_http(
+            "/api/v1/simulation/sessions",
+            body={"deviceId": active_device_id},
+            headers={"Cookie": proxy_cookie, "Origin": proxy_origin},
+            expected=201,
+        )
+        proxy_http(
+            "/api/v1/devices",
+            body={"deviceId": "proxy-escalated-dev"},
+            headers={"Cookie": proxy_cookie, "Origin": proxy_origin},
+            expected=403,
+        )
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def main():
     # 1. Fail-fast validation of insecure LAN / TLS / MQTT / password configurations.
     assert_startup_rejected(
@@ -274,8 +509,15 @@ def main():
     _, dev_list, _ = https_req(f"{API}/devices", headers={"Cookie": user_cookie}, expected=200)
     assert any(d["deviceId"] == dev_id for d in dev_list)
 
-    # User is strictly forbidden (403) from Admin-only device registration & revocation.
+    # User is strictly forbidden (403) from Admin-only device registration & revocation,
+    # even if a misconfigured client/proxy also sends X-Admin-Key alongside the User session cookie.
     https_req(f"{API}/devices", body={"deviceId": "forbidden-dev"}, headers=user_headers, expected=403)
+    https_req(
+        f"{API}/devices",
+        body={"deviceId": "forbidden-elevated-dev"},
+        headers={**user_headers, "X-Admin-Key": ADMIN_KEY},
+        expected=403,
+    )
     https_req(f"{API}/devices/{dev_id}/revoke", headers=user_headers, method="POST", expected=403)
 
     # Cross-origin cookie CSRF / CSWSH blocked (403).
@@ -327,56 +569,41 @@ def main():
     )
     assert chat_resp["language"] == "ar" and chat_resp["simulation"] is True
 
-    # User connects to WSS SignalR using HttpOnly session cookie + verified CA + same-origin.
-    _, neg, _ = https_req(
-        f"{SECURE_ORIGIN}/hubs/simulation/negotiate?negotiateVersion=1",
-        headers=user_headers,
-        method="POST",
-        expected=200,
-    )
-    token = urllib.parse.quote(neg.get("connectionToken") or neg["connectionId"], safe="")
-
     # Bad MQTT TLS credentials rejected.
     bad_mqtt = mqtt_tls_connect(dev_id, "wrong-device-key", expected=False)
     bad_mqtt.disconnect()
     bad_mqtt.loop_stop()
 
     mqtt_client = mqtt_tls_connect(dev_id, dev_key, expected=True)
+    ws_user = open_wss_signalr(SECURE_ORIGIN, user_cookie)
+    ws_admin = open_wss_signalr(SECURE_ORIGIN, admin_cookie)
     try:
-        with ws_connect(
-            f"{SECURE_WS}/hubs/simulation?id={token}",
-            ssl=TRUSTED_SSL,
-            origin=SECURE_ORIGIN,
-            additional_headers={"Cookie": user_cookie},
-            open_timeout=5,
-        ) as ws:
-            ws.send(json.dumps({"protocol": "json", "version": 1}) + RS)
-            handshake = json.loads(ws.recv(timeout=5).split(RS)[0])
-            assert handshake == {}, handshake
+        # Both valid open WSS connections receive the initial MQTT TLS reading.
+        mqtt_publish(
+            mqtt_client,
+            dev_id,
+            {"deviceId": dev_id, "sessionId": sid, "temperatureC": 37.1, "heartRateBpm": 81, "spo2Percent": 98, "objectDetected": True},
+            accepted=True,
+        )
+        u_evt = recv_signalr_event(ws_user, "ReadingReceived")
+        a_evt = recv_signalr_event(ws_admin, "ReadingReceived")
+        assert u_evt["deviceId"] == dev_id and u_evt["heartRateBpm"] == 81
+        assert a_evt["id"] == u_evt["id"]
 
-            mqtt_publish(
-                mqtt_client,
-                dev_id,
-                {"deviceId": dev_id, "sessionId": sid, "temperatureC": 37.1, "heartRateBpm": 81, "spo2Percent": 98, "objectDetected": True},
-                accepted=True,
-            )
-
-            received = None
-            for _ in range(5):
-                raw = ws.recv(timeout=5)
-                for chunk in raw.split(RS):
-                    if not chunk:
-                        continue
-                    frame = json.loads(chunk)
-                    if frame.get("type") == 1 and frame.get("target") == "ReadingReceived":
-                        received = frame["arguments"][0]
-                        break
-                if received:
-                    break
-            assert received is not None and received["deviceId"] == dev_id and received["heartRateBpm"] == 81, received
-
-        # 8. Logout invalidates cookie session immediately (replay fails with 401).
+        # 8. Logout while WSS is open: invalidates user cookie & aborts ws_user immediately,
+        # while the other valid user's open WSS (ws_admin) continues receiving live events!
         https_req(f"{API}/auth/logout", headers=user_headers, method="POST", expected=204)
+
+        mqtt_publish(
+            mqtt_client,
+            dev_id,
+            {"deviceId": dev_id, "sessionId": sid, "temperatureC": 37.2, "heartRateBpm": 84, "spo2Percent": 98, "objectDetected": True},
+            accepted=True,
+        )
+        assert_ws_closed_without_event(ws_user, "ReadingReceived")
+        a_evt_after = recv_signalr_event(ws_admin, "ReadingReceived")
+        assert a_evt_after["deviceId"] == dev_id and a_evt_after["heartRateBpm"] == 84
+
         https_req(f"{API}/auth/me", headers={"Cookie": user_cookie}, expected=401)
         https_req(f"{API}/devices", headers={"Cookie": user_cookie}, expected=401)
         https_req(
@@ -392,10 +619,20 @@ def main():
         assert details["session"]["status"] == "cancelled"
         mqtt_publish(mqtt_client, dev_id, {"deviceId": dev_id, "heartRateBpm": 75}, accepted=False)
     finally:
+        ws_user.close()
+        ws_admin.close()
         mqtt_client.disconnect()
         mqtt_client.loop_stop()
 
-    print("PASS: HTTPS/WSS TLS verification, MQTT TLS 8883, plaintext 1883 disabled, Web Cookie Auth, Admin/User/Device RBAC, CSRF/CSWSH denial, logout revocation, and fail-fast LAN config")
+    # 10. Verify open WSS closes on session eviction and TTL expiration.
+    verify_wss_eviction_and_expiration()
+
+    # 11. Verify HTTPS Vite proxy never escalates a logged-in User via X-Admin-Key in web auth mode.
+    proxy_dev_id = "sec-proxy-" + uuid.uuid4().hex
+    https_req(f"{API}/devices", body={"deviceId": proxy_dev_id}, headers=admin_headers, expected=201)
+    verify_proxy_does_not_escalate_user_role(proxy_dev_id)
+
+    print("PASS: HTTPS/WSS TLS verification, MQTT TLS 8883, WSS logout/eviction/expiry revocation, User/Admin/Device RBAC, proxy non-escalation, CSRF/CSWSH denial, and fail-fast LAN config")
 
 
 if __name__ == "__main__":

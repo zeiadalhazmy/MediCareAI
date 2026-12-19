@@ -8,7 +8,12 @@ public sealed record RequireRoleMetadata(AppRole MinimumRole);
 
 public sealed record LoginRequest(string? Username, string? Password);
 
-public sealed record AuthenticatedActor(string Username, AppRole Role, string AuthMethod, DateTimeOffset? ExpiresAtUtc)
+public sealed record AuthenticatedActor(
+    string Username,
+    AppRole Role,
+    string AuthMethod,
+    DateTimeOffset? ExpiresAtUtc,
+    string? SessionTokenHashHex = null)
 {
     public string RoleName => Role == AppRole.Admin ? "admin" : "user";
 }
@@ -17,15 +22,18 @@ public sealed class AppAuthService
 {
     public const string SessionCookieName = "medicare_session";
     private const int MinPasswordLength = 12;
-    private const int MaxActiveSessions = 64;
+    private const int DefaultMaxActiveSessions = 64;
     private const int MaxFailedAttemptsPerWindow = 10;
-    private static readonly TimeSpan SessionLifetime = TimeSpan.FromHours(8);
+    private static readonly TimeSpan DefaultSessionLifetime = TimeSpan.FromHours(8);
     private static readonly TimeSpan RateLimitWindow = TimeSpan.FromMinutes(5);
 
     private sealed record ConfiguredAccount(string Username, byte[] PasswordHash, AppRole Role);
     private sealed record ActiveSession(string TokenHashHex, string Username, AppRole Role, DateTimeOffset ExpiresAtUtc);
 
     private readonly byte[] _adminKeyHash;
+    private readonly TimeSpan _sessionLifetime;
+    private readonly int _maxActiveSessions;
+    private readonly Action<string>? _onSessionInvalidated;
     private readonly List<ConfiguredAccount> _accounts = [];
     private readonly Dictionary<string, ActiveSession> _sessions = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<DateTimeOffset>> _failedAttempts = new(StringComparer.Ordinal);
@@ -33,14 +41,38 @@ public sealed class AppAuthService
 
     public bool IsWebLoginEnabled => _accounts.Count > 0;
 
-    private AppAuthService(byte[] adminKeyHash)
+    private AppAuthService(
+        byte[] adminKeyHash,
+        TimeSpan sessionLifetime,
+        int maxActiveSessions,
+        Action<string>? onSessionInvalidated)
     {
         _adminKeyHash = adminKeyHash;
+        _sessionLifetime = sessionLifetime;
+        _maxActiveSessions = maxActiveSessions;
+        _onSessionInvalidated = onSessionInvalidated;
     }
 
-    public static AppAuthService Load(IConfiguration configuration, byte[] adminKeyHash, SecurityConfig security)
+    public static AppAuthService Load(
+        IConfiguration configuration,
+        byte[] adminKeyHash,
+        SecurityConfig security,
+        Action<string>? onSessionInvalidated = null)
     {
-        var service = new AppAuthService(adminKeyHash);
+        var ttlSeconds = Math.Clamp(
+            configuration.GetValue<int?>("MEDICARE_SESSION_TTL_SECONDS") ?? (int)DefaultSessionLifetime.TotalSeconds,
+            2,
+            86400);
+        var maxSessions = Math.Clamp(
+            configuration.GetValue<int?>("MEDICARE_MAX_WEB_SESSIONS") ?? DefaultMaxActiveSessions,
+            1,
+            256);
+
+        var service = new AppAuthService(
+            adminKeyHash,
+            TimeSpan.FromSeconds(ttlSeconds),
+            maxSessions,
+            onSessionInvalidated);
         service.TryAddAccount(
             configuration["MEDICARE_ADMIN_USERNAME"] ?? "admin",
             configuration["MEDICARE_ADMIN_PASSWORD"],
@@ -135,20 +167,23 @@ public sealed class AppAuthService
         var rawToken = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
         var tokenHashHex = Convert.ToHexString(Hash(rawToken));
         var now = DateTimeOffset.UtcNow;
-        var expires = now + SessionLifetime;
+        var expires = now + _sessionLifetime;
+        List<string> invalidated;
 
         lock (_gate)
         {
-            PruneExpiredLocked(now);
-            while (_sessions.Count >= MaxActiveSessions)
+            invalidated = PruneExpiredLocked(now);
+            while (_sessions.Count >= _maxActiveSessions)
             {
                 var oldest = _sessions.Values.OrderBy(s => s.ExpiresAtUtc).First();
                 _sessions.Remove(oldest.TokenHashHex);
+                invalidated.Add(oldest.TokenHashHex);
             }
             _sessions[tokenHashHex] = new ActiveSession(tokenHashHex, matched.Username, matched.Role, expires);
         }
 
-        return (rawToken, new AuthenticatedActor(matched.Username, matched.Role, "cookie", expires));
+        NotifyInvalidated(invalidated);
+        return (rawToken, new AuthenticatedActor(matched.Username, matched.Role, "cookie", expires, tokenHashHex));
     }
 
     public void Logout(HttpContext context)
@@ -157,36 +192,76 @@ public sealed class AppAuthService
             && token is { Length: > 0 and <= 128 })
         {
             var hashHex = Convert.ToHexString(Hash(token));
+            bool removed;
             lock (_gate)
             {
-                _sessions.Remove(hashHex);
+                removed = _sessions.Remove(hashHex);
+            }
+            if (removed)
+            {
+                _onSessionInvalidated?.Invoke(hashHex);
             }
         }
+    }
+
+    public bool IsSessionActive(string tokenHashHex)
+    {
+        bool expired = false;
+        lock (_gate)
+        {
+            if (!_sessions.TryGetValue(tokenHashHex, out var session)) return false;
+            if (session.ExpiresAtUtc <= DateTimeOffset.UtcNow)
+            {
+                _sessions.Remove(tokenHashHex);
+                expired = true;
+            }
+        }
+        if (expired)
+        {
+            _onSessionInvalidated?.Invoke(tokenHashHex);
+            return false;
+        }
+        return true;
+    }
+
+    public void PurgeExpiredSessions()
+    {
+        List<string> expired;
+        lock (_gate)
+        {
+            expired = PruneExpiredLocked(DateTimeOffset.UtcNow);
+        }
+        NotifyInvalidated(expired);
     }
 
     public AuthenticatedActor? AuthenticateRequest(HttpContext context, out bool csrfViolation)
     {
         csrfViolation = false;
 
-        // 1. Server/CLI/loopback proxy admin header (never embedded in browser JS).
-        if (context.Request.Headers.TryGetValue("X-Admin-Key", out var adminValues)
+        var hasCookie = context.Request.Cookies.TryGetValue(SessionCookieName, out var token)
+            && token is { Length: > 0 and <= 128 };
+
+        // Defense-in-depth: when web app login is active and the browser presents a session cookie,
+        // never allow a proxy-injected X-Admin-Key header to elevate the cookie user's role.
+        if (!(IsWebLoginEnabled && hasCookie)
+            && context.Request.Headers.TryGetValue("X-Admin-Key", out var adminValues)
             && adminValues.Count == 1
             && adminValues[0] is { Length: > 0 and <= 256 } suppliedAdminKey)
         {
             if (CryptographicOperations.FixedTimeEquals(_adminKeyHash, Hash(suppliedAdminKey)))
-                return new AuthenticatedActor("admin-key", AppRole.Admin, "admin-key", null);
+                return new AuthenticatedActor("admin-key", AppRole.Admin, "admin-key", null, null);
             return null;
         }
 
-        // 2. Browser HttpOnly session cookie (with same-origin CSRF / CSWSH guard).
-        if (!context.Request.Cookies.TryGetValue(SessionCookieName, out var token)
-            || token is not { Length: > 0 and <= 128 })
+        // Browser HttpOnly session cookie (with same-origin CSRF / CSWSH guard).
+        if (!hasCookie || token is null)
         {
             return null;
         }
 
         var hashHex = Convert.ToHexString(Hash(token));
         ActiveSession? session;
+        var expiredNow = false;
         lock (_gate)
         {
             var now = DateTimeOffset.UtcNow;
@@ -194,8 +269,14 @@ public sealed class AppAuthService
             if (session.ExpiresAtUtc <= now)
             {
                 _sessions.Remove(hashHex);
-                return null;
+                expiredNow = true;
             }
+        }
+
+        if (expiredNow)
+        {
+            _onSessionInvalidated?.Invoke(hashHex);
+            return null;
         }
 
         if (!PassesSameOriginCookieCheck(context))
@@ -204,10 +285,10 @@ public sealed class AppAuthService
             return null;
         }
 
-        return new AuthenticatedActor(session.Username, session.Role, "cookie", session.ExpiresAtUtc);
+        return new AuthenticatedActor(session.Username, session.Role, "cookie", session.ExpiresAtUtc, hashHex);
     }
 
-    public static void AppendSessionCookie(HttpContext context, string token, bool forceSecure)
+    public void AppendSessionCookie(HttpContext context, string token, bool forceSecure)
     {
         context.Response.Cookies.Append(SessionCookieName, token, new CookieOptions
         {
@@ -215,7 +296,7 @@ public sealed class AppAuthService
             SameSite = SameSiteMode.Strict,
             Secure = forceSecure || context.Request.IsHttps,
             Path = "/",
-            MaxAge = SessionLifetime,
+            MaxAge = _sessionLifetime,
             IsEssential = true
         });
     }
@@ -270,10 +351,20 @@ public sealed class AppAuthService
         return true;
     }
 
-    private void PruneExpiredLocked(DateTimeOffset now)
+    private List<string> PruneExpiredLocked(DateTimeOffset now)
     {
         var expired = _sessions.Values.Where(s => s.ExpiresAtUtc <= now).Select(s => s.TokenHashHex).ToList();
         foreach (var key in expired) _sessions.Remove(key);
+        return expired;
+    }
+
+    private void NotifyInvalidated(List<string> invalidated)
+    {
+        if (_onSessionInvalidated is null || invalidated.Count == 0) return;
+        foreach (var hashHex in invalidated)
+        {
+            _onSessionInvalidated(hashHex);
+        }
     }
 
     private static byte[] Hash(string value) => SHA256.HashData(Encoding.UTF8.GetBytes(value));
