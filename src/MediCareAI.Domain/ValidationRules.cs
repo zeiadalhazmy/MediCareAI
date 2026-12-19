@@ -8,6 +8,20 @@ public static class DeviceIdRule
         id is not null && Regex.IsMatch(id, @"\A[A-Za-z0-9_-]{1,64}\z");
 }
 
+public static class MeasurementIdRule
+{
+    public static bool IsValid(string? id) =>
+        id is not null && Regex.IsMatch(id, @"\A[A-Za-z0-9_.:-]{1,128}\z");
+
+    public static bool MatchesOriginalPayload(Reading existing, Reading incoming) =>
+        string.Equals(existing.DeviceId, incoming.DeviceId, StringComparison.Ordinal) &&
+        existing.SessionId == incoming.SessionId &&
+        existing.TemperatureC == incoming.TemperatureC &&
+        existing.HeartRateBpm == incoming.HeartRateBpm &&
+        existing.Spo2Percent == incoming.Spo2Percent &&
+        existing.ObjectDetected == incoming.ObjectDetected;
+}
+
 public static class DeviceConnectionRule
 {
     public static readonly TimeSpan DefaultOnlineWindow = TimeSpan.FromSeconds(60);
@@ -38,6 +52,8 @@ public static class ReadingValidation
             errors["heartRateBpm"] = ["Expected 0–300 or null."];
         if (input.Spo2Percent is not null && (input.Spo2Percent < 0 || input.Spo2Percent > 100))
             errors["spo2Percent"] = ["Expected 0–100 or null."];
+        if (input.MeasurementId is not null && !MeasurementIdRule.IsValid(input.MeasurementId))
+            errors["measurementId"] = ["Use 1–128 ASCII letters, digits, '.', ':', '-' or '_'."];
         if (input.TemperatureC is null && input.HeartRateBpm is null && input.Spo2Percent is null && input.ObjectDetected is null)
             errors["measurements"] = ["Provide at least one measurement or objectDetected."];
         return errors;

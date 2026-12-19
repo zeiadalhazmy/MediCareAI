@@ -99,11 +99,12 @@ public sealed class MqttSimulationBroker(ISimulationStore store, NetworkSecurity
             if (input is null || input.DeviceId != e.ClientId)
                 return Task.CompletedTask;
             var reading = new Reading(Guid.NewGuid(), e.ClientId, DateTimeOffset.UtcNow,
-                input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation", input.SessionId);
-            var result = store.TryIngest(reading, hash, ReadingValidation.Validate(input).Count == 0);
-            e.Response.ReasonCode = result switch
+                input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation", input.SessionId, input.MeasurementId);
+            var attempt = store.TryIngest(reading, hash, ReadingValidation.Validate(input).Count == 0);
+            e.Response.ReasonCode = attempt.Status switch
             {
-                IngestResult.Accepted => MqttPubAckReasonCode.Success,
+                IngestResult.Accepted or IngestResult.Duplicate => MqttPubAckReasonCode.Success,
+                IngestResult.DuplicateConflict => MqttPubAckReasonCode.ImplementationSpecificError,
                 IngestResult.Invalid => MqttPubAckReasonCode.PayloadFormatInvalid,
                 _ => MqttPubAckReasonCode.NotAuthorized
             };

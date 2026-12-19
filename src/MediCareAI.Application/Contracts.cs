@@ -70,6 +70,8 @@ public interface IRealtimeEventBus
     void PublishDevice(DeviceInfo device);
 }
 
+public sealed record IngestAttempt(IngestResult Status, Reading? StoredReading = null);
+
 public interface ISimulationStore
 {
     bool Register(string id, byte[] hash);
@@ -79,7 +81,7 @@ public interface ISimulationStore
     bool Revoke(string id);
     DeviceActiveSessionSync? RecordHeartbeat(string deviceId, byte[] hash, DateTimeOffset seenAtUtc, TimeSpan onlineWindow);
     DeviceActiveSessionSync? GetDeviceActiveSession(string deviceId, byte[] hash, DateTimeOffset nowUtc, TimeSpan onlineWindow);
-    IngestResult TryIngest(Reading reading, byte[] hash, bool valid);
+    IngestAttempt TryIngest(Reading reading, byte[] hash, bool valid);
     IReadOnlyList<Reading> Readings(string id, int limit);
 
     (SessionChange Status, ExamSession? Session) StartSession(string deviceId);

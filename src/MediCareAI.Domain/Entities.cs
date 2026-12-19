@@ -9,6 +9,8 @@ public enum AppRole
 public enum IngestResult
 {
     Accepted,
+    Duplicate,
+    DuplicateConflict,
     Unauthorized,
     Invalid,
     SessionConflict
@@ -55,7 +57,8 @@ public sealed record ReadingInput(
     int? HeartRateBpm,
     decimal? Spo2Percent,
     bool? ObjectDetected,
-    Guid? SessionId = null);
+    Guid? SessionId = null,
+    string? MeasurementId = null);
 
 public sealed record Reading(
     Guid Id,
@@ -66,7 +69,8 @@ public sealed record Reading(
     decimal? Spo2Percent,
     bool? ObjectDetected,
     string Source,
-    Guid? SessionId = null);
+    Guid? SessionId = null,
+    string? MeasurementId = null);
 
 public sealed record ExamSession(
     Guid Id,

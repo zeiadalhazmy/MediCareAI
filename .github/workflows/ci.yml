@@ -66,6 +66,12 @@ jobs:
             --admin-key "$MEDICARE_ADMIN_KEY" \
             --state-file "$temp/device-sync-state.json" \
             --offline-wait-seconds 6
+          /tmp/medicare-test-venv/bin/python scripts/idempotency_smoke.py \
+            --phase run \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/idempotency-state.json" \
+            --db-path "$MEDICARE_DB_PATH"
           kill "$pid"
           wait "$pid" || true
           pid=
@@ -75,6 +81,12 @@ jobs:
             --base-url http://127.0.0.1:5100 \
             --admin-key "$MEDICARE_ADMIN_KEY" \
             --state-file "$temp/device-sync-state.json"
+          /tmp/medicare-test-venv/bin/python scripts/idempotency_smoke.py \
+            --phase restart \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/idempotency-state.json" \
+            --db-path "$MEDICARE_DB_PATH"
           kill "$pid"
           wait "$pid" || true
           pid=

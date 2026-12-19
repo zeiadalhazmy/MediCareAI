@@ -13,7 +13,8 @@ public sealed record RegisterDeviceOutcome(
 public sealed record IngestReadingOutcome(
     IngestResult Status,
     Reading? Reading = null,
-    Dictionary<string, string[]>? ValidationErrors = null);
+    Dictionary<string, string[]>? ValidationErrors = null,
+    bool IsDuplicate = false);
 
 public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOnlineWindow = null)
 {
@@ -76,14 +77,16 @@ public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOn
             input.Spo2Percent,
             input.ObjectDetected,
             "simulation",
-            input.SessionId);
+            input.SessionId,
+            input.MeasurementId);
 
-        var result = store.TryIngest(reading, KeyHash(deviceKey), errors.Count == 0);
-        return result switch
+        var attempt = store.TryIngest(reading, KeyHash(deviceKey), errors.Count == 0);
+        return attempt.Status switch
         {
-            IngestResult.Accepted => new IngestReadingOutcome(IngestResult.Accepted, reading),
+            IngestResult.Accepted => new IngestReadingOutcome(IngestResult.Accepted, attempt.StoredReading ?? reading),
+            IngestResult.Duplicate => new IngestReadingOutcome(IngestResult.Duplicate, attempt.StoredReading, IsDuplicate: true),
             IngestResult.Invalid => new IngestReadingOutcome(IngestResult.Invalid, null, errors),
-            _ => new IngestReadingOutcome(result)
+            _ => new IngestReadingOutcome(attempt.Status)
         };
     }
 

@@ -153,6 +153,7 @@ api.MapGet("/capabilities", () => Results.Ok(new
     deviceAuthentication = true,
     deviceSessionSync = true,
     deviceHeartbeat = true,
+    measurementIdempotency = true,
     deviceOnlineWindowSeconds = deviceOnlineSeconds,
     serverTimeUtc = DateTimeOffset.UtcNow,
     examSessions = true,
@@ -244,10 +245,16 @@ api.MapPost("/simulation/devices/{deviceId}/heartbeat", (HttpContext context, st
 api.MapPost("/simulation/readings", (HttpContext context, ReadingInput input, TelemetryUseCases telemetry) =>
 {
     var outcome = telemetry.IngestReading(input, Header(context, "X-Device-Key"));
+    if (outcome.Status == IngestResult.Duplicate)
+    {
+        context.Response.Headers["X-Medicare-Duplicate"] = "true";
+        return Results.Ok(outcome.Reading);
+    }
     return outcome.Status switch
     {
         IngestResult.Unauthorized => Results.Unauthorized(),
         IngestResult.Invalid => Results.ValidationProblem(outcome.ValidationErrors!),
+        IngestResult.DuplicateConflict => Results.Conflict(new { error = "measurementId was already used with a different payload or sessionId." }),
         IngestResult.SessionConflict => Results.Conflict(new { error = "Session unavailable, belongs to another device, closed or full." }),
         _ => Results.Ok(outcome.Reading)
     };
