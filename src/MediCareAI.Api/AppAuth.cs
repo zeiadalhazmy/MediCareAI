@@ -1,22 +1,13 @@
 using System.Net;
 using System.Security.Cryptography;
 using System.Text;
+using MediCareAI.Application;
+using MediCareAI.Domain;
+using MediCareAI.Infrastructure.Security;
 
-public enum AppRole { User = 1, Admin = 2 }
+namespace MediCareAI.Api;
 
 public sealed record RequireRoleMetadata(AppRole MinimumRole);
-
-public sealed record LoginRequest(string? Username, string? Password);
-
-public sealed record AuthenticatedActor(
-    string Username,
-    AppRole Role,
-    string AuthMethod,
-    DateTimeOffset? ExpiresAtUtc,
-    string? SessionTokenHashHex = null)
-{
-    public string RoleName => Role == AppRole.Admin ? "admin" : "user";
-}
 
 public sealed class AppAuthService
 {
@@ -56,7 +47,7 @@ public sealed class AppAuthService
     public static AppAuthService Load(
         IConfiguration configuration,
         byte[] adminKeyHash,
-        SecurityConfig security,
+        NetworkSecurityConfig security,
         Action<string>? onSessionInvalidated = null)
     {
         var ttlSeconds = Math.Clamp(
@@ -73,6 +64,7 @@ public sealed class AppAuthService
             TimeSpan.FromSeconds(ttlSeconds),
             maxSessions,
             onSessionInvalidated);
+
         service.TryAddAccount(
             configuration["MEDICARE_ADMIN_USERNAME"] ?? "admin",
             configuration["MEDICARE_ADMIN_PASSWORD"],
@@ -253,7 +245,6 @@ public sealed class AppAuthService
             return null;
         }
 
-        // Browser HttpOnly session cookie (with same-origin CSRF / CSWSH guard).
         if (!hasCookie || token is null)
         {
             return null;

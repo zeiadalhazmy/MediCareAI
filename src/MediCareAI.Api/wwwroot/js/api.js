@@ -1,0 +1,141 @@
+export class ApiError extends Error {
+  constructor(status, message, payload) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+function extractErrorMessage(status, payload) {
+  if (payload?.error) return payload.error;
+  if (payload?.errors) {
+    const first = Object.values(payload.errors).flat()[0];
+    if (first) return first;
+  }
+  if (payload?.title) return payload.title;
+  if (status === 401) {
+    return 'يلزم تسجيل الدخول أو انتهت صلاحية الجلسة (401).';
+  }
+  if (status === 403) {
+    return 'الوصول مرفوض (403): لا تملك الصلاحية المطلوبة أو أن المصدر/البروتوكول غير مصرح به.';
+  }
+  if (status === 404) return 'المورد المطلوب غير موجود (404).';
+  if (status === 409) return 'تعارض في حالة المورد (409). يرجى تحديث البيانات والمحاولة مجددًا.';
+  if (status === 429) return 'تم بلوغ حد الرسائل المسموح به في هذه الجلسة (20 رسالة للمحادثة العادية).';
+  if (status === 503 || status === 504) return 'الخدمة غير متاحة مؤقتًا؛ تبقى البيانات المحلية قابلة للوصول.';
+  return `تعذر إتمام الطلب (HTTP ${status}).`;
+}
+
+/**
+ * Pure Same-Origin REST client using HttpOnly cookie sessions.
+ * Never embeds or sends secret admin/device keys from browser JavaScript.
+ */
+export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThis.fetch(...args)) {
+  async function request(path, init = {}) {
+    const headers = new Headers(init.headers);
+    if (init.body !== undefined && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    let response;
+    try {
+      response = await fetchImpl(`${baseUrl}${path}`, {
+        ...init,
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+    } catch {
+      throw new ApiError(0, 'تعذر الاتصال بالخادم المحلي. تحقق من تشغيل MediCareAI.Api.');
+    }
+
+    if (response.status === 204) {
+      return undefined;
+    }
+
+    const text = await response.text();
+    let parsed;
+    if (text) {
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        parsed = undefined;
+      }
+    }
+
+    if (!response.ok) {
+      throw new ApiError(response.status, extractErrorMessage(response.status, parsed), parsed);
+    }
+
+    return parsed;
+  }
+
+  return {
+    getHealth: () => request('/health'),
+    getCapabilities: () => request('/api/v1/capabilities'),
+    getCurrentAuth: async () => {
+      try {
+        return await request('/api/v1/auth/me');
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) return null;
+        throw err;
+      }
+    },
+    login: (username, password) =>
+      request('/api/v1/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      }),
+    logout: () =>
+      request('/api/v1/auth/logout', {
+        method: 'POST',
+      }),
+    listDevices: () => request('/api/v1/devices'),
+    registerDevice: (deviceId) =>
+      request('/api/v1/devices', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId }),
+      }),
+    revokeDevice: (deviceId) =>
+      request(`/api/v1/devices/${encodeURIComponent(deviceId)}/revoke`, {
+        method: 'POST',
+      }),
+    getLatestReading: async (deviceId) => {
+      try {
+        return await request(`/api/v1/simulation/readings/${encodeURIComponent(deviceId)}/latest`);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 404) return null;
+        throw err;
+      }
+    },
+    getReadingHistory: (deviceId, limit = 50) =>
+      request(`/api/v1/simulation/readings/${encodeURIComponent(deviceId)}/history?limit=${limit}`),
+    listSessions: (deviceId) => {
+      const query = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+      return request(`/api/v1/simulation/sessions${query}`);
+    },
+    getSessionDetails: (sessionId) =>
+      request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}`),
+    startSession: (deviceId) =>
+      request('/api/v1/simulation/sessions', {
+        method: 'POST',
+        body: JSON.stringify({ deviceId }),
+      }),
+    finishSession: (sessionId) =>
+      request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}/finish`, {
+        method: 'POST',
+      }),
+    cancelSession: (sessionId) =>
+      request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}/cancel`, {
+        method: 'POST',
+      }),
+    getAssistantMessages: (sessionId) =>
+      request(`/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}/messages`),
+    sendAssistantChat: (payload) =>
+      request('/api/v1/assistant/chat', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+  };
+}

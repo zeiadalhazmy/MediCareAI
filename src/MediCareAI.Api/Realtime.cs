@@ -1,6 +1,10 @@
 using System.Collections.Concurrent;
 using System.Threading.Channels;
+using MediCareAI.Application;
+using MediCareAI.Domain;
 using Microsoft.AspNetCore.SignalR;
+
+namespace MediCareAI.Api;
 
 public sealed record RealtimeEvent(string Method, object Payload);
 
@@ -100,7 +104,7 @@ public sealed class SimulationHub(AppAuthService auth, SignalRSessionRegistry re
     }
 }
 
-public sealed class RealtimeEventBus
+public sealed class RealtimeEventBus : IRealtimeEventBus
 {
     public const int QueueCapacity = 256;
     private readonly Channel<RealtimeEvent> _channel;

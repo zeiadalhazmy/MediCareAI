@@ -2,6 +2,16 @@
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
+## المعمارية الخلفية (Clean Architecture — R02)
+
+الحل الخلفي (`MediCareAI.slnx`) مقسم إلى أربع طبقات واضحة دون MediatR أو CQRS أو تبعيات غير ضرورية:
+- `src/MediCareAI.Domain`: الكيانات (`DeviceInfo`, `Reading`, `ExamSession`, `AssistantMessageRecord`) وقواعد التحقق وتقييم جودة القراءات (`DeviceIdRule`, `ReadingValidation`, `SessionContextEvaluator`) دون أي اعتماديات خارجية.
+- `src/MediCareAI.Application`: العقود (`ISimulationStore`, `IRealtimeEventBus`, `IAiProvider`) وسياسات المساعد الذكي (`AssistantPolicy`) وحالات الاستخدام (`TelemetryUseCases`, `AssistantUseCases`) بالاعتماد على `Domain` فقط.
+- `src/MediCareAI.Infrastructure`: التنفيذ التقني لـ SQLite (`SqliteSimulationStore`) ووسيط MQTT TLS (`MqttSimulationBroker`) ومزود الذكاء الاصطناعي المحلي (`FakeAiProvider`, `UnavailableAiProvider`) وإعدادات أمان الشبكة وTLS (`NetworkSecurityConfig`).
+- `src/MediCareAI.Api`: نقطة التركيب والاستضافة (`Program.cs`) وMinimal APIs ومصادقة الكوكي والصلاحيات (`AppAuthService`) وSignalR (`SimulationHub`, `SignalRSessionRegistry`, `RealtimeBroadcaster`).
+
+التحقق الآلي من حدود الطبقات: `python3 scripts/check_architecture.py` (يُشغّل تلقائيًا في CI قبل `dotnet build MediCareAI.slnx -c Release`).
+
 ## التشغيل المحلي
 
 يتطلب .NET 10 SDK. من جذر المشروع في PowerShell:
@@ -108,45 +118,49 @@ Safety, validation, and limits:
 
 Assistant regression tests: `python3 scripts/assistant_smoke.py <state-file>`, then `--restart` after restarting with the same database, and `--provider-unavailable` with `MEDICARE_AI_PROVIDER=Unavailable`.
 
-## Web UI (Arabic RTL — React + TypeScript + Vite)
+## Hosted Web UI (Arabic RTL — HTML5 + CSS3 + Vanilla ES Modules)
 
-Located in `src/MediCareAI.Web/` (`0.9.0`). Provides an Arabic RTL responsive dashboard for desktop and mobile covering:
-- Clear simulation/educational disclaimer banner and live service/SignalR/AI status indicators.
-- Devices panel (register simulated devices with a one-time dismissible key display never persisted in the browser, select device, revoke access; `active` explicitly noted as registration validity only).
-- Exam session controls (start/finish/cancel with in-flight locks preventing duplicate creation) and live vital metric cards (strictly distinguishing `0` from absent `null` = `غير متاح`, flagging missing/stale/unreliable measurements, and isolating devices).
-- Exam session archive and general device readings history.
-- Arabic text and browser voice chat interface bound to the selected session, handling `429`/`503`/`504` gracefully and explicitly distinguishing non-persisted emergency replies delivered after reaching the 20-turn session limit (`persisted: false` / `not_persisted_storage_limit`).
+`MediCareAI.Api` hosts the responsive Arabic RTL web interface directly from `src/MediCareAI.Api/wwwroot` using **HTML5 + CSS3 + Vanilla JavaScript ES Modules** — with zero frontend build step, zero external CDN dependencies, and zero separate frontend proxy server:
 
-### Arabic voice interaction (browser Push-to-talk STT & TTS)
+- **Direct ASP.NET Core Hosting & Offline SignalR:** Static assets (`index.html`, `css/app.css`, `js/*.js`, `favicon.svg`) and the vendored `@microsoft/signalr` **`8.0.29`** browser bundle (`vendor/signalr.min.js`, MIT License — see `src/MediCareAI.Api/wwwroot/vendor/SIGNALR-NOTICE.md`) are copied to output and publish directories (`CopyToOutputDirectory=PreserveNewest`) and served directly by `MediCareAI.Api`.
+- **Same-Origin Cookie Authentication & Strict CSP:** REST and SignalR (`ws:` / `wss:`) operate strictly Same-Origin (`credentials: 'same-origin'`) with `HttpOnly; SameSite=Strict` session cookies and zero secret keys (`MEDICARE_ADMIN_KEY` / `X-Admin-Key`) in browser code. Every response enforces `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` alongside `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
+- **Full Dashboard & Resilient Real-Time UX:**
+  - Clear simulation/educational disclaimer banner and live Server / SignalR / AI / MQTT / Network / Role status indicators.
+  - Devices panel (`Admin` can register simulated devices with one-time dismissible key display never persisted in the browser and revoke access; `User` can view and select devices only).
+  - Exam session controls (start/finish/cancel with in-flight locks) and live vital metric cards strictly distinguishing numeric `0` from absent `null` (`غير متاح`), flagging missing/stale/unreliable readings, and isolating devices.
+  - Persistent form shell with targeted partial DOM updates (`setHtmlIfChanged`) so incoming SignalR updates never steal focus, caret position, or unsaved text from chat or device registration inputs, and auto-scroll keeps the latest assistant and emergency replies visible without blurring input.
+  - Monotonic `authEpoch` isolation across logout, user switching, and `401` expiry: blocks login while logout is in-flight, shows a clear Arabic warning if logout fails over the network, and drops late device keys, chat responses, and TTS callbacks from prior sessions.
+- **Arabic Voice Interaction (`VoiceAdapter` in `wwwroot/js/voice.js`):**
+  - Explicit Push-to-talk (`تحدث بالعربية`, `continuous=false`, `lang=ar-SA`) with clear distinction between **Finish** (`recognition.stop()`, accepting delayed final transcripts before `onend`) and **Cancel** (`recognition.abort()`, restoring the base draft and dropping late callbacks).
+  - TTS playback (`تشغيل الصوت` / `إيقاف الصوت`) with optional off-by-default auto-read, half-duplex anti-overlap (STT cancels TTS and TTS cancels STT), per-session isolation, and automatic mic stop when switching sessions, leaving the chat tab on mobile, or hiding the browser tab.
+  - **Privacy & browser-support boundaries:** MediCareAI never records automatically, never persists audio, and never uploads audio to its backend or any paid provider. Browser-native Web Speech recognition may be processed by the browser vendor's speech service; Arabic availability/quality depends on browser and OS, and mobile mic access requires HTTPS (`lan-demo` mode). Denied permissions or unsupported browsers fall back cleanly to full text chat.
 
-Implemented via the testable `VoiceAdapter` (`src/MediCareAI.Web/src/voice/voiceAdapter.ts`) using browser Web Speech APIs (`SpeechRecognition` / `webkitSpeechRecognition` and `speechSynthesis`) on the user's phone or computer microphone and speaker:
-- **Explicit Push-to-talk (`تحدث بالعربية`):** starts listening only when clicked (`continuous=false`, `lang=ar-SA`), displays a live recording indicator with finish/cancel controls, and places the recognized Arabic transcript into the message input so the user can review and edit before sending.
-- **TTS playback (`تشغيل الصوت` / `إيقاف الصوت`):** plays or stops any assistant reply aloud (with an optional off-by-default auto-read toggle).
-- **Half-duplex anti-overlap & session isolation:** starting STT immediately cancels active TTS playback, and starting TTS immediately cancels active STT listening. STT, TTS, drafts, and in-flight chat responses are strictly isolated per session with generation/operation guards that drop late callbacks from cancelled or prior operations, and active recording automatically stops when switching sessions, leaving the chat view, or hiding the browser tab.
-- **Privacy & browser-support boundaries:** MediCareAI never records automatically, never persists audio, and never uploads audio to the MediCareAI backend or any paid provider (`capabilities.voice=false`, `capabilities.voiceMode="browser-client-optional"`). Note that browser-native Web Speech `SpeechRecognition` may be processed by the browser vendor's speech service over the network, Arabic STT/TTS availability and voice quality depend on the browser and OS, and mobile microphone access requires HTTPS (deferred to Phase P09). Denied microphone permissions or unsupported browsers fall back cleanly to full text chat. Hardware audio via ESP32 remains deferred.
-
-### Security boundary (no secrets in browser, hardened loopback proxy)
-
-The browser bundle contains **no** secret keys (`MEDICARE_ADMIN_KEY` and `X-Admin-Key` are never embedded in `VITE_*` variables, JS bundles, URLs, or `localStorage`). During local simulation development/preview, `vite.config.ts` + `proxySecurity.ts` enforce:
-- Strict loopback binding (`127.0.0.1:5173`, `strictPort: true`, `allowedHosts: ['127.0.0.1']`).
-- Strict upstream target validation: `MEDICARE_API_URL` is restricted exclusively to a literal local loopback endpoint (`127.0.0.1` or `[::1]`, default `http://127.0.0.1:5100`) without embedded credentials or path/query suffixes; untrusted targets fail fast on startup.
-- Strict `Host`, `Origin`, and `Sec-Fetch-Site` enforcement on HTTP proxy routes (`/health`, `/api`, `/hubs`) and WebSocket `upgrade` handshakes **before** `http-proxy` runs, rejecting DNS-rebinding hosts, cross-site/missing-origin state changes, and unauthorized WebSocket origins with HTTP `403 Forbidden` without ever forwarding `X-Admin-Key`.
-- `X-Admin-Key` is read only from the local Node.js shell environment and attached only after request validation succeeds.
-
-### Running and testing Web UI locally
-
-In the same PowerShell session where `MEDICARE_ADMIN_KEY` matches the running backend:
+### Build, publish, run, and test directly from ASP.NET Core
 
 ```powershell
-cd src/MediCareAI.Web
-npm ci
-npm run typecheck
-npm run test
-npm run build
-npm run dev
+# Verify Clean Architecture dependency boundaries
+python scripts/check_architecture.py
+
+# Build & publish standalone ASP.NET Core app (includes wwwroot and vendored SignalR 8.0.29)
+dotnet build MediCareAI.slnx -c Release
+dotnet publish src/MediCareAI.Api/MediCareAI.Api.csproj -c Release -o ./publish
+
+# Run directly (Loopback default with Web Cookie Auth enabled)
+$env:MEDICARE_ADMIN_KEY = "<64-hex-admin-key>"
+$env:MEDICARE_ADMIN_USERNAME = "admin"
+$env:MEDICARE_ADMIN_PASSWORD = "<min-12-char-admin-password>"
+$env:MEDICARE_USER_USERNAME = "operator"
+$env:MEDICARE_USER_PASSWORD = "<min-12-char-user-password>"
+dotnet ./publish/MediCareAI.Api.dll --urls http://127.0.0.1:5100
 ```
 
-Open `http://127.0.0.1:5173`. End-to-end proxy and secret-isolation smoke check: `python3 scripts/web_proxy_smoke.py` against `npm run preview` and the running backend. GitHub Actions runs frontend typecheck, unit/component tests, production build, bundle secret checks, and live proxy integration alongside all backend tests.
+Open `http://127.0.0.1:5100` (or `https://<private-lan-ip>:5443` in `lan-demo` mode).
+
+Automated Web UI & parity test commands:
+- Unit & static security tests (Node.js built-in runner, zero npm dependencies): `node --test tests/wwwroot/wwwroot.test.mjs`
+- Live Same-Origin HTTP/HTTPS/WSS smoke test: `python3 scripts/wwwroot_smoke.py --base-url <url>`
+- Real-browser Playwright E2E parity & security test: `python3 tests/wwwroot/e2e_playwright.py --base-url <url>`
+- R01 (`0558fa9b`) -> Current SQLite backward-compatibility, publish, and restart verification: `python3 scripts/r05_db_compat_smoke.py` (executed automatically in GitHub Actions against an ephemeral R01 worktree DB opened by the published Clean Architecture binary)
 
 ## Secure network connectivity, TLS & Web Auth (P09-A — 0.9.0)
 
@@ -162,13 +176,9 @@ Open `http://127.0.0.1:5173`. End-to-end proxy and secret-isolation smoke check:
 ### Role separation (`Admin` / `User` / `Device`)
 
 - **`Admin`** (`X-Admin-Key` header or `admin` web cookie session): full access, including registering (`POST /api/v1/devices`) and revoking (`POST /api/v1/devices/{deviceId}/revoke`) devices.
-- **`User` / Operator** (`user` web cookie session): view devices, start/finish/cancel/inspect exam sessions, view readings, chat with the AI assistant, and receive live SignalR updates (`/hubs/simulation`); strictly denied (`403`) from device registration and revocation.
+- **`User` / Operator** (`user` web cookie session): view devices, start/finish/cancel/inspect exam sessions, view readings, chat with the AI assistant, and receive live SignalR updates (`/hubs/simulation`); strictly denied (`403`) from device registration and revocation, and never escalated even if `X-Admin-Key` is also sent alongside a `User` cookie.
 - **`Device`** (`X-Device-Key` or MQTT TLS device credentials): telemetry ingestion only (`POST /api/v1/simulation/readings` and MQTT topic `medicare/v1/simulation/devices/{deviceId}/readings`); strictly denied (`401`) from all web/admin/session/assistant/SignalR endpoints.
 
-Web login endpoints (`POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`) issue server-hashed random tokens in `HttpOnly; SameSite=Strict` (+ `Secure` on HTTPS) cookies with failed-login rate limiting and same-origin CSRF/CSWSH enforcement — never returning secrets to browser JavaScript or storing keys in `localStorage`. Active SignalR connections are bound to their auth session hash (`SignalRSessionRegistry`) and are immediately aborted and excluded from broadcasts upon logout, session expiration, or capacity eviction while other valid users remain connected.
+Web login endpoints (`POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`) issue server-hashed random tokens in `HttpOnly; SameSite=Strict` (+ `Secure` on HTTPS) cookies with failed-login rate limiting and same-origin CSRF/CSWSH enforcement — never returning secrets to browser JavaScript or storing keys in `localStorage`. Active SignalR connections are bound to their auth session hash (`SignalRSessionRegistry`) and are immediately aborted and excluded from broadcasts upon logout, session expiration, or capacity eviction while other valid users remain connected. Never commit `.pem`, `.key`, or `.pfx` files to Git.
 
-### Verified TLS local proxy & testing
-
-When proxying to an HTTPS backend with Vite, set `MEDICARE_API_URL=https://127.0.0.1:5443` and `MEDICARE_TLS_CA_PATH=<path-to-ca.pem>` (certificate verification stays strictly enabled: `secure: true`, `rejectUnauthorized: true`). Whenever web application auth mode is active (`MEDICARE_WEB_AUTH_MODE=cookie`, `MEDICARE_NETWORK_MODE=lan-demo`, configured web passwords, or any request carrying `medicare_session`), the Vite proxy never injects `X-Admin-Key` (and the backend likewise never lets `X-Admin-Key` escalate a cookie session), preventing `User`-role privilege escalation. Never commit `.pem`, `.key`, or `.pfx` files to Git.
-
-Security regression test (HTTPS, WSS SignalR, MQTT TLS 8883, RBAC, CSRF/CSWSH denial, logout revocation, fail-fast config): `python3 scripts/security_smoke.py` (automatically executed in GitHub Actions with an ephemeral OpenSSL CA).
+Security regression test (HTTPS, WSS SignalR, MQTT TLS 8883, RBAC, cookie non-escalation, CSRF/CSWSH denial, logout revocation, fail-fast config): `python3 scripts/security_smoke.py` (automatically executed in GitHub Actions with an ephemeral OpenSSL CA).
