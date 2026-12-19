@@ -72,7 +72,7 @@ export function isAllowedHostHeader(
   headers: IncomingHttpHeaders,
   port: number = DEFAULT_PROXY_PORT,
 ): boolean {
-  const host = singleHeader(headers.host);
+  const host = singleHeader(headers.host) ?? singleHeader(headers[':authority']);
   if (!host) return false;
   return host.toLowerCase() === `${DEFAULT_PROXY_HOST}:${port}`;
 }
@@ -81,9 +81,10 @@ export function validateProxyRequest(
   req: { method?: string; url?: string; headers: IncomingHttpHeaders },
   port: number = DEFAULT_PROXY_PORT,
   isWebSocket: boolean = false,
+  scheme: 'http' | 'https' = 'http',
 ): ProxyValidationResult {
   const expectedHost = `${DEFAULT_PROXY_HOST}:${port}`;
-  const expectedOrigin = `http://${expectedHost}`;
+  const expectedOrigin = `${scheme}://${expectedHost}`;
 
   if (!isAllowedHostHeader(req.headers, port)) {
     return {
@@ -132,4 +133,38 @@ export function validateProxyRequest(
   }
 
   return { allowed: true };
+}
+
+export function isWebAppAuthMode(env: Record<string, string | undefined>): boolean {
+  const mode = (env.MEDICARE_WEB_AUTH_MODE ?? '').trim().toLowerCase();
+  if (mode === 'cookie' || mode === 'app-auth') return true;
+  if ((env.MEDICARE_NETWORK_MODE ?? '').trim().toLowerCase() === 'lan-demo') return true;
+  if (env.MEDICARE_ADMIN_PASSWORD?.trim() || env.MEDICARE_USER_PASSWORD?.trim()) return true;
+  return false;
+}
+
+export function hasSessionCookie(headers: IncomingHttpHeaders): boolean {
+  const cookie = headers.cookie;
+  if (!cookie) return false;
+  const raw = Array.isArray(cookie) ? cookie.join('; ') : cookie;
+  return /(?:^|;\s*)medicare_session=/.test(raw);
+}
+
+/**
+ * Only inject X-Admin-Key in legacy loopback dev mode when web app auth is NOT active
+ * and the browser request does not carry a medicare_session cookie.
+ * Prevents a User-role cookie session from ever being elevated to Admin via the proxy.
+ */
+export function shouldInjectProxyAdminKey(
+  env: Record<string, string | undefined>,
+  req: { url?: string; headers: IncomingHttpHeaders },
+): boolean {
+  if (!env.MEDICARE_ADMIN_KEY?.trim()) return false;
+  if (isWebAppAuthMode(env)) return false;
+  if (hasSessionCookie(req.headers)) return false;
+  const path = req.url ?? '';
+  if (path.startsWith('/api/v1/auth/login') || path.startsWith('/api/v1/auth/logout')) {
+    return false;
+  }
+  return true;
 }

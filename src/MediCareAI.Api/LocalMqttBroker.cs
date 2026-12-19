@@ -1,5 +1,6 @@
 using System.Buffers;
 using System.Net;
+using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -7,25 +8,51 @@ using System.Text.RegularExpressions;
 using MQTTnet.Protocol;
 using MQTTnet.Server;
 
-public sealed class LocalMqttBroker(SimulationStore store) : IHostedService
+public sealed class LocalMqttBroker(SimulationStore store, SecurityConfig security) : IHostedService
 {
     private MqttServer? _server;
     private const string Prefix = "medicare/v1/simulation/devices/";
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
     public async Task StartAsync(CancellationToken cancellationToken)
     {
-        var options = new MqttServerOptionsBuilder()
-            .WithDefaultEndpoint()
-            .WithDefaultEndpointBoundIPAddress(IPAddress.Loopback)
-            .WithDefaultEndpointBoundIPV6Address(IPAddress.IPv6Loopback)
-            .WithDefaultEndpointPort(1883)
-            .WithoutEncryptedEndpoint()
-            .WithPersistentSessions(false)
-            .Build();
-        _server = new MqttServerFactory().CreateMqttServer(options);
+        var builder = new MqttServerOptionsBuilder()
+            .WithPersistentSessions(false);
+
+        if (security.MqttTlsEnabled)
+        {
+            builder
+                .WithoutDefaultEndpoint()
+                .WithEncryptedEndpoint()
+                .WithEncryptedEndpointBoundIPAddress(security.MqttBindIPv4)
+                .WithEncryptedEndpointPort(security.MqttTlsPort)
+                .WithEncryptionCertificate(security.TlsCertificate!)
+                .WithEncryptionSslProtocol(SslProtocols.Tls12 | SslProtocols.Tls13);
+            if (IPAddress.IsLoopback(security.MqttBindIPv4))
+            {
+                builder.WithEncryptedEndpointBoundIPV6Address(IPAddress.IPv6Loopback);
+            }
+        }
+        else
+        {
+            builder
+                .WithDefaultEndpoint()
+                .WithDefaultEndpointBoundIPAddress(IPAddress.Loopback)
+                .WithDefaultEndpointBoundIPV6Address(IPAddress.IPv6Loopback)
+                .WithDefaultEndpointPort(security.MqttPort)
+                .WithoutEncryptedEndpoint();
+        }
+
+        _server = new MqttServerFactory().CreateMqttServer(builder.Build());
         _server.ValidatingConnectionAsync += e =>
         {
             e.ReasonCode = MqttConnectReasonCode.BadUserNameOrPassword;
+            var remoteIp = (e.RemoteEndPoint as IPEndPoint)?.Address;
+            if (!security.IsIpAllowed(remoteIp))
+            {
+                e.ReasonCode = MqttConnectReasonCode.NotAuthorized;
+                return Task.CompletedTask;
+            }
             if (e.ClientId is null || !Regex.IsMatch(e.ClientId, @"\A[A-Za-z0-9_-]{1,64}\z")
                 || e.UserName != e.ClientId || e.Password.Length is < 1 or > 256 || e.CleanSession != true)
                 return Task.CompletedTask;
@@ -80,6 +107,7 @@ public sealed class LocalMqttBroker(SimulationStore store) : IHostedService
         };
         await _server.StartAsync();
     }
+
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         if (_server is null) return;

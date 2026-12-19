@@ -1,26 +1,35 @@
-import type { CapabilitiesResponse, HealthResponse, RealtimeStatus } from '../types/api';
+import type {
+  AuthSessionInfo,
+  CapabilitiesResponse,
+  HealthResponse,
+  RealtimeStatus,
+} from '../types/api';
 import { formatRealtimeStatus } from '../utils/format';
 
 interface TopBannerProps {
   health: HealthResponse | null;
   capabilities: CapabilitiesResponse | null;
+  auth: AuthSessionInfo | null;
   realtimeStatus: RealtimeStatus;
   realtimeDetail?: string;
   globalError: string | null;
   isSyncing: boolean;
   onResync: () => void;
   onReconnectRealtime: () => void;
+  onLogout: () => void;
 }
 
 export function TopBanner({
   health,
   capabilities,
+  auth,
   realtimeStatus,
   realtimeDetail,
   globalError,
   isSyncing,
   onResync,
   onReconnectRealtime,
+  onLogout,
 }: TopBannerProps) {
   const serverReady = health?.status === 'ready';
   const aiAvailable = capabilities?.ai ?? false;
@@ -64,7 +73,17 @@ export function TopBanner({
           </span>
           {capabilities ? (
             <span className={`pill ${capabilities.mqtt ? 'pill-info' : 'pill-neutral'}`}>
-              MQTT: {capabilities.mqtt ? 'مفعل (محلي)' : 'معطل'}
+              MQTT: {capabilities.mqtt ? (capabilities.mqttTls ? 'TLS 8883' : 'مفعل (محلي)') : 'معطل'}
+            </span>
+          ) : null}
+          {capabilities?.networkMode ? (
+            <span className={`pill ${capabilities.networkMode === 'lan-demo' ? 'pill-ok' : 'pill-neutral'}`}>
+              الشبكة: {capabilities.networkMode === 'lan-demo' ? 'LAN آمن (HTTPS)' : 'Loopback'}
+            </span>
+          ) : null}
+          {auth ? (
+            <span className={`pill ${auth.role === 'admin' ? 'pill-info' : 'pill-ok'}`}>
+              الدور: {auth.role === 'admin' ? 'مسؤول (Admin)' : 'مستخدم (User)'}
             </span>
           ) : null}
         </div>
@@ -78,9 +97,14 @@ export function TopBanner({
           >
             {isSyncing ? 'جارٍ المزامنة...' : 'مزامنة REST'}
           </button>
-          {realtimeStatus === 'disconnected' ? (
+          {auth && realtimeStatus === 'disconnected' ? (
             <button type="button" className="btn btn-primary" onClick={onReconnectRealtime}>
               إعادة وصل البث
+            </button>
+          ) : null}
+          {auth?.authMethod === 'cookie' ? (
+            <button type="button" className="btn btn-outline-danger" onClick={onLogout}>
+              تسجيل الخروج
             </button>
           ) : null}
         </div>

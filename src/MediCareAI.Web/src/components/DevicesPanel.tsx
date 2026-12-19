@@ -4,6 +4,7 @@ import type { DeviceInfo, DeviceRegistrationResponse } from '../types/api';
 interface DevicesPanelProps {
   devices: DeviceInfo[];
   selectedDeviceId: string | null;
+  canManageDevices: boolean;
   busyAction: string | null;
   error: string | null;
   onSelectDevice: (deviceId: string) => void;
@@ -16,6 +17,7 @@ const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 export function DevicesPanel({
   devices,
   selectedDeviceId,
+  canManageDevices,
   busyAction,
   error,
   onSelectDevice,
@@ -61,24 +63,31 @@ export function DevicesPanel({
         <span className="pill pill-neutral">{devices.length} / 32 جهازًا</span>
       </div>
 
-      <form className="inline-form" onSubmit={handleRegister} noValidate>
-        <label className="sr-only" htmlFor="new-device-id">
-          معرف جهاز المحاكاة الجديد
-        </label>
-        <input
-          id="new-device-id"
-          type="text"
-          dir="ltr"
-          placeholder="esp32-sim-01"
-          value={newDeviceId}
-          onChange={(e) => setNewDeviceId(e.target.value)}
-          disabled={busyAction !== null}
-          maxLength={64}
-        />
-        <button type="submit" className="btn btn-primary" disabled={busyAction !== null}>
-          {busyAction === 'register-device' ? 'جارٍ التسجيل...' : 'تسجيل جهاز محاكاة'}
-        </button>
-      </form>
+      {canManageDevices ? (
+        <form className="inline-form" onSubmit={handleRegister} noValidate>
+          <label className="sr-only" htmlFor="new-device-id">
+            معرف جهاز المحاكاة الجديد
+          </label>
+          <input
+            id="new-device-id"
+            type="text"
+            dir="ltr"
+            placeholder="esp32-sim-01"
+            value={newDeviceId}
+            onChange={(e) => setNewDeviceId(e.target.value)}
+            disabled={busyAction !== null}
+            maxLength={64}
+          />
+          <button type="submit" className="btn btn-primary" disabled={busyAction !== null}>
+            {busyAction === 'register-device' ? 'جارٍ التسجيل...' : 'تسجيل جهاز محاكاة'}
+          </button>
+        </form>
+      ) : (
+        <div className="alert alert-info" role="status">
+          تسجيل الأجهزة وإلغاء الوصول محصور بصلاحية المسؤول (Admin) فقط؛ يمكنك اختيار جهاز لمتابعة
+          جلساته وقراءاته والمحادثة.
+        </div>
+      )}
 
       {validationError ? (
         <div className="alert alert-warn" role="alert">
@@ -144,7 +153,7 @@ export function DevicesPanel({
                   </span>
                 </button>
 
-                {device.active ? (
+                {canManageDevices && device.active ? (
                   isConfirming ? (
                     <div className="confirm-inline">
                       <button

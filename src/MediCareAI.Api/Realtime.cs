@@ -1,11 +1,104 @@
+using System.Collections.Concurrent;
 using System.Threading.Channels;
 using Microsoft.AspNetCore.SignalR;
 
 public sealed record RealtimeEvent(string Method, object Payload);
 
-public sealed class RequireAdminKeyMetadata;
+public sealed class SignalRSessionRegistry
+{
+    private sealed record TrackedConnection(string ConnectionId, string SessionHashHex, HubCallerContext Context);
 
-public sealed class SimulationHub : Hub;
+    private readonly object _gate = new();
+    private readonly Dictionary<string, TrackedConnection> _byConnection = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, HashSet<string>> _bySession = new(StringComparer.Ordinal);
+    private readonly ConcurrentDictionary<string, byte> _abortedConnections = new(StringComparer.Ordinal);
+
+    public void Register(string connectionId, string sessionHashHex, HubCallerContext context)
+    {
+        lock (_gate)
+        {
+            _byConnection[connectionId] = new TrackedConnection(connectionId, sessionHashHex, context);
+            if (!_bySession.TryGetValue(sessionHashHex, out var set))
+            {
+                set = new HashSet<string>(StringComparer.Ordinal);
+                _bySession[sessionHashHex] = set;
+            }
+            set.Add(connectionId);
+        }
+    }
+
+    public void Unregister(string connectionId)
+    {
+        _abortedConnections.TryRemove(connectionId, out _);
+        lock (_gate)
+        {
+            if (!_byConnection.Remove(connectionId, out var tracked)) return;
+            if (_bySession.TryGetValue(tracked.SessionHashHex, out var set))
+            {
+                set.Remove(connectionId);
+                if (set.Count == 0) _bySession.Remove(tracked.SessionHashHex);
+            }
+        }
+    }
+
+    public void InvalidateSession(string sessionHashHex)
+    {
+        List<TrackedConnection>? toAbort = null;
+        lock (_gate)
+        {
+            if (!_bySession.Remove(sessionHashHex, out var connectionIds)) return;
+            toAbort = new List<TrackedConnection>(connectionIds.Count);
+            foreach (var connId in connectionIds)
+            {
+                if (_byConnection.Remove(connId, out var tracked))
+                {
+                    _abortedConnections[connId] = 0;
+                    toAbort.Add(tracked);
+                }
+            }
+        }
+
+        if (toAbort is null) return;
+        foreach (var tracked in toAbort)
+        {
+            try
+            {
+                tracked.Context.Abort();
+            }
+            catch
+            {
+                // Ignore errors if the transport already closed.
+            }
+        }
+    }
+
+    public IReadOnlyList<string> GetAbortedConnectionIds() =>
+        _abortedConnections.IsEmpty ? Array.Empty<string>() : _abortedConnections.Keys.ToArray();
+}
+
+public sealed class SimulationHub(AppAuthService auth, SignalRSessionRegistry registry) : Hub
+{
+    public override Task OnConnectedAsync()
+    {
+        var actor = Context.GetHttpContext()?.Items["medicare-actor"] as AuthenticatedActor;
+        if (actor?.SessionTokenHashHex is string hashHex)
+        {
+            registry.Register(Context.ConnectionId, hashHex, Context);
+            if (!auth.IsSessionActive(hashHex))
+            {
+                registry.InvalidateSession(hashHex);
+                Context.Abort();
+            }
+        }
+        return base.OnConnectedAsync();
+    }
+
+    public override Task OnDisconnectedAsync(Exception? exception)
+    {
+        registry.Unregister(Context.ConnectionId);
+        return base.OnDisconnectedAsync(exception);
+    }
+}
 
 public sealed class RealtimeEventBus
 {
@@ -35,17 +128,24 @@ public sealed class RealtimeEventBus
 public sealed class RealtimeBroadcaster(
     RealtimeEventBus bus,
     IHubContext<SimulationHub> hub,
+    AppAuthService auth,
+    SignalRSessionRegistry registry,
     ILogger<RealtimeBroadcaster> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
+        using var sweepTimer = new PeriodicTimer(TimeSpan.FromSeconds(1));
+        var sweepTask = RunSessionSweepAsync(sweepTimer, stoppingToken);
         try
         {
             await foreach (var evt in bus.Reader.ReadAllAsync(stoppingToken))
             {
                 try
                 {
-                    await hub.Clients.All.SendAsync(evt.Method, evt.Payload, stoppingToken);
+                    auth.PurgeExpiredSessions();
+                    var excluded = registry.GetAbortedConnectionIds();
+                    var clients = excluded.Count == 0 ? hub.Clients.All : hub.Clients.AllExcept(excluded);
+                    await clients.SendAsync(evt.Method, evt.Payload, stoppingToken);
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {
@@ -55,6 +155,24 @@ public sealed class RealtimeBroadcaster(
                 {
                     logger.LogWarning(ex, "Failed to broadcast realtime event {EventMethod}.", evt.Method);
                 }
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+        }
+        finally
+        {
+            await sweepTask;
+        }
+    }
+
+    private async Task RunSessionSweepAsync(PeriodicTimer timer, CancellationToken stoppingToken)
+    {
+        try
+        {
+            while (await timer.WaitForNextTickAsync(stoppingToken))
+            {
+                auth.PurgeExpiredSessions();
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
