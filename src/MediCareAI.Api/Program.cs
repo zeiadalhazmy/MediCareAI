@@ -8,6 +8,7 @@ using MediCareAI.Infrastructure.Ai;
 using MediCareAI.Infrastructure.Mqtt;
 using MediCareAI.Infrastructure.Persistence;
 using MediCareAI.Infrastructure.Security;
+using Microsoft.Extensions.FileProviders;
 
 var builder = WebApplication.CreateBuilder(args);
 var adminKey = builder.Configuration["MEDICARE_ADMIN_KEY"];
@@ -80,8 +81,20 @@ app.Use(async (context, next) =>
     context.Response.Headers.CacheControl = "no-store";
     context.Response.Headers["X-Content-Type-Options"] = "nosniff";
     context.Response.Headers["X-Frame-Options"] = "DENY";
+    context.Response.Headers["Content-Security-Policy"] =
+        "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'";
     await next(context);
 });
+
+var webRoot = Directory.Exists(Path.Combine(builder.Environment.ContentRootPath, "wwwroot"))
+    ? Path.Combine(builder.Environment.ContentRootPath, "wwwroot")
+    : Path.Combine(AppContext.BaseDirectory, "wwwroot");
+if (Directory.Exists(webRoot))
+{
+    var fileProvider = new PhysicalFileProvider(webRoot);
+    app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = fileProvider });
+    app.UseStaticFiles(new StaticFileOptions { FileProvider = fileProvider });
+}
 
 app.UseRouting();
 

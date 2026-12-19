@@ -1,0 +1,1693 @@
+import { ApiError, createApiClient } from './api.js';
+import {
+  escapeHtml,
+  formatFieldName,
+  formatMetricValue,
+  formatObjectDetected,
+  formatRealtimeStatus,
+  formatReliability,
+  formatSessionStatus,
+  formatUtcTimestamp,
+  shortId,
+} from './format.js';
+import { createSimulationHubClient } from './realtime.js';
+import { assessReading } from './reliability.js';
+import {
+  applyDeviceReading,
+  applySessionReading,
+  countPersistedUserTurns,
+  createTransientEmergencyMessages,
+  getCombinedSessionMessages,
+  sortDevices,
+  toPersistedChatMessage,
+  upsertDevice,
+  upsertSession,
+} from './state.js';
+import { createBrowserVoiceAdapter } from './voice.js';
+
+const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_MESSAGE_LENGTH = 1000;
+const MAX_NORMAL_TURNS = 20;
+
+export function mountApp(root, deps = {}) {
+  const api = deps.apiClient ?? createApiClient();
+  const realtime = deps.realtimeClient ?? createSimulationHubClient();
+  const voice = deps.voiceAdapter ?? createBrowserVoiceAdapter();
+
+  const state = {
+    health: null,
+    capabilities: null,
+    auth: null,
+    authChecked: false,
+    loginError: null,
+    isLoggingIn: false,
+    loginUsername: '',
+
+    realtimeStatus: 'disconnected',
+    realtimeDetail: '',
+    globalError: null,
+    isSyncing: false,
+
+    devices: [],
+    selectedDeviceId: null,
+    newDeviceId: '',
+    deviceValidationError: null,
+    oneTimeRegistration: null,
+    confirmRevokeId: null,
+    deviceError: null,
+
+    sessions: [],
+    selectedSessionId: null,
+    selectedSessionDetails: null,
+    deviceReadingsHistory: [],
+    historyView: 'session',
+    sessionError: null,
+
+    persistedBySession: {},
+    transientBySession: {},
+    draftsBySession: {},
+    chatError: null,
+    chatLocalError: null,
+    sendingSessionId: null,
+
+    voiceError: null,
+    isListening: false,
+    speakingMessageId: null,
+    autoSpeakReplies: false,
+
+    busyAction: null,
+    mobileTab: 'exam',
+  };
+
+  let sessionLoadSeq = 0;
+  let sttSeq = 0;
+  let ttsSeq = 0;
+  let activeSttOp = null;
+  let activeTtsOp = null;
+  let realtimeStarted = false;
+  let destroyed = false;
+
+  function selectedDevice() {
+    return state.devices.find((d) => d.deviceId === state.selectedDeviceId) ?? null;
+  }
+
+  function activeSession() {
+    return state.sessions.find((s) => s.status === 'active') ?? null;
+  }
+
+  function selectedSession() {
+    return (
+      state.sessions.find((s) => s.id === state.selectedSessionId) ?? activeSession() ?? null
+    );
+  }
+
+  function currentSessionId() {
+    return selectedSession()?.id ?? null;
+  }
+
+  function cancelListeningOps(restoreBaseDraft) {
+    const currentOp = activeSttOp;
+    sttSeq += 1;
+    activeSttOp = null;
+    voice.cancelListening();
+    state.isListening = false;
+    if (restoreBaseDraft && currentOp) {
+      state.draftsBySession[currentOp.sessionId] = currentOp.baseDraft;
+    }
+  }
+
+  function stopTtsOps() {
+    ttsSeq += 1;
+    activeTtsOp = null;
+    voice.stopSpeaking();
+    state.speakingMessageId = null;
+  }
+
+  function resetSessionVoiceAndErrors() {
+    cancelListeningOps(false);
+    stopTtsOps();
+    state.chatLocalError = null;
+    state.voiceError = null;
+  }
+
+  async function loadSessionContext(sessionId) {
+    const seq = ++sessionLoadSeq;
+    if (!sessionId) {
+      state.selectedSessionDetails = null;
+      render();
+      return;
+    }
+    try {
+      const [details, history] = await Promise.all([
+        api.getSessionDetails(sessionId),
+        api.getAssistantMessages(sessionId),
+      ]);
+      if (destroyed) return;
+      state.persistedBySession[sessionId] = history.messages.map(toPersistedChatMessage);
+      if (seq === sessionLoadSeq && currentSessionId() === sessionId) {
+        state.selectedSessionDetails = details;
+      }
+    } catch (err) {
+      if (seq === sessionLoadSeq && currentSessionId() === sessionId) {
+        state.sessionError = err instanceof Error ? err.message : 'تعذر تحميل تفاصيل الجلسة.';
+      }
+    }
+    render();
+  }
+
+  async function loadDeviceContext(deviceId) {
+    if (!deviceId) {
+      state.sessions = [];
+      state.selectedSessionId = null;
+      state.selectedSessionDetails = null;
+      state.deviceReadingsHistory = [];
+      render();
+      return;
+    }
+    try {
+      const [deviceSessions, readings] = await Promise.all([
+        api.listSessions(deviceId),
+        api.getReadingHistory(deviceId, 50),
+      ]);
+      if (destroyed || state.selectedDeviceId !== deviceId) return;
+
+      state.sessions = deviceSessions;
+      state.deviceReadingsHistory = readings;
+
+      const active = deviceSessions.find((s) => s.status === 'active');
+      const currentStillExists = deviceSessions.some((s) => s.id === state.selectedSessionId);
+      const nextSessionId =
+        active?.id ?? (currentStillExists ? state.selectedSessionId : deviceSessions[0]?.id ?? null);
+      if (nextSessionId !== state.selectedSessionId) {
+        resetSessionVoiceAndErrors();
+      }
+      state.selectedSessionId = nextSessionId;
+      await loadSessionContext(nextSessionId);
+    } catch (err) {
+      state.sessionError = err instanceof Error ? err.message : 'تعذر تحميل بيانات الجهاز.';
+      render();
+    }
+  }
+
+  function startRealtimeIfNeeded() {
+    if (!state.auth || realtimeStarted || destroyed) return;
+    realtimeStarted = true;
+    void realtime.start({
+      onStatusChange: (status, detail) => {
+        if (destroyed) return;
+        state.realtimeStatus = status;
+        state.realtimeDetail = detail ?? '';
+        render();
+      },
+      onReconnected: () => {
+        if (!destroyed) void resyncAll();
+      },
+      onClosed: () => {
+        realtimeStarted = false;
+        if (destroyed || !state.auth) return;
+        void api
+          .getCurrentAuth()
+          .then((freshAuth) => {
+            if (!freshAuth && !destroyed) {
+              clearSignedInState();
+              state.loginError = 'انتهت صلاحية جلسة المصادقة أو تم إبطالها. يرجى تسجيل الدخول مجددًا.';
+              render();
+            }
+          })
+          .catch(() => undefined);
+      },
+      onDeviceChanged: (device) => {
+        if (destroyed) return;
+        state.devices = upsertDevice(state.devices, device);
+        if (!state.selectedDeviceId && device.active) {
+          state.selectedDeviceId = device.deviceId;
+          void loadDeviceContext(device.deviceId);
+        } else {
+          render();
+        }
+      },
+      onSessionChanged: (session) => {
+        if (destroyed || session.deviceId !== state.selectedDeviceId) return;
+        state.sessions = upsertSession(state.sessions, session);
+        if (state.selectedSessionDetails && state.selectedSessionDetails.session.id === session.id) {
+          state.selectedSessionDetails = { ...state.selectedSessionDetails, session };
+        }
+        if (session.status === 'active') {
+          if (state.selectedSessionId !== session.id) {
+            resetSessionVoiceAndErrors();
+          }
+          state.selectedSessionId = session.id;
+          void loadSessionContext(session.id);
+        } else {
+          render();
+        }
+      },
+      onReadingReceived: (reading) => {
+        if (destroyed || reading.deviceId !== state.selectedDeviceId) return;
+        state.deviceReadingsHistory = applyDeviceReading(
+          state.selectedDeviceId,
+          state.deviceReadingsHistory,
+          reading,
+        );
+        state.selectedSessionDetails = applySessionReading(
+          state.selectedDeviceId,
+          currentSessionId(),
+          state.selectedSessionDetails,
+          reading,
+        );
+        render();
+      },
+    });
+  }
+
+  function clearSignedInState() {
+    resetSessionVoiceAndErrors();
+    realtimeStarted = false;
+    state.auth = null;
+    state.devices = [];
+    state.selectedDeviceId = null;
+    state.oneTimeRegistration = null;
+    state.confirmRevokeId = null;
+    state.sessions = [];
+    state.selectedSessionId = null;
+    state.selectedSessionDetails = null;
+    state.deviceReadingsHistory = [];
+    state.persistedBySession = {};
+    state.transientBySession = {};
+    state.draftsBySession = {};
+    state.realtimeStatus = 'disconnected';
+    state.realtimeDetail = '';
+  }
+
+  async function resyncAll() {
+    state.isSyncing = true;
+    state.globalError = null;
+    render();
+    try {
+      const [h, caps, currentAuth] = await Promise.all([
+        api.getHealth(),
+        api.getCapabilities(),
+        api.getCurrentAuth(),
+      ]);
+      if (destroyed) return;
+      state.health = h;
+      state.capabilities = caps;
+      state.auth = currentAuth;
+      state.authChecked = true;
+
+      if (!currentAuth) {
+        await realtime.stop();
+        clearSignedInState();
+        state.isSyncing = false;
+        render();
+        return;
+      }
+
+      startRealtimeIfNeeded();
+
+      const deviceList = sortDevices(await api.listDevices());
+      if (destroyed) return;
+      state.devices = deviceList;
+
+      const validCurrent =
+        state.selectedDeviceId && deviceList.some((d) => d.deviceId === state.selectedDeviceId);
+      const nextDeviceId = validCurrent
+        ? state.selectedDeviceId
+        : deviceList.find((d) => d.active)?.deviceId ?? deviceList[0]?.deviceId ?? null;
+
+      state.selectedDeviceId = nextDeviceId;
+      await loadDeviceContext(nextDeviceId);
+    } catch (err) {
+      state.authChecked = true;
+      state.globalError = err instanceof Error ? err.message : 'تعذر تحميل البيانات من الخادم.';
+    } finally {
+      state.isSyncing = false;
+      if (!destroyed) render();
+    }
+  }
+
+  async function handleLogin(username, password) {
+    const trimmedUser = username.trim();
+    if (!trimmedUser || !password) {
+      state.loginError = 'يرجى إدخال اسم المستخدم وكلمة المرور.';
+      render();
+      return;
+    }
+    state.isLoggingIn = true;
+    state.loginError = null;
+    state.loginUsername = trimmedUser;
+    render();
+    try {
+      const info = await api.login(trimmedUser, password);
+      if (destroyed) return;
+      state.auth = info;
+      state.authChecked = true;
+      state.isLoggingIn = false;
+      await resyncAll();
+    } catch (err) {
+      state.isLoggingIn = false;
+      state.loginError = err instanceof Error ? err.message : 'تعذر تسجيل الدخول.';
+      render();
+    }
+  }
+
+  async function handleLogout() {
+    voice.dispose();
+    await realtime.stop();
+    try {
+      await api.logout();
+    } catch {
+      // Clear local UI state even if logout request encounters a network drop.
+    }
+    clearSignedInState();
+    state.loginError = null;
+    render();
+  }
+
+  async function handleRegisterDevice() {
+    if (state.busyAction !== null) return;
+    const trimmed = state.newDeviceId.trim();
+    if (!DEVICE_ID_PATTERN.test(trimmed)) {
+      state.deviceValidationError =
+        'معرف الجهاز يجب أن يكون 1–64 حرفًا إنجليزيًا أو رقمًا أو (- أو _).';
+      render();
+      return;
+    }
+    state.deviceValidationError = null;
+    state.deviceError = null;
+    state.busyAction = 'register-device';
+    render();
+    try {
+      const created = await api.registerDevice(trimmed);
+      if (destroyed) return;
+      state.oneTimeRegistration = created;
+      state.newDeviceId = '';
+      state.devices = upsertDevice(state.devices, { deviceId: created.deviceId, active: true });
+      state.selectedDeviceId = created.deviceId;
+      await loadDeviceContext(created.deviceId);
+    } catch (err) {
+      state.deviceError = err instanceof Error ? err.message : 'تعذر تسجيل الجهاز.';
+    } finally {
+      state.busyAction = null;
+      if (!destroyed) render();
+    }
+  }
+
+  async function handleRevokeDevice(deviceId) {
+    if (state.busyAction !== null) return;
+    state.busyAction = 'revoke-device';
+    state.deviceError = null;
+    render();
+    try {
+      await api.revokeDevice(deviceId);
+      if (destroyed) return;
+      state.confirmRevokeId = null;
+      state.devices = state.devices.map((d) =>
+        d.deviceId === deviceId ? { ...d, active: false } : d,
+      );
+      if (state.selectedDeviceId === deviceId) {
+        await loadDeviceContext(deviceId);
+      }
+    } catch (err) {
+      state.deviceError = err instanceof Error ? err.message : 'تعذر إلغاء وصول الجهاز.';
+    } finally {
+      state.busyAction = null;
+      if (!destroyed) render();
+    }
+  }
+
+  async function handleStartSession() {
+    const dev = selectedDevice();
+    if (!dev || !dev.active || activeSession() || state.busyAction !== null) return;
+    state.busyAction = 'start-session';
+    state.sessionError = null;
+    render();
+    try {
+      const created = await api.startSession(dev.deviceId);
+      if (destroyed) return;
+      resetSessionVoiceAndErrors();
+      state.sessions = upsertSession(state.sessions, created);
+      state.selectedSessionId = created.id;
+      state.selectedSessionDetails = { session: created, readings: [] };
+      state.persistedBySession[created.id] = [];
+    } catch (err) {
+      state.sessionError = err instanceof Error ? err.message : 'تعذر بدء جلسة الفحص.';
+      if (err instanceof ApiError && err.status === 409) {
+        await loadDeviceContext(dev.deviceId);
+      }
+    } finally {
+      state.busyAction = null;
+      if (!destroyed) render();
+    }
+  }
+
+  async function handleEndSession(outcome) {
+    const active = activeSession();
+    if (!active || state.busyAction !== null) return;
+    state.busyAction = outcome === 'completed' ? 'finish-session' : 'cancel-session';
+    state.sessionError = null;
+    render();
+    try {
+      const updated =
+        outcome === 'completed'
+          ? await api.finishSession(active.id)
+          : await api.cancelSession(active.id);
+      if (destroyed) return;
+      state.sessions = upsertSession(state.sessions, updated);
+      if (state.selectedSessionDetails && state.selectedSessionDetails.session.id === updated.id) {
+        state.selectedSessionDetails = { ...state.selectedSessionDetails, session: updated };
+      }
+    } catch (err) {
+      state.sessionError =
+        err instanceof Error
+          ? err.message
+          : outcome === 'completed'
+            ? 'تعذر إنهاء الجلسة.'
+            : 'تعذر إلغاء الجلسة.';
+    } finally {
+      state.busyAction = null;
+      if (!destroyed) render();
+    }
+  }
+
+  function speakMessage(targetSessionId, messageId, text) {
+    if (currentSessionId() !== targetSessionId) return;
+    state.voiceError = null;
+    if (activeSttOp || state.isListening) {
+      cancelListeningOps(false);
+    }
+    if (state.speakingMessageId === messageId) {
+      stopTtsOps();
+      render();
+      return;
+    }
+
+    const opId = ++ttsSeq;
+    activeTtsOp = { opId, sessionId: targetSessionId, messageId };
+    state.speakingMessageId = messageId;
+    render();
+
+    voice.speak(
+      text,
+      {
+        onStart: () => {
+          if (activeTtsOp?.opId !== opId || currentSessionId() !== targetSessionId) return;
+          state.speakingMessageId = messageId;
+          render();
+        },
+        onEnd: () => {
+          if (activeTtsOp?.opId !== opId) return;
+          activeTtsOp = null;
+          if (state.speakingMessageId === messageId) state.speakingMessageId = null;
+          render();
+        },
+        onError: (err) => {
+          if (activeTtsOp?.opId !== opId) return;
+          activeTtsOp = null;
+          if (state.speakingMessageId === messageId) state.speakingMessageId = null;
+          if (currentSessionId() === targetSessionId) {
+            state.voiceError = err.message;
+          }
+          render();
+        },
+      },
+      'ar-SA',
+    );
+  }
+
+  function handleStartPushToTalk() {
+    const sess = selectedSession();
+    if (!sess || state.sendingSessionId === sess.id) return;
+    const targetSessionId = sess.id;
+    state.voiceError = null;
+    state.chatLocalError = null;
+    stopTtsOps();
+
+    const opId = ++sttSeq;
+    const baseDraft = (state.draftsBySession[targetSessionId] ?? '').trim();
+    activeSttOp = { opId, sessionId: targetSessionId, baseDraft };
+    state.isListening = true;
+    render();
+
+    voice.startListening(
+      {
+        onStart: () => {
+          if (activeSttOp?.opId !== opId || currentSessionId() !== targetSessionId) return;
+          state.isListening = true;
+          render();
+        },
+        onResult: (transcript) => {
+          if (activeSttOp?.opId !== opId || currentSessionId() !== targetSessionId) return;
+          const prefix = activeSttOp.baseDraft;
+          const combined = prefix ? `${prefix} ${transcript}` : transcript;
+          state.draftsBySession[targetSessionId] = combined.slice(0, MAX_MESSAGE_LENGTH);
+          syncDraftTextarea(targetSessionId);
+        },
+        onEnd: () => {
+          if (activeSttOp?.opId !== opId) return;
+          activeSttOp = null;
+          state.isListening = false;
+          render();
+        },
+        onError: (err) => {
+          if (activeSttOp?.opId !== opId) return;
+          activeSttOp = null;
+          state.isListening = false;
+          if (err.code !== 'aborted' && currentSessionId() === targetSessionId) {
+            state.voiceError = err.message;
+          }
+          render();
+        },
+      },
+      'ar-SA',
+    );
+  }
+
+  function handleFinishListening() {
+    sttSeq += 1;
+    activeSttOp = null;
+    voice.stopListening();
+    state.isListening = false;
+    render();
+  }
+
+  function syncDraftTextarea(sessionId) {
+    if (currentSessionId() !== sessionId) return;
+    const textarea = root.querySelector('#assistant-message-input');
+    const counter = root.querySelector('#chat-char-count');
+    const text = state.draftsBySession[sessionId] ?? '';
+    if (textarea && textarea.value !== text) {
+      textarea.value = text;
+    }
+    if (counter) {
+      counter.textContent = String(text.trim().length);
+    }
+  }
+
+  async function handleSendChat() {
+    const sess = selectedSession();
+    if (!sess || state.sendingSessionId !== null) return;
+    const targetSessionId = sess.id;
+    const targetDeviceId = sess.deviceId;
+
+    if (activeSttOp || state.isListening) {
+      handleFinishListening();
+    }
+
+    const trimmed = (state.draftsBySession[targetSessionId] ?? '').trim();
+    if (!trimmed) {
+      state.chatLocalError = 'يرجى كتابة سؤالك بالعربية أو تسجيله بالصوت قبل الإرسال.';
+      render();
+      return;
+    }
+    if (trimmed.length > MAX_MESSAGE_LENGTH) {
+      state.chatLocalError = `الرسالة يجب ألا تتجاوز ${MAX_MESSAGE_LENGTH} حرفًا.`;
+      render();
+      return;
+    }
+
+    state.chatLocalError = null;
+    state.chatError = null;
+    state.sendingSessionId = targetSessionId;
+    render();
+
+    try {
+      const response = await api.sendAssistantChat({
+        sessionId: targetSessionId,
+        deviceId: targetDeviceId,
+        message: trimmed,
+      });
+      if (destroyed) return;
+
+      if (response.persisted) {
+        const refreshed = await api.getAssistantMessages(targetSessionId);
+        state.persistedBySession[targetSessionId] = refreshed.messages.map(toPersistedChatMessage);
+      } else {
+        const pair = createTransientEmergencyMessages(trimmed, response);
+        state.transientBySession[targetSessionId] = [
+          ...(state.transientBySession[targetSessionId] ?? []),
+          ...pair,
+        ];
+      }
+
+      state.draftsBySession[targetSessionId] = '';
+      state.sendingSessionId = null;
+      render();
+
+      const voiceCaps = voice.getCapabilities();
+      if (
+        state.autoSpeakReplies &&
+        voiceCaps.ttsSupported &&
+        currentSessionId() === targetSessionId &&
+        !(typeof document !== 'undefined' && document.hidden)
+      ) {
+        speakMessage(targetSessionId, response.replyId, response.reply);
+      }
+    } catch (err) {
+      if (currentSessionId() === targetSessionId) {
+        state.chatError = err instanceof Error ? err.message : 'تعذر إرسال الرسالة إلى المساعد.';
+      }
+      state.sendingSessionId = null;
+      render();
+    }
+  }
+
+  function renderTopBanner() {
+    const serverReady = state.health?.status === 'ready';
+    const aiAvailable = state.capabilities?.ai ?? false;
+    const rtClass =
+      state.realtimeStatus === 'connected'
+        ? 'pill-ok'
+        : state.realtimeStatus === 'disconnected'
+          ? 'pill-danger'
+          : 'pill-warn';
+
+    return `
+      <header class="top-header">
+        <div class="simulation-strip" role="note" aria-label="تنبيه وضع المحاكاة">
+          <span class="strip-tag">محاكاة تعليمية</span>
+          <span>MediCareAI نموذج جامعي تعليمي — جميع القياسات والردود محاكاة تجريبية غير معايرة طبيًا ولا تُستخدم للتشخيص أو وصف الأدوية.</span>
+        </div>
+
+        <div class="header-main">
+          <div class="brand-block">
+            <h1>MediCareAI</h1>
+            <p class="brand-subtitle">
+              لوحة متابعة جلسات الفحص والقياسات اللحظية والمحادثة التوعوية${
+                state.health?.version ? ` • الإصدار ${escapeHtml(state.health.version)}` : ''
+              }
+            </p>
+          </div>
+
+          <div class="status-group" aria-label="حالة الخدمات">
+            <span class="pill ${serverReady ? 'pill-ok' : 'pill-danger'}">
+              الخادم: ${serverReady ? 'جاهز (محاكاة)' : 'غير متصل'}
+            </span>
+            <span class="pill ${rtClass}">${escapeHtml(formatRealtimeStatus(state.realtimeStatus))}</span>
+            <span class="pill ${aiAvailable ? 'pill-info' : 'pill-warn'}">
+              المساعد: ${aiAvailable ? 'Fake محاكاة' : 'غير متاح'}
+            </span>
+            ${
+              state.capabilities
+                ? `<span class="pill ${state.capabilities.mqtt ? 'pill-info' : 'pill-neutral'}">
+                    MQTT: ${
+                      state.capabilities.mqtt
+                        ? state.capabilities.mqttTls
+                          ? 'TLS 8883'
+                          : 'مفعل (محلي)'
+                        : 'معطل'
+                    }
+                  </span>`
+                : ''
+            }
+            ${
+              state.capabilities?.networkMode
+                ? `<span class="pill ${
+                    state.capabilities.networkMode === 'lan-demo' ? 'pill-ok' : 'pill-neutral'
+                  }">
+                    الشبكة: ${
+                      state.capabilities.networkMode === 'lan-demo' ? 'LAN آمن (HTTPS)' : 'Loopback'
+                    }
+                  </span>`
+                : ''
+            }
+            ${
+              state.auth
+                ? `<span class="pill ${state.auth.role === 'admin' ? 'pill-info' : 'pill-ok'}">
+                    الدور: ${state.auth.role === 'admin' ? 'مسؤول (Admin)' : 'مستخدم (User)'}
+                  </span>`
+                : ''
+            }
+          </div>
+
+          <div class="header-actions">
+            <button type="button" class="btn btn-secondary" data-action="resync" ${
+              state.isSyncing ? 'disabled' : ''
+            }>
+              ${state.isSyncing ? 'جارٍ المزامنة...' : 'مزامنة REST'}
+            </button>
+            ${
+              state.auth && state.realtimeStatus === 'disconnected'
+                ? `<button type="button" class="btn btn-primary" data-action="reconnect-realtime">إعادة وصل البث</button>`
+                : ''
+            }
+            ${
+              state.auth?.authMethod === 'cookie'
+                ? `<button type="button" class="btn btn-outline-danger" data-action="logout">تسجيل الخروج</button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        ${
+          state.globalError
+            ? `<div class="alert alert-danger" role="alert"><strong>تعذر الاتصال أو المصادقة:</strong> ${escapeHtml(state.globalError)}</div>`
+            : ''
+        }
+
+        ${
+          state.auth && (state.realtimeStatus === 'reconnecting' || state.realtimeStatus === 'disconnected')
+            ? `<div class="alert alert-warn" role="status">
+                <strong>تنبيه البث اللحظي:</strong>
+                ${
+                  state.realtimeStatus === 'reconnecting'
+                    ? 'انقطع اتصال SignalR وجارٍت إعادة المحاولة تلقائيًا. ستتم إعادة المزامنة عبر REST عند العودة.'
+                    : 'اتصال SignalR منقطع حاليًا. تبقى البيانات المحلية متاحة عبر مزامنة REST.'
+                }
+                ${state.realtimeDetail ? ` (${escapeHtml(state.realtimeDetail)})` : ''}
+              </div>`
+            : ''
+        }
+      </header>
+    `;
+  }
+
+  function renderLoginPanel() {
+    const webAuthEnabled = state.capabilities?.webAuth ?? true;
+    return `
+      <section class="card login-card" aria-labelledby="login-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="login-heading">تسجيل الدخول إلى واجهة MediCareAI</h2>
+            <p class="muted-text">
+              تُدار جلسة الدخول بملف تعريف ارتباط آمن (HttpOnly, SameSite=Strict) دون حفظ أي مفاتيح سرية في المتصفح.
+            </p>
+          </div>
+          <span class="pill pill-info">
+            الوضع الشبكي: ${
+              state.capabilities?.networkMode === 'lan-demo' ? 'LAN آمن (HTTPS/TLS)' : 'Loopback محلي'
+            }
+          </span>
+        </div>
+
+        ${
+          !webAuthEnabled
+            ? `<div class="alert alert-warn" role="status">
+                لم تُضبط حسابات تسجيل الدخول للويب على الخادم (MEDICARE_ADMIN_PASSWORD أو MEDICARE_USER_PASSWORD).
+              </div>`
+            : ''
+        }
+
+        ${
+          state.loginError
+            ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.loginError)}</div>`
+            : ''
+        }
+
+        <form class="login-form" id="login-form" novalidate>
+          <div class="field-group">
+            <label for="login-username">اسم المستخدم</label>
+            <input
+              id="login-username"
+              name="username"
+              type="text"
+              dir="ltr"
+              autocomplete="username"
+              value="${escapeHtml(state.loginUsername)}"
+              placeholder="operator أو admin"
+              maxlength="64"
+              ${state.isLoggingIn || !webAuthEnabled ? 'disabled' : ''}
+            />
+          </div>
+
+          <div class="field-group">
+            <label for="login-password">كلمة المرور</label>
+            <input
+              id="login-password"
+              name="password"
+              type="password"
+              dir="ltr"
+              autocomplete="current-password"
+              maxlength="256"
+              ${state.isLoggingIn || !webAuthEnabled ? 'disabled' : ''}
+            />
+          </div>
+
+          <div class="login-actions">
+            <button type="submit" class="btn btn-primary" ${
+              state.isLoggingIn || !webAuthEnabled ? 'disabled' : ''
+            }>
+              ${state.isLoggingIn ? 'جارٍ التحقق...' : 'تسجيل الدخول'}
+            </button>
+            <span class="muted-text">
+              المستخدم العادي يتابع الجلسات والقياسات والمحادثة، بينما تسجيل وإلغاء الأجهزة للمسؤول فقط.
+            </span>
+          </div>
+        </form>
+      </section>
+    `;
+  }
+
+  function renderDevicesPanel() {
+    const canManage = state.auth?.role === 'admin';
+    return `
+      <section class="card" aria-labelledby="devices-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="devices-heading">الأجهزة والاتصال</h2>
+            <p class="muted-text">
+              ملاحظة: حالة «مفعّل» تعبّر عن صلاحية تسجيل الجهاز في الخادم فقط، ولا تعني اتصالًا فعليًا مباشرًا عبر الشبكة.
+            </p>
+          </div>
+          <span class="pill pill-neutral">${state.devices.length} / 32 جهازًا</span>
+        </div>
+
+        ${
+          canManage
+            ? `<form class="inline-form" id="register-device-form" novalidate>
+                <label class="sr-only" for="new-device-id">معرف جهاز المحاكاة الجديد</label>
+                <input
+                  id="new-device-id"
+                  type="text"
+                  dir="ltr"
+                  placeholder="esp32-sim-01"
+                  value="${escapeHtml(state.newDeviceId)}"
+                  maxlength="64"
+                  ${state.busyAction !== null ? 'disabled' : ''}
+                />
+                <button type="submit" class="btn btn-primary" ${
+                  state.busyAction !== null ? 'disabled' : ''
+                }>
+                  ${state.busyAction === 'register-device' ? 'جارٍ التسجيل...' : 'تسجيل جهاز محاكاة'}
+                </button>
+              </form>`
+            : `<div class="alert alert-info" role="status">
+                تسجيل الأجهزة وإلغاء الوصول محصور بصلاحية المسؤول (Admin) فقط؛ يمكنك اختيار جهاز لمتابعة جلساته وقراءاته والمحادثة.
+              </div>`
+        }
+
+        ${
+          state.deviceValidationError
+            ? `<div class="alert alert-warn" role="alert">${escapeHtml(state.deviceValidationError)}</div>`
+            : ''
+        }
+        ${
+          state.deviceError
+            ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.deviceError)}</div>`
+            : ''
+        }
+
+        ${
+          state.oneTimeRegistration
+            ? `<div class="alert alert-info" role="status">
+                <div class="alert-row">
+                  <div>
+                    <strong>تم تسجيل الجهاز ${escapeHtml(state.oneTimeRegistration.deviceId)} بنجاح.</strong>
+                    <p class="muted-text">
+                      يُعرض مفتاح الجهاز لمرة واحدة فقط ولا يُخزّن في المتصفح. انسخه الآن لمحاكي HTTP أو MQTT ثم أغلِق التنبيه:
+                    </p>
+                    <code class="one-time-key" dir="ltr">${escapeHtml(state.oneTimeRegistration.deviceKey)}</code>
+                  </div>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="dismiss-device-key">إخفاء المفتاح</button>
+                </div>
+              </div>`
+            : ''
+        }
+
+        ${
+          state.devices.length === 0
+            ? `<div class="empty-state">لا توجد أجهزة مسجلة بعد. سجّل جهاز محاكاة جديدًا لبدء جلسة فحص.</div>`
+            : `<ul class="device-list">
+                ${state.devices
+                  .map((device) => {
+                    const isSelected = device.deviceId === state.selectedDeviceId;
+                    const isConfirming = state.confirmRevokeId === device.deviceId;
+                    const escapedId = escapeHtml(device.deviceId);
+                    return `
+                      <li class="device-item ${isSelected ? 'device-item-selected' : ''}">
+                        <button
+                          type="button"
+                          class="device-select-btn"
+                          data-action="select-device"
+                          data-device-id="${escapedId}"
+                          aria-pressed="${isSelected}"
+                        >
+                          <span class="device-id" dir="ltr">${escapedId}</span>
+                          <span class="pill ${device.active ? 'pill-ok' : 'pill-neutral'}">
+                            ${device.active ? 'مفعّل (تسجيل صالح)' : 'ملغى'}
+                          </span>
+                        </button>
+                        ${
+                          canManage && device.active
+                            ? isConfirming
+                              ? `<div class="confirm-inline">
+                                  <button type="button" class="btn btn-danger btn-sm" data-action="confirm-revoke" data-device-id="${escapedId}" ${
+                                    state.busyAction !== null ? 'disabled' : ''
+                                  }>تأكيد الإلغاء</button>
+                                  <button type="button" class="btn btn-secondary btn-sm" data-action="cancel-revoke" ${
+                                    state.busyAction !== null ? 'disabled' : ''
+                                  }>تراجع</button>
+                                </div>`
+                              : `<button type="button" class="btn btn-outline-danger btn-sm" data-action="ask-revoke" data-device-id="${escapedId}" ${
+                                  state.busyAction !== null ? 'disabled' : ''
+                                }>إلغاء الوصول</button>`
+                            : ''
+                        }
+                      </li>
+                    `;
+                  })
+                  .join('')}
+              </ul>`
+        }
+      </section>
+    `;
+  }
+
+  function renderExamDashboard() {
+    const dev = selectedDevice();
+    const active = activeSession();
+    const activeDetails =
+      active && state.selectedSessionDetails?.session.id === active.id
+        ? state.selectedSessionDetails
+        : active
+          ? { session: active, readings: [] }
+          : null;
+    const sessionReadings = activeDetails?.readings ?? [];
+    const latestDeviceReading = state.deviceReadingsHistory[0] ?? null;
+    const displayedReading = active
+      ? sessionReadings.length > 0
+        ? sessionReadings[sessionReadings.length - 1]
+        : null
+      : latestDeviceReading;
+
+    const assessment = assessReading(displayedReading);
+    const canStart = Boolean(dev?.active && !active && state.busyAction === null);
+
+    const metricTag = (field, isPresent) => {
+      if (!isPresent) return { text: 'غير متاح', cls: 'pill-neutral' };
+      if (assessment.unreliableFields.includes(field)) return { text: 'غير موثوق', cls: 'pill-danger' };
+      if (assessment.isStale) return { text: 'قراءة قديمة', cls: 'pill-warn' };
+      return { text: 'محاكاة', cls: 'pill-info' };
+    };
+
+    const tempTag = metricTag('temperatureC', displayedReading !== null && displayedReading.temperatureC !== null);
+    const hrTag = metricTag('heartRateBpm', displayedReading !== null && displayedReading.heartRateBpm !== null);
+    const spo2Tag = metricTag('spo2Percent', displayedReading !== null && displayedReading.spo2Percent !== null);
+    const objTag = metricTag('objectDetected', displayedReading !== null && displayedReading.objectDetected !== null);
+
+    const reliabilityCls =
+      assessment.reliability === 'simulation_ok'
+        ? 'pill-info'
+        : assessment.reliability === 'unreliable'
+          ? 'pill-danger'
+          : 'pill-warn';
+
+    return `
+      <section class="card" aria-labelledby="exam-dashboard-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="exam-dashboard-heading">لوحة جلسة الفحص والقياسات اللحظية</h2>
+            <p class="muted-text">
+              ${
+                dev
+                  ? `الجهاز المحدد: ${escapeHtml(dev.deviceId)}`
+                  : 'اختر جهازًا مفعّلًا من لوحة الأجهزة لبدء جلسة فحص أو متابعة قياساته.'
+              }
+            </p>
+          </div>
+
+          <div class="session-controls">
+            <button type="button" class="btn btn-primary" data-action="start-session" ${
+              !canStart ? 'disabled' : ''
+            }>
+              ${state.busyAction === 'start-session' ? 'جارٍ البدء...' : 'بدء جلسة فحص'}
+            </button>
+            ${
+              active
+                ? `<button type="button" class="btn btn-success" data-action="finish-session" ${
+                    state.busyAction !== null ? 'disabled' : ''
+                  }>${state.busyAction === 'finish-session' ? 'جارٍ الإتمام...' : 'إنهاء الجلسة'}</button>
+                   <button type="button" class="btn btn-outline-danger" data-action="cancel-session" ${
+                     state.busyAction !== null ? 'disabled' : ''
+                   }>${state.busyAction === 'cancel-session' ? 'جارٍ الإلغاء...' : 'إلغاء الجلسة'}</button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        ${
+          state.sessionError
+            ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.sessionError)}</div>`
+            : ''
+        }
+
+        <div class="session-meta-bar">
+          ${
+            active
+              ? `<span class="pill pill-ok">حالة الجلسة: ${escapeHtml(formatSessionStatus(active.status))}</span>
+                 <span class="meta-chip" dir="ltr">Session: ${escapeHtml(shortId(active.id))}</span>
+                 <span class="meta-chip">البدء: ${escapeHtml(formatUtcTimestamp(active.startedAtUtc))}</span>
+                 <span class="meta-chip">قراءات الجلسة: ${sessionReadings.length}</span>`
+              : `<span class="pill pill-neutral">
+                  لا توجد جلسة نشطة حاليًا${latestDeviceReading ? ' — تُعرض آخر قراءة عامة للجهاز' : ''}
+                </span>`
+          }
+          <span class="pill ${reliabilityCls}">الجودة: ${escapeHtml(formatReliability(assessment.reliability))}</span>
+        </div>
+
+        ${
+          assessment.reliability === 'unreliable' && assessment.reason
+            ? `<div class="alert alert-danger" role="alert"><strong>تنبيه موثوقية القياس:</strong> ${escapeHtml(assessment.reason)}</div>`
+            : ''
+        }
+
+        ${
+          assessment.reliability === 'partial'
+            ? `<div class="alert alert-warn" role="status">
+                <strong>قياسات ناقصة:</strong> الحقول التالية غير متاحة في آخر قراءة (${escapeHtml(
+                  assessment.missingFields.map(formatFieldName).join('، '),
+                )}) ولا تُفترض طبيعية.
+              </div>`
+            : ''
+        }
+
+        ${
+          !displayedReading
+            ? `<div class="empty-state">
+                ${
+                  active
+                    ? 'الجلسة نشطة وبانتظار وصول أول قراءة تجريبية عبر HTTP أو MQTT مرتبطة بمعرّف الجلسة.'
+                    : 'لا توجد قراءات مسجلة لهذا الجهاز بعد.'
+                }
+              </div>`
+            : ''
+        }
+
+        <div class="metrics-grid" aria-label="المؤشرات الحيوية التجريبية">
+          <article class="metric-card">
+            <div class="metric-top">
+              <span class="metric-label">حرارة السطح (IR)</span>
+              <span class="pill ${tempTag.cls}">${tempTag.text}</span>
+            </div>
+            <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(displayedReading?.temperatureC, '°C', 1))}</div>
+            <p class="metric-hint">قراءة سطحية تجريبية وليست حرارة سريرية معتمدة</p>
+          </article>
+
+          <article class="metric-card">
+            <div class="metric-top">
+              <span class="metric-label">معدل النبض</span>
+              <span class="pill ${hrTag.cls}">${hrTag.text}</span>
+            </div>
+            <div class="metric-value">${escapeHtml(formatMetricValue(displayedReading?.heartRateBpm, 'نبضة/دقيقة'))}</div>
+            <p class="metric-hint">القيمة 0 تُعرض صراحةً وتُفصل عن الغياب (غير متاح)</p>
+          </article>
+
+          <article class="metric-card">
+            <div class="metric-top">
+              <span class="metric-label">تقدير تشبع الأكسجين</span>
+              <span class="pill ${spo2Tag.cls}">${spo2Tag.text}</span>
+            </div>
+            <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(displayedReading?.spo2Percent, '%'))}</div>
+            <p class="metric-hint">تقديري فقط ضمن المحاكاة حتى التحقق العتادي</p>
+          </article>
+
+          <article class="metric-card">
+            <div class="metric-top">
+              <span class="metric-label">كشف الأجسام (IR)</span>
+              <span class="pill ${objTag.cls}">${objTag.text}</span>
+            </div>
+            <div class="metric-value">${escapeHtml(formatObjectDetected(displayedReading?.objectDetected))}</div>
+            <p class="metric-hint">إشارة وجود جسم فقط (لا يوجد حساس مسافة)</p>
+          </article>
+        </div>
+
+        ${
+          displayedReading
+            ? `<footer class="reading-footer">
+                <span>آخر تحديث: ${escapeHtml(formatUtcTimestamp(displayedReading.receivedAtUtc))}</span>
+                <span>المصدر: ${
+                  displayedReading.source === 'simulation'
+                    ? 'محاكاة (simulation)'
+                    : escapeHtml(displayedReading.source)
+                }</span>
+                <span dir="ltr">ID: ${escapeHtml(shortId(displayedReading.id))}</span>
+              </footer>`
+            : ''
+        }
+      </section>
+    `;
+  }
+
+  function renderHistoryPanel() {
+    const sess = selectedSession();
+    const sessionReadings = state.selectedSessionDetails?.readings ?? [];
+    const activeReadings =
+      state.historyView === 'session' ? sessionReadings : state.deviceReadingsHistory;
+
+    return `
+      <section class="card" aria-labelledby="history-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="history-heading">سجل الجلسات والقياسات</h2>
+            <p class="muted-text">أرشيف جلسات الفحص مستقل عن آخر 100 قراءة عامة للجهاز.</p>
+          </div>
+          <div class="segmented" role="tablist" aria-label="نوع السجل">
+            <button type="button" role="tab" aria-selected="${state.historyView === 'session'}" class="seg-btn ${
+              state.historyView === 'session' ? 'seg-btn-active' : ''
+            }" data-action="history-view" data-view="session">
+              قراءات الجلسة المحددة (${sessionReadings.length})
+            </button>
+            <button type="button" role="tab" aria-selected="${state.historyView === 'device'}" class="seg-btn ${
+              state.historyView === 'device' ? 'seg-btn-active' : ''
+            }" data-action="history-view" data-view="device">
+              سجل الجهاز العام (${state.deviceReadingsHistory.length})
+            </button>
+          </div>
+        </div>
+
+        <div class="history-layout">
+          <div class="sessions-column">
+            <h3>جلسات الفحص (${state.sessions.length})</h3>
+            ${
+              state.sessions.length === 0
+                ? `<div class="empty-state">${
+                    state.selectedDeviceId ? 'لا توجد جلسات مسجلة لهذا الجهاز.' : 'اختر جهازًا لعرض جلساته.'
+                  }</div>`
+                : `<ul class="session-list">
+                    ${state.sessions
+                      .map((s) => {
+                        const isSelected = s.id === sess?.id;
+                        const statusCls =
+                          s.status === 'active'
+                            ? 'pill-ok'
+                            : s.status === 'completed'
+                              ? 'pill-info'
+                              : 'pill-neutral';
+                        return `
+                          <li>
+                            <button type="button" class="session-item-btn ${
+                              isSelected ? 'session-item-selected' : ''
+                            }" data-action="select-session" data-session-id="${escapeHtml(s.id)}" aria-pressed="${isSelected}">
+                              <div class="session-item-top">
+                                <span class="mono" dir="ltr">${escapeHtml(shortId(s.id))}</span>
+                                <span class="pill ${statusCls}">${escapeHtml(formatSessionStatus(s.status))}</span>
+                              </div>
+                              <div class="session-item-dates">
+                                <span>البدء: ${escapeHtml(formatUtcTimestamp(s.startedAtUtc))}</span>
+                                ${
+                                  s.endedAtUtc
+                                    ? `<span>النهاية: ${escapeHtml(formatUtcTimestamp(s.endedAtUtc))}</span>`
+                                    : ''
+                                }
+                              </div>
+                            </button>
+                          </li>
+                        `;
+                      })
+                      .join('')}
+                  </ul>`
+            }
+          </div>
+
+          <div class="readings-column">
+            <h3>
+              ${
+                state.historyView === 'session'
+                  ? state.selectedSessionDetails
+                    ? `قراءات الجلسة ${escapeHtml(shortId(state.selectedSessionDetails.session.id))}`
+                    : 'اختر جلسة لعرض قراءاتها'
+                  : `السجل العام للجهاز ${escapeHtml(state.selectedDeviceId ?? '')}`
+              }
+            </h3>
+            ${
+              activeReadings.length === 0
+                ? `<div class="empty-state">لا توجد قراءات في هذا السجل.</div>`
+                : `<div class="table-wrap">
+                    <table class="readings-table">
+                      <thead>
+                        <tr>
+                          <th>الوقت</th>
+                          <th>الحرارة</th>
+                          <th>النبض</th>
+                          <th>الأكسجين</th>
+                          <th>الأجسام</th>
+                          <th>المصدر</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        ${activeReadings
+                          .map(
+                            (r) => `
+                              <tr>
+                                <td>${escapeHtml(formatUtcTimestamp(r.receivedAtUtc))}</td>
+                                <td dir="ltr">${escapeHtml(formatMetricValue(r.temperatureC, '°C', 1))}</td>
+                                <td>${escapeHtml(formatMetricValue(r.heartRateBpm, 'نبضة/د'))}</td>
+                                <td dir="ltr">${escapeHtml(formatMetricValue(r.spo2Percent, '%'))}</td>
+                                <td>${escapeHtml(formatObjectDetected(r.objectDetected))}</td>
+                                <td><span class="pill pill-info">${escapeHtml(r.source)}</span></td>
+                              </tr>
+                            `,
+                          )
+                          .join('')}
+                      </tbody>
+                    </table>
+                  </div>`
+            }
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  function renderChatPanel() {
+    const sess = selectedSession();
+    const sid = sess?.id ?? null;
+    const messages = getCombinedSessionMessages(
+      sid,
+      state.persistedBySession,
+      state.transientBySession,
+    );
+    const persistedTurns = countPersistedUserTurns(messages);
+    const limitReached = persistedTurns >= MAX_NORMAL_TURNS;
+    const aiAvailable = state.capabilities?.ai ?? false;
+    const voiceCaps = voice.getCapabilities();
+    const draft = sid ? (state.draftsBySession[sid] ?? '') : '';
+    const isSending = sid !== null && state.sendingSessionId === sid;
+
+    return `
+      <section class="card chat-card" aria-labelledby="chat-heading">
+        <div class="card-header">
+          <div>
+            <h2 id="chat-heading">المساعد الصحي التوعوي (نصي وصوتي — محاكاة)</h2>
+            <p class="muted-text">
+              ${
+                sess
+                  ? `مرتبط بالجلسة ${escapeHtml(shortId(sess.id))} (${escapeHtml(formatSessionStatus(sess.status))}) • الجهاز ${escapeHtml(sess.deviceId)}`
+                  : 'ابدأ أو اختر جلسة فحص للتحدث مع المساعد حول قراءاتها التجريبية.'
+              }
+            </p>
+          </div>
+          <div class="chat-badges">
+            <span class="pill ${limitReached ? 'pill-warn' : 'pill-neutral'}">
+              الحد العادي: ${persistedTurns} / ${MAX_NORMAL_TURNS}
+            </span>
+            <span class="pill ${aiAvailable ? 'pill-info' : 'pill-warn'}">
+              ${aiAvailable ? 'Fake Provider محلي' : 'المزود غير متاح (الطوارئ تعمل)'}
+            </span>
+            ${
+              state.speakingMessageId !== null
+                ? `<button type="button" class="btn btn-outline-danger btn-sm" data-action="stop-tts">إيقاف الصوت</button>`
+                : ''
+            }
+          </div>
+        </div>
+
+        <div class="voice-toolbar" aria-label="إعدادات الصوت">
+          <span class="pill ${voiceCaps.sttSupported ? 'pill-ok' : 'pill-neutral'}">
+            إدخال صوتي (STT): ${voiceCaps.sttSupported ? 'مدعوم (Push-to-talk)' : 'غير مدعوم في هذا المتصفح'}
+          </span>
+          <span class="pill ${voiceCaps.ttsSupported ? 'pill-ok' : 'pill-neutral'}">
+            نطق الرد (TTS): ${voiceCaps.ttsSupported ? 'مدعوم' : 'غير مدعوم في هذا المتصفح'}
+          </span>
+          ${
+            voiceCaps.ttsSupported
+              ? `<label class="voice-toggle">
+                  <input type="checkbox" id="auto-speak-toggle" ${state.autoSpeakReplies ? 'checked' : ''} />
+                  <span>قراءة الرد تلقائيًا</span>
+                </label>`
+              : ''
+          }
+        </div>
+
+        <p class="muted-text">
+          حدود الخصوصية ودعم المتصفح: لا يبدأ MediCareAI التسجيل تلقائيًا ولا يحفظ الصوت أو يرفعه لخادمه أو لمزود مدفوع، لكن قد يعالج المتصفح الكلام عبر خدمة Web Speech الخاصة به، كما يختلف دعم العربية وجودة النطق حسب المتصفح ونظام التشغيل.
+        </p>
+
+        ${
+          !voiceCaps.sttSupported || !voiceCaps.ttsSupported
+            ? `<div class="alert alert-info" role="status">بعض ميزات الصوت غير مدعومة في هذا المتصفح؛ يبقى الإدخال والقراءة النصية متاحين بالكامل.</div>`
+            : ''
+        }
+
+        ${
+          !aiAvailable
+            ? `<div class="alert alert-warn" role="status">مزود الذكاء الاصطناعي غير متاح حاليًا؛ تبقى القراءات المحلية وإرشادات الطوارئ الحتمية متاحة.</div>`
+            : ''
+        }
+
+        ${
+          limitReached
+            ? `<div class="alert alert-warn" role="status">تم بلوغ حد المحادثة العادية لهذه الجلسة (${MAX_NORMAL_TURNS} رسالة). تبقى إرشادات الطوارئ متاحة عند ذكر أعراض طارئة، دون حفظ إضافي في السجل.</div>`
+            : ''
+        }
+
+        ${
+          state.isListening
+            ? `<div class="alert alert-listening" role="status" aria-live="assertive">
+                <div class="alert-row">
+                  <div>
+                    <strong>جارٍ الاستماع للميكروفون (عربي)...</strong>
+                    <p class="muted-text">تحدث بوضوح. سيظهر النص داخل مربع الرسالة لتراجعه وتعدّله قبل الإرسال (لا يُحفظ الصوت تلقائيًا).</p>
+                  </div>
+                  <div class="confirm-inline">
+                    <button type="button" class="btn btn-primary btn-sm" data-action="finish-stt">إنهاء التسجيل</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-action="cancel-stt">إلغاء التسجيل</button>
+                  </div>
+                </div>
+              </div>`
+            : ''
+        }
+
+        ${
+          state.voiceError
+            ? `<div class="alert alert-warn" role="alert">
+                <div class="alert-row">
+                  <span><strong>تنبيه الصوت:</strong> ${escapeHtml(state.voiceError)}</span>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="dismiss-voice-error">إغلاق</button>
+                </div>
+              </div>`
+            : ''
+        }
+
+        ${
+          state.chatError
+            ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.chatError)}</div>`
+            : ''
+        }
+
+        ${
+          state.chatLocalError
+            ? `<div class="alert alert-warn" role="alert">${escapeHtml(state.chatLocalError)}</div>`
+            : ''
+        }
+
+        <div class="chat-thread" aria-live="polite" aria-label="سجل المحادثة">
+          ${
+            !sess
+              ? `<div class="empty-state">لا توجد جلسة محددة للمحادثة. ابدأ جلسة فحص أولًا أو اختر جلسة من السجل.</div>`
+              : messages.length === 0
+                ? `<div class="empty-state">اكتب سؤالك بالعربية أو اضغط «تحدث بالعربية» لشرح القراءات التجريبية لهذه الجلسة.</div>`
+                : messages
+                    .map((msg) => {
+                      const isUser = msg.role === 'user';
+                      const isTransientEmergency = msg.isEmergency && !msg.persisted;
+                      const isSpeakingThis = state.speakingMessageId === msg.id;
+                      const bubbleCls = isUser
+                        ? 'chat-bubble-user'
+                        : msg.isEmergency
+                          ? 'chat-bubble-emergency'
+                          : 'chat-bubble-assistant';
+                      return `
+                        <article class="chat-bubble ${bubbleCls}">
+                          <div class="chat-meta">
+                            <strong>${
+                              isUser
+                                ? 'أنت'
+                                : msg.isEmergency
+                                  ? 'إرشاد طوارئ حتمي'
+                                  : 'المساعد التوعوي (محاكاة)'
+                            }</strong>
+                            <div class="chat-meta-tags">
+                              ${
+                                isTransientEmergency
+                                  ? `<span class="pill pill-danger">رد طوارئ غير محفوظ (تم بلوغ حد 20 رسالة)</span>`
+                                  : ''
+                              }
+                              ${
+                                !isUser && msg.isEmergency && msg.persisted
+                                  ? `<span class="pill pill-danger">تنبيه طوارئ فوري</span>`
+                                  : ''
+                              }
+                              ${
+                                !isUser && !msg.isEmergency
+                                  ? `<span class="pill pill-info">${escapeHtml(msg.provider)}</span>`
+                                  : ''
+                              }
+                              ${
+                                !isUser
+                                  ? `<button type="button" class="btn btn-sm ${
+                                      isSpeakingThis ? 'btn-danger' : 'btn-secondary'
+                                    }" data-action="speak-message" data-message-id="${escapeHtml(msg.id)}" ${
+                                      !voiceCaps.ttsSupported ? 'disabled' : ''
+                                    }>${isSpeakingThis ? 'إيقاف الصوت' : 'تشغيل الصوت'}</button>`
+                                  : ''
+                              }
+                              <span class="chat-time">${escapeHtml(formatUtcTimestamp(msg.createdAtUtc))}</span>
+                            </div>
+                          </div>
+                          <p class="chat-content">${escapeHtml(msg.content)}</p>
+                          ${
+                            isTransientEmergency
+                              ? `<p class="transient-note">ملاحظة: عُرض هذا التوجيه الفوري للسلامة دون استدعاء مزود AI ودون إضافته إلى سجل الجلسة المحفوظ لبلوغ الحد الأقصى، ولن يظهر بعد إعادة تحميل الصفحة.</p>`
+                              : ''
+                          }
+                        </article>
+                      `;
+                    })
+                    .join('')
+          }
+        </div>
+
+        <form class="chat-form" id="chat-form" novalidate>
+          <label class="sr-only" for="assistant-message-input">رسالتك إلى المساعد الصحي</label>
+          <textarea
+            id="assistant-message-input"
+            rows="2"
+            placeholder="${
+              sess
+                ? 'اكتب سؤالك بالعربية أو استخدم زر «تحدث بالعربية» ثم راجع النص قبل الإرسال...'
+                : 'اختر جلسة فحص أولًا...'
+            }"
+            maxlength="${MAX_MESSAGE_LENGTH}"
+            ${!sess || isSending ? 'disabled' : ''}
+          >${escapeHtml(draft)}</textarea>
+          <div class="chat-form-footer">
+            <span class="muted-text">
+              <span id="chat-char-count">${draft.trim().length}</span> / ${MAX_MESSAGE_LENGTH} حرف • يوقف التسجيل تلقائيًا عند تبديل الجلسة أو مغادرة المحادثة
+            </span>
+            <div class="chat-form-actions">
+              <button type="button" class="btn ${
+                state.isListening ? 'btn-danger' : 'btn-secondary'
+              }" data-action="${state.isListening ? 'finish-stt' : 'start-stt'}" ${
+                !sess || isSending || !voiceCaps.sttSupported ? 'disabled' : ''
+              }>
+                ${state.isListening ? 'إيقاف الميكروفون' : 'تحدث بالعربية'}
+              </button>
+              <button type="submit" class="btn btn-primary" ${!sess || isSending ? 'disabled' : ''}>
+                ${isSending ? 'جارٍ الإرسال...' : 'إرسال السؤال'}
+              </button>
+            </div>
+          </div>
+        </form>
+      </section>
+    `;
+  }
+
+  function render() {
+    if (destroyed) return;
+    let mainContent = '';
+    if (!state.authChecked) {
+      mainContent = `<div class="card"><div class="empty-state">جارٍ التحقق من حالة الخادم والمصادقة...</div></div>`;
+    } else if (!state.auth) {
+      mainContent = renderLoginPanel();
+    } else {
+      mainContent = `
+        <nav class="mobile-tabs" aria-label="التنقل بين الأقسام">
+          <button type="button" class="mobile-tab ${state.mobileTab === 'exam' ? 'mobile-tab-active' : ''}" data-action="mobile-tab" data-tab="exam">الفحص المباشر</button>
+          <button type="button" class="mobile-tab ${state.mobileTab === 'chat' ? 'mobile-tab-active' : ''}" data-action="mobile-tab" data-tab="chat">المحادثة</button>
+          <button type="button" class="mobile-tab ${state.mobileTab === 'history' ? 'mobile-tab-active' : ''}" data-action="mobile-tab" data-tab="history">السجل</button>
+          <button type="button" class="mobile-tab ${state.mobileTab === 'devices' ? 'mobile-tab-active' : ''}" data-action="mobile-tab" data-tab="devices">الأجهزة</button>
+        </nav>
+
+        <main class="dashboard-grid">
+          <div class="col-primary">
+            <div class="panel-slot ${state.mobileTab === 'exam' ? 'slot-active' : ''}">${renderExamDashboard()}</div>
+            <div class="panel-slot ${state.mobileTab === 'chat' ? 'slot-active' : ''}">${renderChatPanel()}</div>
+          </div>
+          <div class="col-secondary">
+            <div class="panel-slot ${state.mobileTab === 'devices' ? 'slot-active' : ''}">${renderDevicesPanel()}</div>
+            <div class="panel-slot ${state.mobileTab === 'history' ? 'slot-active' : ''}">${renderHistoryPanel()}</div>
+          </div>
+        </main>
+      `;
+    }
+
+    root.innerHTML = `<div class="app-shell">${renderTopBanner()}${mainContent}</div>`;
+  }
+
+  function handleClick(event) {
+    const target = event.target.closest('[data-action]');
+    if (!target || !root.contains(target)) return;
+    const action = target.dataset.action;
+
+    switch (action) {
+      case 'resync':
+        void resyncAll();
+        break;
+      case 'reconnect-realtime':
+        realtimeStarted = false;
+        startRealtimeIfNeeded();
+        break;
+      case 'logout':
+        void handleLogout();
+        break;
+      case 'mobile-tab': {
+        const nextTab = target.dataset.tab;
+        if (nextTab && nextTab !== state.mobileTab) {
+          if (nextTab !== 'chat' && activeSttOp) {
+            cancelListeningOps(false);
+          }
+          state.mobileTab = nextTab;
+          render();
+        }
+        break;
+      }
+      case 'select-device': {
+        const deviceId = target.dataset.deviceId;
+        if (deviceId && deviceId !== state.selectedDeviceId) {
+          resetSessionVoiceAndErrors();
+          state.deviceError = null;
+          state.sessionError = null;
+          state.chatError = null;
+          state.selectedDeviceId = deviceId;
+          state.selectedSessionId = null;
+          void loadDeviceContext(deviceId);
+        }
+        break;
+      }
+      case 'dismiss-device-key':
+        state.oneTimeRegistration = null;
+        render();
+        break;
+      case 'ask-revoke':
+        state.confirmRevokeId = target.dataset.deviceId ?? null;
+        render();
+        break;
+      case 'cancel-revoke':
+        state.confirmRevokeId = null;
+        render();
+        break;
+      case 'confirm-revoke':
+        if (target.dataset.deviceId) void handleRevokeDevice(target.dataset.deviceId);
+        break;
+      case 'start-session':
+        void handleStartSession();
+        break;
+      case 'finish-session':
+        void handleEndSession('completed');
+        break;
+      case 'cancel-session':
+        void handleEndSession('cancelled');
+        break;
+      case 'history-view':
+        if (target.dataset.view === 'session' || target.dataset.view === 'device') {
+          state.historyView = target.dataset.view;
+          render();
+        }
+        break;
+      case 'select-session': {
+        const sid = target.dataset.sessionId;
+        if (sid && sid !== state.selectedSessionId) {
+          resetSessionVoiceAndErrors();
+          state.chatError = null;
+          state.selectedSessionId = sid;
+          void loadSessionContext(sid);
+        }
+        break;
+      }
+      case 'start-stt':
+        handleStartPushToTalk();
+        break;
+      case 'finish-stt':
+        handleFinishListening();
+        break;
+      case 'cancel-stt':
+        cancelListeningOps(true);
+        render();
+        break;
+      case 'stop-tts':
+        stopTtsOps();
+        render();
+        break;
+      case 'dismiss-voice-error':
+        state.voiceError = null;
+        render();
+        break;
+      case 'speak-message': {
+        const msgId = target.dataset.messageId;
+        const sid = currentSessionId();
+        if (msgId && sid) {
+          const all = getCombinedSessionMessages(
+            sid,
+            state.persistedBySession,
+            state.transientBySession,
+          );
+          const msg = all.find((m) => m.id === msgId);
+          if (msg) speakMessage(sid, msg.id, msg.content);
+        }
+        break;
+      }
+    }
+  }
+
+  function handleSubmit(event) {
+    const form = event.target;
+    if (form.id === 'login-form') {
+      event.preventDefault();
+      const userInput = form.querySelector('#login-username');
+      const passInput = form.querySelector('#login-password');
+      void handleLogin(userInput?.value ?? '', passInput?.value ?? '');
+    } else if (form.id === 'register-device-form') {
+      event.preventDefault();
+      void handleRegisterDevice();
+    } else if (form.id === 'chat-form') {
+      event.preventDefault();
+      void handleSendChat();
+    }
+  }
+
+  function handleInput(event) {
+    const target = event.target;
+    if (target.id === 'new-device-id') {
+      state.newDeviceId = target.value;
+    } else if (target.id === 'login-username') {
+      state.loginUsername = target.value;
+    } else if (target.id === 'assistant-message-input') {
+      const sid = currentSessionId();
+      if (sid) {
+        state.draftsBySession[sid] = target.value;
+        const counter = root.querySelector('#chat-char-count');
+        if (counter) counter.textContent = String(target.value.trim().length);
+      }
+    }
+  }
+
+  function handleChange(event) {
+    if (event.target.id === 'auto-speak-toggle') {
+      state.autoSpeakReplies = Boolean(event.target.checked);
+    }
+  }
+
+  function handleVisibilityChange() {
+    if (typeof document !== 'undefined' && document.hidden && activeSttOp) {
+      cancelListeningOps(false);
+      render();
+    }
+  }
+
+  root.addEventListener('click', handleClick);
+  root.addEventListener('submit', handleSubmit);
+  root.addEventListener('input', handleInput);
+  root.addEventListener('change', handleChange);
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+
+  render();
+  void resyncAll();
+
+  return {
+    destroy() {
+      destroyed = true;
+      voice.dispose();
+      void realtime.stop();
+      root.removeEventListener('click', handleClick);
+      root.removeEventListener('submit', handleSubmit);
+      root.removeEventListener('input', handleInput);
+      root.removeEventListener('change', handleChange);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
+    },
+  };
+}

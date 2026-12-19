@@ -1,0 +1,521 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { ApiError, createApiClient } from '../../src/MediCareAI.Api/wwwroot/js/api.js';
+import {
+  escapeHtml,
+  formatFieldName,
+  formatMetricValue,
+  formatObjectDetected,
+  formatRealtimeStatus,
+  formatReliability,
+  formatSessionStatus,
+  formatUtcTimestamp,
+  shortId,
+} from '../../src/MediCareAI.Api/wwwroot/js/format.js';
+import { createSimulationHubClient } from '../../src/MediCareAI.Api/wwwroot/js/realtime.js';
+import { assessReading } from '../../src/MediCareAI.Api/wwwroot/js/reliability.js';
+import {
+  applyDeviceReading,
+  applySessionReading,
+  countPersistedUserTurns,
+  createTransientEmergencyMessages,
+  getCombinedSessionMessages,
+  toPersistedChatMessage,
+  upsertDevice,
+  upsertSession,
+} from '../../src/MediCareAI.Api/wwwroot/js/state.js';
+import { createBrowserVoiceAdapter, mapSttError } from '../../src/MediCareAI.Api/wwwroot/js/voice.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WWWROOT = path.resolve(__dirname, '../../src/MediCareAI.Api/wwwroot');
+
+test('static security: index.html is Arabic RTL, offline (no CDN), and CSP-safe (no inline scripts)', () => {
+  const html = fs.readFileSync(path.join(WWWROOT, 'index.html'), 'utf8');
+  assert.match(html, /<html[^>]*lang="ar"[^>]*dir="rtl"/i);
+  assert.match(html, /src="\/vendor\/signalr\.min\.js"/);
+  assert.match(html, /type="module"[^>]*src="\/js\/main\.js"/);
+
+  for (const forbidden of [
+    'http://',
+    'https://',
+    'unpkg.com',
+    'jsdelivr.net',
+    'cdnjs.cloudflare.com',
+    'fonts.googleapis.com',
+  ]) {
+    assert.equal(html.includes(forbidden), false, `index.html must not contain ${forbidden}`);
+  }
+
+  const scripts = [...html.matchAll(/<script\b([^>]*)>/gi)];
+  assert.ok(scripts.length >= 2);
+  for (const [, attrs] of scripts) {
+    assert.match(attrs, /\bsrc="/i, 'inline <script> violates strict CSP script-src self');
+  }
+
+  const signalrPath = path.join(WWWROOT, 'vendor', 'signalr.min.js');
+  assert.equal(fs.existsSync(signalrPath), true);
+  assert.ok(fs.statSync(signalrPath).size > 20_000);
+});
+
+test('static security: wwwroot JS modules contain zero secret keys or admin header injection', () => {
+  const jsDir = path.join(WWWROOT, 'js');
+  const files = fs.readdirSync(jsDir).filter((f) => f.endsWith('.js'));
+  assert.ok(files.length >= 8);
+
+  const forbiddenPatterns = [
+    /X-Admin-Key/i,
+    /X-Device-Key/i,
+    /MEDICARE_ADMIN_KEY/i,
+    /MEDICARE_AUTH_ADMIN_PASSWORD/i,
+    /MEDICARE_AUTH_USER_PASSWORD/i,
+    /dev-admin-key/i,
+  ];
+
+  for (const file of files) {
+    const content = fs.readFileSync(path.join(jsDir, file), 'utf8');
+    for (const pattern of forbiddenPatterns) {
+      assert.equal(
+        pattern.test(content),
+        false,
+        `wwwroot/js/${file} must not contain secret or admin key pattern ${pattern}`,
+      );
+    }
+  }
+});
+
+test('format: distinguishes numeric 0 from null and escapes HTML against XSS', () => {
+  assert.equal(formatMetricValue(0, 'bpm', 0), '0 bpm');
+  assert.equal(formatMetricValue(null, 'bpm', 0), 'غير متاح');
+  assert.equal(formatMetricValue(undefined, '°C', 1), 'غير متاح');
+  assert.equal(formatMetricValue(36.84, '°C', 1), '36.8 °C');
+
+  assert.equal(formatObjectDetected(true), 'تم رصد جسم');
+  assert.equal(formatObjectDetected(false), 'لا يوجد جسم');
+  assert.equal(formatObjectDetected(null), 'غير متاح');
+
+  const xss = `<script>alert("x&'y'")</script>`;
+  const escaped = escapeHtml(xss);
+  assert.equal(escaped.includes('<script>'), false);
+  assert.equal(escaped, '&lt;script&gt;alert(&quot;x&amp;&#39;y&#39;&quot;)&lt;/script&gt;');
+
+  assert.equal(formatSessionStatus('active'), 'نشطة');
+  assert.equal(formatSessionStatus('completed'), 'مكتملة');
+  assert.equal(formatSessionStatus('cancelled'), 'ملغاة');
+  assert.equal(formatRealtimeStatus('connected'), 'متصل لحظيًا (SignalR)');
+  assert.equal(formatReliability('simulation_ok'), 'محاكاة مكتملة (غير معايرة طبيًا)');
+  assert.equal(formatFieldName('spo2Percent'), 'تشبع الأكسجين');
+  assert.equal(shortId('abcdef1234567890'), 'abcdef12…');
+  assert.notEqual(formatUtcTimestamp('2026-12-19T10:00:00Z'), 'غير متاح');
+});
+
+test('reliability: mirrors backend domain assessment for missing, unreliable, stale, and valid readings', () => {
+  const now = Date.parse('2026-12-19T12:00:00Z');
+
+  assert.equal(assessReading(null, now).reliability, 'none');
+
+  const noObject = assessReading(
+    {
+      temperatureC: 36.8,
+      heartRateBpm: 75,
+      spo2Percent: 98,
+      objectDetected: false,
+      receivedAtUtc: '2026-12-19T11:59:30Z',
+    },
+    now,
+  );
+  assert.equal(noObject.reliability, 'unreliable');
+  assert.deepEqual(noObject.unreliableFields, ['temperatureC', 'heartRateBpm', 'spo2Percent']);
+  assert.match(noObject.reason ?? '', /عدم وجود جسم/);
+
+  const implausibleZero = assessReading(
+    {
+      temperatureC: 12.0,
+      heartRateBpm: 0,
+      spo2Percent: 98,
+      objectDetected: true,
+      receivedAtUtc: '2026-12-19T11:59:30Z',
+    },
+    now,
+  );
+  assert.equal(implausibleZero.reliability, 'unreliable');
+  assert.deepEqual(implausibleZero.unreliableFields, ['temperatureC', 'heartRateBpm']);
+
+  const stale = assessReading(
+    {
+      temperatureC: 36.8,
+      heartRateBpm: 75,
+      spo2Percent: 98,
+      objectDetected: true,
+      receivedAtUtc: '2026-12-19T11:50:00Z',
+    },
+    now,
+  );
+  assert.equal(stale.reliability, 'unreliable');
+  assert.equal(stale.isStale, true);
+
+  const partial = assessReading(
+    {
+      temperatureC: 36.8,
+      heartRateBpm: null,
+      spo2Percent: 98,
+      objectDetected: true,
+      receivedAtUtc: '2026-12-19T11:59:30Z',
+    },
+    now,
+  );
+  assert.equal(partial.reliability, 'partial');
+  assert.deepEqual(partial.missingFields, ['heartRateBpm']);
+
+  const ok = assessReading(
+    {
+      temperatureC: 36.8,
+      heartRateBpm: 75,
+      spo2Percent: 98,
+      objectDetected: true,
+      receivedAtUtc: '2026-12-19T11:59:30Z',
+    },
+    now,
+  );
+  assert.equal(ok.reliability, 'simulation_ok');
+  assert.equal(ok.missingFields.length, 0);
+  assert.equal(ok.unreliableFields.length, 0);
+});
+
+test('api: enforces same-origin cookie credentials without secret headers and maps Arabic errors', async () => {
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, init });
+    if (url === '/api/v1/auth/me') {
+      return new Response(
+        JSON.stringify({ authenticated: true, username: 'operator', role: 'user' }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url === '/api/v1/devices') {
+      return new Response('', { status: 403 });
+    }
+    if (url === '/api/v1/assistant/chat') {
+      return new Response('', { status: 429 });
+    }
+    return new Response('', { status: 404 });
+  };
+
+  const client = createApiClient('', mockFetch);
+  const me = await client.getCurrentAuth();
+  assert.equal(me.username, 'operator');
+  assert.equal(me.role, 'user');
+
+  assert.equal(calls[0].url, '/api/v1/auth/me');
+  assert.equal(calls[0].init.credentials, 'same-origin');
+  assert.equal(calls[0].init.headers.has('X-Admin-Key'), false);
+  assert.equal(calls[0].init.headers.has('X-Device-Key'), false);
+
+  await assert.rejects(
+    () => client.registerDevice('sim-01'),
+    (err) => {
+      assert.ok(err instanceof ApiError);
+      assert.equal(err.status, 403);
+      assert.match(err.message, /403/);
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    () => client.sendAssistantChat({ sessionId: 's1', message: 'مرحبا' }),
+    (err) => {
+      assert.ok(err instanceof ApiError);
+      assert.equal(err.status, 429);
+      assert.match(err.message, /20/);
+      return true;
+    },
+  );
+
+  // 404 on latest reading returns null gracefully
+  const latest = await client.getLatestReading('missing-dev');
+  assert.equal(latest, null);
+});
+
+test('state: isolates readings per device and excludes non-persisted emergency turns from quota', () => {
+  const foreign = applyDeviceReading('dev-a', [], {
+    id: 1,
+    deviceId: 'dev-b',
+    temperatureC: 37.1,
+  });
+  assert.equal(foreign.length, 0);
+
+  const own = applyDeviceReading('dev-a', [], {
+    id: 2,
+    deviceId: 'dev-a',
+    temperatureC: 36.7,
+  });
+  assert.equal(own.length, 1);
+
+  const details = {
+    session: { id: 's1', deviceId: 'dev-a', status: 'active' },
+    readings: [],
+  };
+  const updatedDetails = applySessionReading('dev-a', 's1', details, {
+    id: 3,
+    deviceId: 'dev-a',
+    sessionId: 's1',
+    temperatureC: 36.9,
+  });
+  assert.equal(updatedDetails.readings.length, 1);
+
+  const ignoredForeignSessionReading = applySessionReading('dev-a', 's1', updatedDetails, {
+    id: 4,
+    deviceId: 'dev-b',
+    sessionId: 's1',
+    temperatureC: 39.5,
+  });
+  assert.equal(ignoredForeignSessionReading.readings.length, 1);
+
+  const persisted = [
+    toPersistedChatMessage({
+      id: 'm1',
+      role: 'user',
+      content: 'كيف القراءات؟',
+      provider: 'fake',
+      createdAtUtc: '2026-12-19T10:00:00Z',
+    }),
+    toPersistedChatMessage({
+      id: 'm2',
+      role: 'assistant',
+      content: 'القراءات طبيعية ضمن المحاكاة.',
+      provider: 'fake',
+      createdAtUtc: '2026-12-19T10:00:01Z',
+    }),
+  ];
+  const transient = createTransientEmergencyMessages('أشعر بألم شديد في الصدر', {
+    replyId: 'em-1',
+    reply: 'تواصل مع الطوارئ فورًا.',
+    provider: 'policy',
+    providerStatus: 'emergency_override',
+    safetyFlags: ['emergency_escalation'],
+    createdAtUtc: '2026-12-19T10:05:00Z',
+  });
+
+  assert.equal(transient.length, 2);
+  assert.equal(transient[0].persisted, false);
+  assert.equal(transient[1].persisted, false);
+  assert.equal(transient[1].isEmergency, true);
+
+  const combined = getCombinedSessionMessages('s1', { s1: persisted }, { s1: transient });
+  assert.equal(combined.length, 4);
+  assert.equal(countPersistedUserTurns(combined), 1);
+
+  const devices = upsertDevice([], { deviceId: 'sim-02', status: 'active' });
+  const devices2 = upsertDevice(devices, { deviceId: 'sim-01', status: 'active' });
+  assert.deepEqual(
+    devices2.map((d) => d.deviceId),
+    ['sim-01', 'sim-02'],
+  );
+
+  const sessions = upsertSession(
+    [{ id: 's1', startedAtUtc: '2026-12-19T09:00:00Z' }],
+    { id: 's2', startedAtUtc: '2026-12-19T10:00:00Z' },
+  );
+  assert.equal(sessions[0].id, 's2');
+});
+
+test('voice: Arabic PTT, half-duplex anti-overlap, permission errors, and stale callback isolation', () => {
+  const createdRecognitions = [];
+  class FakeSpeechRecognition {
+    constructor() {
+      this.lang = '';
+      this.continuous = true;
+      this.interimResults = false;
+      this.maxAlternatives = 0;
+      this.started = false;
+      this.aborted = false;
+      this.stopped = false;
+      createdRecognitions.push(this);
+    }
+    start() {
+      this.started = true;
+    }
+    stop() {
+      this.stopped = true;
+    }
+    abort() {
+      this.aborted = true;
+    }
+  }
+
+  const spokenUtterances = [];
+  let cancelCount = 0;
+  const fakeSynth = {
+    cancel() {
+      cancelCount += 1;
+    },
+    speak(utt) {
+      spokenUtterances.push(utt);
+    },
+    getVoices() {
+      return [{ lang: 'ar-SA', name: 'Arabic Voice' }];
+    },
+  };
+  class FakeUtterance {
+    constructor(text) {
+      this.text = text;
+      this.lang = '';
+      this.voice = null;
+      this.rate = 1;
+      this.onstart = null;
+      this.onend = null;
+      this.onerror = null;
+    }
+  }
+
+  const adapter = createBrowserVoiceAdapter({
+    SpeechRecognition: FakeSpeechRecognition,
+    speechSynthesis: fakeSynth,
+    SpeechSynthesisUtterance: FakeUtterance,
+  });
+
+  const caps = adapter.getCapabilities();
+  assert.equal(caps.sttSupported, true);
+  assert.equal(caps.ttsSupported, true);
+  assert.equal(caps.hasArabicVoice, true);
+
+  // Start TTS first
+  const ttsEvents = [];
+  adapter.speak('رد المساعد التجريبي', {
+    onStart: () => ttsEvents.push('start'),
+    onEnd: () => ttsEvents.push('end'),
+    onError: (e) => ttsEvents.push(`err:${e.code}`),
+  });
+  assert.equal(spokenUtterances.length, 1);
+  assert.equal(spokenUtterances[0].lang, 'ar-SA');
+
+  // Starting STT must cancel active TTS (half-duplex anti-overlap)
+  const sttEvents = [];
+  adapter.startListening({
+    onResult: (t, f) => sttEvents.push(`${f ? 'final' : 'interim'}:${t}`),
+    onError: (e) => sttEvents.push(`err:${e.code}`),
+    onEnd: () => sttEvents.push('end'),
+  });
+  assert.ok(cancelCount >= 2);
+  assert.equal(createdRecognitions.length, 1);
+  const rec1 = createdRecognitions[0];
+  assert.equal(rec1.lang, 'ar-SA');
+  assert.equal(rec1.continuous, false);
+  assert.equal(rec1.interimResults, true);
+
+  // Late TTS callback from cancelled utterance must be ignored
+  spokenUtterances[0].onend?.();
+  assert.deepEqual(ttsEvents, []);
+
+  // Cancel STT (e.g. user switched session) and fire stale callbacks
+  adapter.cancelListening();
+  assert.equal(rec1.aborted, true);
+  rec1.onresult?.({
+    results: [{ 0: { transcript: 'نص متأخر من جلسة قديمة' }, isFinal: true }],
+  });
+  rec1.onend?.();
+  assert.deepEqual(sttEvents, [], 'stale callbacks after cancelListening must be dropped');
+
+  // Permission error mapping
+  const permErr = mapSttError('not-allowed');
+  assert.equal(permErr.code, 'permission-denied');
+  assert.match(permErr.message, /إذن الميكروفون/);
+
+  // Unsupported browser fallback
+  const unsupported = createBrowserVoiceAdapter({});
+  assert.equal(unsupported.getCapabilities().sttSupported, false);
+  assert.equal(unsupported.getCapabilities().ttsSupported, false);
+  let unsupportedErr = null;
+  unsupported.startListening({ onError: (e) => (unsupportedErr = e) });
+  assert.equal(unsupportedErr.code, 'stt-unsupported');
+});
+
+test('realtime: wires SignalR events, resyncs on reconnect, and ignores callbacks after stop', async () => {
+  const handlers = new Map();
+  let reconnectingCb = null;
+  let reconnectedCb = null;
+  let closedCb = null;
+  let stopped = false;
+
+  const fakeConnection = {
+    on(name, cb) {
+      handlers.set(name, cb);
+    },
+    onreconnecting(cb) {
+      reconnectingCb = cb;
+    },
+    onreconnected(cb) {
+      reconnectedCb = cb;
+    },
+    onclose(cb) {
+      closedCb = cb;
+    },
+    async start() {},
+    async stop() {
+      stopped = true;
+    },
+  };
+
+  let configuredUrl = null;
+  const fakeSignalR = {
+    HttpTransportType: { WebSockets: 1 },
+    LogLevel: { Warning: 4 },
+    HubConnectionBuilder: class {
+      withUrl(url) {
+        configuredUrl = url;
+        return this;
+      }
+      withAutomaticReconnect() {
+        return this;
+      }
+      configureLogging() {
+        return this;
+      }
+      build() {
+        return fakeConnection;
+      }
+    },
+  };
+
+  const statuses = [];
+  const readings = [];
+  let reconnectedCalls = 0;
+  let closedCalls = 0;
+
+  const client = createSimulationHubClient('/hubs/simulation', () => fakeSignalR);
+
+  await client.start({
+    onStatusChange: (s) => statuses.push(s),
+    onReadingReceived: (r) => readings.push(r),
+    onSessionChanged: () => {},
+    onDeviceChanged: () => {},
+    onReconnected: () => {
+      reconnectedCalls += 1;
+    },
+    onClosed: () => {
+      closedCalls += 1;
+    },
+  });
+
+  assert.equal(configuredUrl, '/hubs/simulation');
+  assert.deepEqual(statuses, ['connecting', 'connected']);
+
+  handlers.get('ReadingReceived')({ id: 1, deviceId: 'sim-01' });
+  assert.equal(readings.length, 1);
+
+  reconnectingCb();
+  reconnectedCb();
+  assert.equal(reconnectedCalls, 1);
+
+  closedCb(new Error('session revoked'));
+  assert.equal(closedCalls, 1);
+
+  await client.stop();
+  assert.equal(stopped, true);
+  // Events after stop must be ignored
+  handlers.get('ReadingReceived')({ id: 2, deviceId: 'sim-01' });
+  assert.equal(readings.length, 1);
+});

@@ -182,3 +182,17 @@ Web login endpoints (`POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET
 When proxying to an HTTPS backend with Vite, set `MEDICARE_API_URL=https://127.0.0.1:5443` and `MEDICARE_TLS_CA_PATH=<path-to-ca.pem>` (certificate verification stays strictly enabled: `secure: true`, `rejectUnauthorized: true`). Whenever web application auth mode is active (`MEDICARE_WEB_AUTH_MODE=cookie`, `MEDICARE_NETWORK_MODE=lan-demo`, configured web passwords, or any request carrying `medicare_session`), the Vite proxy never injects `X-Admin-Key` (and the backend likewise never lets `X-Admin-Key` escalate a cookie session), preventing `User`-role privilege escalation. Never commit `.pem`, `.key`, or `.pfx` files to Git.
 
 Security regression test (HTTPS, WSS SignalR, MQTT TLS 8883, RBAC, CSRF/CSWSH denial, logout revocation, fail-fast config): `python3 scripts/security_smoke.py` (automatically executed in GitHub Actions with an ephemeral OpenSSL CA).
+
+## Hosted Vanilla RTL Web UI (`wwwroot` — Architecture Refactoring R03)
+
+Starting in Batch R03, `MediCareAI.Api` hosts a standalone Arabic RTL web interface directly from `src/MediCareAI.Api/wwwroot` using **HTML5 + CSS3 + Vanilla JavaScript ES Modules** with zero frontend build step, zero external CDN dependencies, and a local SignalR browser bundle (`/vendor/signalr.min.js`):
+
+- **Same-Origin Cookie Authentication & RBAC:** Because the UI is served directly by ASP.NET Core (on `http://127.0.0.1:5100` in `loopback` or `https://<lan-ip>:5443` in `lan-demo`), REST and SignalR (`ws:` / `wss:`) operate strictly Same-Origin using `HttpOnly` session cookies (`credentials: 'same-origin'`) with zero secret keys or `X-Admin-Key` header injection in browser code.
+- **Strict Content Security Policy:** `MediCareAI.Api` enforces `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self' ws: wss:; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` alongside `X-Content-Type-Options: nosniff` and `X-Frame-Options: DENY`.
+- **Full Feature Parity:** Responsive Desktop + Mobile RTL layout, simulation disclaimers, device registration/revocation (`Admin` only), live exam sessions and reliability assessment (`0` vs `غير متاح`), real-time SignalR streaming with REST resync, Arabic assistant chat with 20-turn quota and non-persisted emergency escalation badges, and browser Web Speech Push-to-Talk STT + TTS with half-duplex anti-overlap, session isolation, stale-callback cancellation, and automatic mic stop on session/tab change.
+- **Automated Parity Tests:**
+  - Unit & static security tests (Node.js built-in runner, zero npm deps): `node --test tests/wwwroot/wwwroot.test.mjs`
+  - Live Same-Origin HTTP/HTTPS/WSS smoke test: `python3 scripts/wwwroot_smoke.py --base-url <url>`
+  - Real-browser Playwright E2E parity test: `python3 tests/wwwroot/e2e_playwright.py --base-url <url>`
+
+> Note: The legacy React/TypeScript/Vite frontend in `src/MediCareAI.Web` and all its tests remain intact during R03 until visual and functional parity is reviewed and approved for removal in R04.

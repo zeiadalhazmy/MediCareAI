@@ -18,6 +18,8 @@ jobs:
       - name: Verify Clean Architecture dependency boundaries
         run: python3 scripts/check_architecture.py
       - run: dotnet build MediCareAI.slnx -c Release
+      - name: Vanilla Web UI (wwwroot) unit and security tests
+        run: node --test tests/wwwroot/wwwroot.test.mjs
       - name: Web UI and Voice install, typecheck, tests and build
         working-directory: src/MediCareAI.Web
         run: |
@@ -25,10 +27,13 @@ jobs:
           npm run typecheck
           npm run test
           npm run build
-      - name: Install MQTT and SignalR test clients
+      - name: Install MQTT, SignalR and Playwright test clients
         run: |
           python3 -m venv /tmp/medicare-test-venv
-          /tmp/medicare-test-venv/bin/pip install paho-mqtt==2.1.0 websockets==15.0.1
+          /tmp/medicare-test-venv/bin/pip install paho-mqtt==2.1.0 websockets==15.0.1 playwright==1.52.0
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            /tmp/medicare-test-venv/bin/playwright install chromium
+          fi
       - name: API, MQTT, session, realtime, AI assistant and Web UI proxy smoke tests
         shell: bash
         run: |
@@ -132,3 +137,17 @@ jobs:
             sleep 1
           done
           /tmp/medicare-test-venv/bin/python scripts/security_smoke.py
+          /tmp/medicare-test-venv/bin/python scripts/wwwroot_smoke.py \
+            --base-url https://127.0.0.1:5443 \
+            --ca-cert "$temp/ca.pem" \
+            --admin-user "$MEDICARE_ADMIN_USERNAME" \
+            --admin-password "$MEDICARE_ADMIN_PASSWORD" \
+            --user-name "$MEDICARE_USER_USERNAME" \
+            --user-password "$MEDICARE_USER_PASSWORD"
+          /tmp/medicare-test-venv/bin/python tests/wwwroot/e2e_playwright.py \
+            --base-url https://127.0.0.1:5443 \
+            --ignore-https-errors \
+            --admin-user "$MEDICARE_ADMIN_USERNAME" \
+            --admin-password "$MEDICARE_ADMIN_PASSWORD" \
+            --user-name "$MEDICARE_USER_USERNAME" \
+            --user-password "$MEDICARE_USER_PASSWORD"
