@@ -15,7 +15,9 @@ jobs:
           node-version: '22'
           cache: 'npm'
           cache-dependency-path: src/MediCareAI.Web/package-lock.json
-      - run: dotnet build src/MediCareAI.Api -c Release
+      - name: Verify Clean Architecture dependency boundaries
+        run: python3 scripts/check_architecture.py
+      - run: dotnet build MediCareAI.slnx -c Release
       - name: Web UI and Voice install, typecheck, tests and build
         working-directory: src/MediCareAI.Web
         run: |

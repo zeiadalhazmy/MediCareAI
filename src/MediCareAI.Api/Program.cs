@@ -1,14 +1,21 @@
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.RegularExpressions;
+using MediCareAI.Api;
+using MediCareAI.Application;
+using MediCareAI.Domain;
+using MediCareAI.Infrastructure.Ai;
+using MediCareAI.Infrastructure.Mqtt;
+using MediCareAI.Infrastructure.Persistence;
+using MediCareAI.Infrastructure.Security;
 
 var builder = WebApplication.CreateBuilder(args);
 var adminKey = builder.Configuration["MEDICARE_ADMIN_KEY"];
 if (string.IsNullOrWhiteSpace(adminKey) || adminKey.Length < 32)
     throw new InvalidOperationException("Set MEDICARE_ADMIN_KEY to a secret of at least 32 characters.");
 var adminHash = KeyHash(adminKey);
-var security = SecurityConfig.Load(builder.Configuration);
+
+var security = NetworkSecurityConfig.Load(key => builder.Configuration[key]);
 var signalRRegistry = new SignalRSessionRegistry();
 var auth = AppAuthService.Load(builder.Configuration, adminHash, security, signalRRegistry.InvalidateSession);
 var dbPath = builder.Configuration["MEDICARE_DB_PATH"] ?? Path.Combine(builder.Environment.ContentRootPath, "data", "medicare.db");
@@ -27,7 +34,7 @@ builder.WebHost.ConfigureKestrel(o =>
 });
 
 var realtime = new RealtimeEventBus();
-var store = new SimulationStore(dbPath, realtime);
+ISimulationStore store = new SqliteSimulationStore(dbPath, realtime);
 var aiProviderName = builder.Configuration["MEDICARE_AI_PROVIDER"];
 IAiProvider aiProvider = string.IsNullOrWhiteSpace(aiProviderName) || string.Equals(aiProviderName.Trim(), "Fake", StringComparison.OrdinalIgnoreCase)
     ? new FakeAiProvider()
@@ -39,19 +46,22 @@ builder.Services.AddSingleton(security);
 builder.Services.AddSingleton(signalRRegistry);
 builder.Services.AddSingleton(auth);
 builder.Services.AddSingleton(realtime);
+builder.Services.AddSingleton<IRealtimeEventBus>(realtime);
 builder.Services.AddSingleton(store);
-builder.Services.AddSingleton<IAiProvider>(aiProvider);
-builder.Services.AddSingleton(sp => new AssistantService(
+builder.Services.AddSingleton(aiProvider);
+builder.Services.AddSingleton(new TelemetryUseCases(store));
+builder.Services.AddSingleton(new AssistantUseCases(
     store,
     aiProvider,
     TimeSpan.FromSeconds(aiTimeoutSeconds),
-    TimeSpan.FromSeconds(staleReadingSeconds),
-    sp.GetRequiredService<ILogger<AssistantService>>()));
+    TimeSpan.FromSeconds(staleReadingSeconds)));
 builder.Services.AddSignalR(o => o.MaximumReceiveMessageSize = 4096);
 builder.Services.AddHostedService<RealtimeBroadcaster>();
+
 if (security.MqttEnabled)
 {
-    builder.Services.AddHostedService<LocalMqttBroker>();
+    builder.Services.AddSingleton(new MqttSimulationBroker(store, security));
+    builder.Services.AddHostedService<MqttBrokerHostedService>();
 }
 
 var app = builder.Build();
@@ -178,57 +188,56 @@ operatorGroup.MapGet("/auth/me", (HttpContext context) =>
     });
 });
 
-adminOnlyGroup.MapPost("/devices", (DeviceRegistration input) =>
+adminOnlyGroup.MapPost("/devices", (DeviceRegistration input, TelemetryUseCases telemetry) =>
 {
-    if (!ValidId(input.DeviceId))
+    var outcome = telemetry.RegisterDevice(input.DeviceId);
+    if (outcome.ValidationFailed)
+    {
         return Results.ValidationProblem(new Dictionary<string, string[]>
         {
             ["deviceId"] = ["Use 1–64 ASCII letters, digits, hyphens or underscores."]
         });
-    var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
-    if (!store.Register(input.DeviceId!, KeyHash(key)))
+    }
+    if (!outcome.Success)
         return Results.Conflict(new { error = "Device already exists or registration limit reached." });
-    return Results.Created("/api/v1/devices", new { deviceId = input.DeviceId, deviceKey = key });
+    return Results.Created("/api/v1/devices", new { deviceId = outcome.DeviceId, deviceKey = outcome.DeviceKey });
 });
 
-operatorGroup.MapGet("/devices", () => Results.Ok(store.Devices()));
+operatorGroup.MapGet("/devices", (TelemetryUseCases telemetry) => Results.Ok(telemetry.ListDevices()));
 
-adminOnlyGroup.MapPost("/devices/{deviceId}/revoke", (string deviceId) =>
-    store.Revoke(deviceId) ? Results.NoContent() : Results.NotFound());
+adminOnlyGroup.MapPost("/devices/{deviceId}/revoke", (string deviceId, TelemetryUseCases telemetry) =>
+    telemetry.RevokeDevice(deviceId) ? Results.NoContent() : Results.NotFound());
 
-api.MapPost("/simulation/readings", (HttpContext context, ReadingInput input) =>
+api.MapPost("/simulation/readings", (HttpContext context, ReadingInput input, TelemetryUseCases telemetry) =>
 {
-    var key = Header(context, "X-Device-Key");
-    if (!ValidId(input.DeviceId) || key is null)
-        return Results.Unauthorized();
-    var errors = ReadingValidation.Validate(input);
-    var reading = new Reading(Guid.NewGuid(), input.DeviceId!, DateTimeOffset.UtcNow,
-        input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation", input.SessionId);
-    var result = store.TryIngest(reading, KeyHash(key), errors.Count == 0);
-    if (result == IngestResult.Unauthorized) return Results.Unauthorized();
-    if (result == IngestResult.Invalid) return Results.ValidationProblem(errors);
-    if (result == IngestResult.SessionConflict) return Results.Conflict(new { error = "Session unavailable, belongs to another device, closed or full." });
-    return Results.Ok(reading);
+    var outcome = telemetry.IngestReading(input, Header(context, "X-Device-Key"));
+    return outcome.Status switch
+    {
+        IngestResult.Unauthorized => Results.Unauthorized(),
+        IngestResult.Invalid => Results.ValidationProblem(outcome.ValidationErrors!),
+        IngestResult.SessionConflict => Results.Conflict(new { error = "Session unavailable, belongs to another device, closed or full." }),
+        _ => Results.Ok(outcome.Reading)
+    };
 });
 
-operatorGroup.MapGet("/simulation/readings/{deviceId}/latest", (string deviceId) =>
+operatorGroup.MapGet("/simulation/readings/{deviceId}/latest", (string deviceId, TelemetryUseCases telemetry) =>
 {
-    var latest = store.Readings(deviceId, 1).FirstOrDefault();
+    var latest = telemetry.GetLatestReading(deviceId);
     return latest is null ? Results.NotFound() : Results.Ok(latest);
 });
 
-operatorGroup.MapGet("/simulation/readings/{deviceId}/history", (string deviceId, int? limit) =>
+operatorGroup.MapGet("/simulation/readings/{deviceId}/history", (string deviceId, int? limit, TelemetryUseCases telemetry) =>
 {
     if (limit is < 1 or > 100) return Results.BadRequest(new { error = "limit must be 1–100." });
-    if (!store.Exists(deviceId)) return Results.NotFound();
-    return Results.Ok(store.Readings(deviceId, limit ?? 20));
+    var history = telemetry.GetReadingHistory(deviceId, limit ?? 20);
+    return history is null ? Results.NotFound() : Results.Ok(history);
 });
 
-operatorGroup.MapPost("/simulation/sessions", (SessionStart input) =>
+operatorGroup.MapPost("/simulation/sessions", (SessionStart input, TelemetryUseCases telemetry) =>
 {
-    if (!ValidId(input.DeviceId))
+    if (!DeviceIdRule.IsValid(input.DeviceId))
         return Results.ValidationProblem(new Dictionary<string, string[]> { ["deviceId"] = ["Invalid device ID."] });
-    var result = store.StartSession(input.DeviceId!);
+    var result = telemetry.StartSession(input.DeviceId!);
     return result.Status switch
     {
         SessionChange.NotFound => Results.NotFound(),
@@ -237,27 +246,84 @@ operatorGroup.MapPost("/simulation/sessions", (SessionStart input) =>
     };
 });
 
-operatorGroup.MapGet("/simulation/sessions/{id:guid}", (Guid id) =>
+operatorGroup.MapGet("/simulation/sessions/{id:guid}", (Guid id, TelemetryUseCases telemetry) =>
 {
-    var result = store.SessionDetails(id);
+    var result = telemetry.GetSessionDetails(id);
     return result is null ? Results.NotFound() : Results.Ok(result);
 });
 
-operatorGroup.MapGet("/simulation/sessions", (string? deviceId) => Results.Ok(store.Sessions(deviceId)));
+operatorGroup.MapGet("/simulation/sessions", (string? deviceId, TelemetryUseCases telemetry) =>
+    Results.Ok(telemetry.ListSessions(deviceId)));
 
-operatorGroup.MapPost("/simulation/sessions/{id:guid}/finish", (Guid id) =>
-    SessionResponse(store.EndSession(id, "completed")));
+operatorGroup.MapPost("/simulation/sessions/{id:guid}/finish", (Guid id, TelemetryUseCases telemetry) =>
+    SessionResponse(telemetry.EndSession(id, "completed")));
 
-operatorGroup.MapPost("/simulation/sessions/{id:guid}/cancel", (Guid id) =>
-    SessionResponse(store.EndSession(id, "cancelled")));
+operatorGroup.MapPost("/simulation/sessions/{id:guid}/cancel", (Guid id, TelemetryUseCases telemetry) =>
+    SessionResponse(telemetry.EndSession(id, "cancelled")));
 
-operatorGroup.MapPost("/assistant/chat", (AssistantChatRequest input, AssistantService assistant, CancellationToken cancellationToken) =>
-    assistant.ChatAsync(input, cancellationToken));
+operatorGroup.MapPost("/assistant/chat", async (
+    AssistantChatRequest input,
+    AssistantUseCases assistant,
+    ILogger<AssistantUseCases> logger,
+    CancellationToken cancellationToken) =>
+{
+    var outcome = await assistant.ChatAsync(input, cancellationToken);
+    return MapAssistantOutcome(outcome, logger);
+});
 
-operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, AssistantService assistant) =>
-    assistant.GetHistory(sessionId));
+operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, AssistantUseCases assistant) =>
+{
+    var history = assistant.GetHistory(sessionId);
+    return history is null ? Results.NotFound(new { error = "Exam session not found." }) : Results.Ok(history);
+});
 
 app.Run();
+
+static IResult MapAssistantOutcome(AssistantChatOutcome outcome, ILogger logger)
+{
+    switch (outcome.Status)
+    {
+        case AssistantChatStatus.Ok:
+            return Results.Ok(outcome.Response);
+        case AssistantChatStatus.ValidationFailed:
+            return Results.ValidationProblem(outcome.ValidationErrors!);
+        case AssistantChatStatus.NotFound:
+            return Results.NotFound(new { error = outcome.ErrorMessage });
+        case AssistantChatStatus.OwnershipConflict:
+            return Results.Conflict(new { error = outcome.ErrorMessage });
+        case AssistantChatStatus.LimitReached:
+            return Results.Json(new { error = outcome.ErrorMessage }, statusCode: StatusCodes.Status429TooManyRequests);
+        case AssistantChatStatus.ProviderTimeout:
+            logger.LogWarning("AI provider {Provider} timed out.", outcome.ProviderName);
+            return Results.Json(new
+            {
+                error = outcome.ErrorMessage,
+                provider = outcome.ProviderName,
+                providerStatus = outcome.ProviderStatus,
+                simulation = true,
+                localDataAvailable = true
+            }, statusCode: StatusCodes.Status504GatewayTimeout);
+        case AssistantChatStatus.ProviderError:
+            logger.LogWarning(outcome.FailureException, "AI provider {Provider} failed during chat generation.", outcome.ProviderName);
+            return Results.Json(new
+            {
+                error = outcome.ErrorMessage,
+                provider = outcome.ProviderName,
+                providerStatus = outcome.ProviderStatus,
+                simulation = true,
+                localDataAvailable = true
+            }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        default:
+            return Results.Json(new
+            {
+                error = outcome.ErrorMessage,
+                provider = outcome.ProviderName,
+                providerStatus = outcome.ProviderStatus,
+                simulation = true,
+                localDataAvailable = true
+            }, statusCode: StatusCodes.Status503ServiceUnavailable);
+    }
+}
 
 static IResult SessionResponse((SessionChange Status, ExamSession? Session) result) => result.Status switch
 {
@@ -266,14 +332,6 @@ static IResult SessionResponse((SessionChange Status, ExamSession? Session) resu
     _ => Results.Ok(result.Session)
 };
 
-static bool ValidId(string? id) => id is not null && Regex.IsMatch(id, @"\A[A-Za-z0-9_-]{1,64}\z");
 static byte[] KeyHash(string key) => SHA256.HashData(Encoding.UTF8.GetBytes(key));
 static string? Header(HttpContext context, string name) =>
     context.Request.Headers.TryGetValue(name, out var value) && value.Count == 1 && value[0] is { Length: > 0 and <= 256 } key ? key : null;
-
-public sealed record DeviceRegistration(string? DeviceId);
-public sealed record DeviceInfo(string DeviceId, bool Active);
-public sealed record ReadingInput(string? DeviceId, decimal? TemperatureC, int? HeartRateBpm,
-    decimal? Spo2Percent, bool? ObjectDetected, Guid? SessionId = null);
-public sealed record Reading(Guid Id, string DeviceId, DateTimeOffset ReceivedAtUtc,
-    decimal? TemperatureC, int? HeartRateBpm, decimal? Spo2Percent, bool? ObjectDetected, string Source, Guid? SessionId = null);

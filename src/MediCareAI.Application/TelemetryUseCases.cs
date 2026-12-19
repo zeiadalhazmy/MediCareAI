@@ -1,0 +1,78 @@
+using System.Security.Cryptography;
+using System.Text;
+using MediCareAI.Domain;
+
+namespace MediCareAI.Application;
+
+public sealed record RegisterDeviceOutcome(
+    bool Success,
+    bool ValidationFailed,
+    string? DeviceId = null,
+    string? DeviceKey = null);
+
+public sealed record IngestReadingOutcome(
+    IngestResult Status,
+    Reading? Reading = null,
+    Dictionary<string, string[]>? ValidationErrors = null);
+
+public sealed class TelemetryUseCases(ISimulationStore store)
+{
+    public RegisterDeviceOutcome RegisterDevice(string? deviceId)
+    {
+        if (!DeviceIdRule.IsValid(deviceId))
+            return new RegisterDeviceOutcome(false, true);
+
+        var key = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        if (!store.Register(deviceId!, KeyHash(key)))
+            return new RegisterDeviceOutcome(false, false);
+
+        return new RegisterDeviceOutcome(true, false, deviceId, key);
+    }
+
+    public IReadOnlyList<DeviceInfo> ListDevices() => store.Devices();
+
+    public bool RevokeDevice(string deviceId) => store.Revoke(deviceId);
+
+    public IngestReadingOutcome IngestReading(ReadingInput input, string? deviceKey)
+    {
+        if (!DeviceIdRule.IsValid(input.DeviceId) || string.IsNullOrEmpty(deviceKey))
+            return new IngestReadingOutcome(IngestResult.Unauthorized);
+
+        var errors = ReadingValidation.Validate(input);
+        var reading = new Reading(
+            Guid.NewGuid(),
+            input.DeviceId!,
+            DateTimeOffset.UtcNow,
+            input.TemperatureC,
+            input.HeartRateBpm,
+            input.Spo2Percent,
+            input.ObjectDetected,
+            "simulation",
+            input.SessionId);
+
+        var result = store.TryIngest(reading, KeyHash(deviceKey), errors.Count == 0);
+        return result switch
+        {
+            IngestResult.Accepted => new IngestReadingOutcome(IngestResult.Accepted, reading),
+            IngestResult.Invalid => new IngestReadingOutcome(IngestResult.Invalid, null, errors),
+            _ => new IngestReadingOutcome(result)
+        };
+    }
+
+    public Reading? GetLatestReading(string deviceId) => store.Readings(deviceId, 1).FirstOrDefault();
+
+    public IReadOnlyList<Reading>? GetReadingHistory(string deviceId, int limit) =>
+        store.Exists(deviceId) ? store.Readings(deviceId, limit) : null;
+
+    public (SessionChange Status, ExamSession? Session) StartSession(string deviceId) =>
+        store.StartSession(deviceId);
+
+    public (SessionChange Status, ExamSession? Session) EndSession(Guid sessionId, string outcome) =>
+        store.EndSession(sessionId, outcome);
+
+    public IReadOnlyList<ExamSession> ListSessions(string? deviceId) => store.Sessions(deviceId);
+
+    public ExamDetails? GetSessionDetails(Guid sessionId) => store.SessionDetails(sessionId);
+
+    private static byte[] KeyHash(string key) => SHA256.HashData(Encoding.UTF8.GetBytes(key));
+}

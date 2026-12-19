@@ -1,13 +1,11 @@
-using Microsoft.Data.Sqlite;
 using System.Globalization;
 using System.Text.Json;
+using MediCareAI.Domain;
+using Microsoft.Data.Sqlite;
 
-public sealed record SessionStart(string? DeviceId);
-public sealed record ExamSession(Guid Id, string DeviceId, string Status, DateTimeOffset StartedAtUtc, DateTimeOffset? EndedAtUtc, string Source = "simulation");
-public sealed record ExamDetails(ExamSession Session, IReadOnlyList<Reading> Readings);
-public enum SessionChange { Success, NotFound, Conflict }
+namespace MediCareAI.Infrastructure.Persistence;
 
-public sealed partial class SimulationStore
+public sealed partial class SqliteSimulationStore
 {
     private static void InitializeSessions(SqliteConnection connection)
     {
@@ -31,10 +29,12 @@ public sealed partial class SimulationStore
             """;
         cmd.ExecuteNonQuery();
     }
+
     private static ExamSession ReadSession(SqliteDataReader r) => new(
         Guid.Parse(r.GetString(0)), r.GetString(1), r.GetString(2),
         DateTimeOffset.Parse(r.GetString(3), CultureInfo.InvariantCulture),
         r.IsDBNull(4) ? null : DateTimeOffset.Parse(r.GetString(4), CultureInfo.InvariantCulture));
+
     private static ExamSession? FindSession(SqliteConnection connection, SqliteTransaction tx, Guid id)
     {
         using var cmd = Command(connection, "SELECT id,device_id,status,started_utc,ended_utc FROM exam_sessions WHERE id=$id;",
@@ -43,6 +43,7 @@ public sealed partial class SimulationStore
         using var reader = cmd.ExecuteReader();
         return reader.Read() ? ReadSession(reader) : null;
     }
+
     public (SessionChange Status, ExamSession? Session) StartSession(string deviceId)
     {
         lock (_gate)
@@ -70,6 +71,7 @@ public sealed partial class SimulationStore
             return (SessionChange.Success, session);
         }
     }
+
     public (SessionChange Status, ExamSession? Session) EndSession(Guid id, string outcome)
     {
         lock (_gate)
@@ -91,6 +93,7 @@ public sealed partial class SimulationStore
             return (SessionChange.Success, updated);
         }
     }
+
     private static ExamSession? CancelActiveSession(SqliteConnection connection, SqliteTransaction tx, string deviceId)
     {
         ExamSession? active;
@@ -108,6 +111,7 @@ public sealed partial class SimulationStore
         cancel.Transaction = tx;
         return cancel.ExecuteNonQuery() == 1 ? active with { Status = "cancelled", EndedAtUtc = now } : null;
     }
+
     private static bool AppendSessionReading(SqliteConnection connection, SqliteTransaction tx, Reading reading)
     {
         using var cmd = Command(connection, """
@@ -120,6 +124,7 @@ public sealed partial class SimulationStore
         cmd.Transaction = tx;
         return cmd.ExecuteNonQuery() == 1;
     }
+
     public IReadOnlyList<ExamSession> Sessions(string? deviceId)
     {
         using var connection = Open();
@@ -131,6 +136,7 @@ public sealed partial class SimulationStore
         while (reader.Read()) sessions.Add(ReadSession(reader));
         return sessions;
     }
+
     public ExamDetails? SessionDetails(Guid id)
     {
         using var connection = Open();

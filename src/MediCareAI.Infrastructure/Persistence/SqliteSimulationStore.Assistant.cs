@@ -1,9 +1,10 @@
 using System.Globalization;
+using MediCareAI.Domain;
 using Microsoft.Data.Sqlite;
 
-public enum AssistantStoreResult { Saved, NotFound, LimitReached }
+namespace MediCareAI.Infrastructure.Persistence;
 
-public sealed partial class SimulationStore
+public sealed partial class SqliteSimulationStore
 {
     private static void InitializeAssistant(SqliteConnection connection)
     {

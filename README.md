@@ -2,6 +2,16 @@
 
 مساعد صحي تفاعلي جامعي باستخدام ESP32 وإنترنت الأشياء. المرحلة الحالية محاكاة محلية فقط؛ يمنع إدخال بيانات مرضى حقيقية، ولا توجد تشخيصات طبية أو استضافة عامة.
 
+## المعمارية الخلفية (Clean Architecture — R02)
+
+الحل الخلفي (`MediCareAI.slnx`) مقسم إلى أربع طبقات واضحة دون MediatR أو CQRS أو تبعيات غير ضرورية:
+- `src/MediCareAI.Domain`: الكيانات (`DeviceInfo`, `Reading`, `ExamSession`, `AssistantMessageRecord`) وقواعد التحقق وتقييم جودة القراءات (`DeviceIdRule`, `ReadingValidation`, `SessionContextEvaluator`) دون أي اعتماديات خارجية.
+- `src/MediCareAI.Application`: العقود (`ISimulationStore`, `IRealtimeEventBus`, `IAiProvider`) وسياسات المساعد الذكي (`AssistantPolicy`) وحالات الاستخدام (`TelemetryUseCases`, `AssistantUseCases`) بالاعتماد على `Domain` فقط.
+- `src/MediCareAI.Infrastructure`: التنفيذ التقني لـ SQLite (`SqliteSimulationStore`) ووسيط MQTT TLS (`MqttSimulationBroker`) ومزود الذكاء الاصطناعي المحلي (`FakeAiProvider`, `UnavailableAiProvider`) وإعدادات أمان الشبكة وTLS (`NetworkSecurityConfig`).
+- `src/MediCareAI.Api`: نقطة التركيب والاستضافة (`Program.cs`) وMinimal APIs ومصادقة الكوكي والصلاحيات (`AppAuthService`) وSignalR (`SimulationHub`, `SignalRSessionRegistry`, `RealtimeBroadcaster`).
+
+التحقق الآلي من حدود الطبقات: `python3 scripts/check_architecture.py` (يُشغّل تلقائيًا في CI قبل `dotnet build MediCareAI.slnx -c Release`).
+
 ## التشغيل المحلي
 
 يتطلب .NET 10 SDK. من جذر المشروع في PowerShell:

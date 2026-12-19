@@ -5,7 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.14" />
-    <PackageReference Include="MQTTnet.Server" Version="5.2.0.1603" />
+    <ProjectReference Include="..\MediCareAI.Domain\MediCareAI.Domain.csproj" />
+    <ProjectReference Include="..\MediCareAI.Application\MediCareAI.Application.csproj" />
+    <ProjectReference Include="..\MediCareAI.Infrastructure\MediCareAI.Infrastructure.csproj" />
   </ItemGroup>
 </Project>

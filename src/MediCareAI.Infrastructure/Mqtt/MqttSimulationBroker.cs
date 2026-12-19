@@ -4,11 +4,15 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
+using MediCareAI.Application;
+using MediCareAI.Domain;
+using MediCareAI.Infrastructure.Security;
 using MQTTnet.Protocol;
 using MQTTnet.Server;
 
-public sealed class LocalMqttBroker(SimulationStore store, SecurityConfig security) : IHostedService
+namespace MediCareAI.Infrastructure.Mqtt;
+
+public sealed class MqttSimulationBroker(ISimulationStore store, NetworkSecurityConfig security)
 {
     private MqttServer? _server;
     private const string Prefix = "medicare/v1/simulation/devices/";
@@ -53,11 +57,11 @@ public sealed class LocalMqttBroker(SimulationStore store, SecurityConfig securi
                 e.ReasonCode = MqttConnectReasonCode.NotAuthorized;
                 return Task.CompletedTask;
             }
-            if (e.ClientId is null || !Regex.IsMatch(e.ClientId, @"\A[A-Za-z0-9_-]{1,64}\z")
+            if (!DeviceIdRule.IsValid(e.ClientId)
                 || e.UserName != e.ClientId || e.Password.Length is < 1 or > 256 || e.CleanSession != true)
                 return Task.CompletedTask;
             var hash = SHA256.HashData(Encoding.UTF8.GetBytes(e.Password));
-            if (store.Authenticate(e.ClientId, hash))
+            if (store.Authenticate(e.ClientId!, hash))
             {
                 e.SessionItems["medicare-key-hash"] = hash;
                 e.ReasonCode = MqttConnectReasonCode.Success;
@@ -113,5 +117,6 @@ public sealed class LocalMqttBroker(SimulationStore store, SecurityConfig securi
         if (_server is null) return;
         await _server.StopAsync();
         _server.Dispose();
+        _server = null;
     }
 }

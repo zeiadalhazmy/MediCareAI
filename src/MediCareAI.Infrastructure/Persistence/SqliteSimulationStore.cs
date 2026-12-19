@@ -1,15 +1,18 @@
-using Microsoft.Data.Sqlite;
 using System.Security.Cryptography;
 using System.Text.Json;
+using MediCareAI.Application;
+using MediCareAI.Domain;
+using Microsoft.Data.Sqlite;
 
-public enum IngestResult { Accepted, Unauthorized, Invalid, SessionConflict }
+namespace MediCareAI.Infrastructure.Persistence;
 
-public sealed partial class SimulationStore
+public sealed partial class SqliteSimulationStore : ISimulationStore
 {
     private readonly string _connectionString;
     private readonly object _gate = new();
-    private readonly RealtimeEventBus? _events;
-    public SimulationStore(string path, RealtimeEventBus? events = null)
+    private readonly IRealtimeEventBus? _events;
+
+    public SqliteSimulationStore(string path, IRealtimeEventBus? events = null)
     {
         _events = events;
         var fullPath = Path.GetFullPath(path);
@@ -34,12 +37,14 @@ public sealed partial class SimulationStore
         InitializeSessions(connection);
         InitializeAssistant(connection);
     }
+
     private SqliteConnection Open()
     {
         var connection = new SqliteConnection(_connectionString);
         connection.Open();
         return connection;
     }
+
     private static SqliteCommand Command(SqliteConnection connection, string sql, params (string Name, object Value)[] parameters)
     {
         var command = connection.CreateCommand();
@@ -47,6 +52,7 @@ public sealed partial class SimulationStore
         foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
         return command;
     }
+
     public bool Register(string id, byte[] hash)
     {
         lock (_gate)
@@ -62,6 +68,7 @@ public sealed partial class SimulationStore
             return true;
         }
     }
+
     public IReadOnlyList<DeviceInfo> Devices()
     {
         using var connection = Open();
@@ -71,18 +78,21 @@ public sealed partial class SimulationStore
         while (reader.Read()) result.Add(new DeviceInfo(reader.GetString(0), reader.GetInt64(1) == 1));
         return result;
     }
+
     public bool Authenticate(string id, byte[] hash)
     {
         using var connection = Open();
         using var cmd = Command(connection, "SELECT key_hash FROM devices WHERE id=$id AND active=1;", ("$id", id));
         return cmd.ExecuteScalar() is byte[] stored && CryptographicOperations.FixedTimeEquals(stored, hash);
     }
+
     public bool Exists(string id)
     {
         using var connection = Open();
         using var cmd = Command(connection, "SELECT 1 FROM devices WHERE id=$id;", ("$id", id));
         return cmd.ExecuteScalar() is not null;
     }
+
     public bool Revoke(string id)
     {
         lock (_gate)
@@ -106,6 +116,7 @@ public sealed partial class SimulationStore
             return true;
         }
     }
+
     public IngestResult TryIngest(Reading reading, byte[] hash, bool valid)
     {
         lock (_gate)
@@ -140,6 +151,7 @@ public sealed partial class SimulationStore
             return IngestResult.Accepted;
         }
     }
+
     public IReadOnlyList<Reading> Readings(string id, int limit)
     {
         using var connection = Open();

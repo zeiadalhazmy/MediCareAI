@@ -2,6 +2,8 @@ using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 
+namespace MediCareAI.Infrastructure.Security;
+
 public sealed class CidrRange
 {
     private readonly byte[] _networkBytes;
@@ -80,13 +82,9 @@ public sealed class CidrRange
 
     private static bool IsPrivateOrLoopbackIPv4(byte[] masked, int prefix)
     {
-        // 127.0.0.0/8 (loopback)
         if (masked[0] == 127 && prefix >= 8) return true;
-        // 10.0.0.0/8 (RFC1918)
         if (masked[0] == 10 && prefix >= 8) return true;
-        // 172.16.0.0/12 (RFC1918)
         if (masked[0] == 172 && (masked[1] & 0xF0) == 16 && prefix >= 12) return true;
-        // 192.168.0.0/16 (RFC1918)
         if (masked[0] == 192 && masked[1] == 168 && prefix >= 16) return true;
         return false;
     }
@@ -110,7 +108,7 @@ public sealed class CidrRange
     }
 }
 
-public sealed class SecurityConfig
+public sealed class NetworkSecurityConfig
 {
     public string NetworkMode { get; }
     public bool IsLanDemo => NetworkMode == "lan-demo";
@@ -124,7 +122,7 @@ public sealed class SecurityConfig
     public int MqttPort { get; }
     public int MqttTlsPort { get; }
 
-    private SecurityConfig(
+    private NetworkSecurityConfig(
         string networkMode,
         bool requireHttps,
         X509Certificate2? tlsCertificate,
@@ -146,17 +144,17 @@ public sealed class SecurityConfig
         MqttTlsPort = mqttTlsPort;
     }
 
-    public static SecurityConfig Load(IConfiguration configuration)
+    public static NetworkSecurityConfig Load(Func<string, string?> getSetting)
     {
-        var rawMode = (configuration["MEDICARE_NETWORK_MODE"] ?? "loopback").Trim().ToLowerInvariant();
+        var rawMode = (getSetting("MEDICARE_NETWORK_MODE") ?? "loopback").Trim().ToLowerInvariant();
         if (rawMode is not ("loopback" or "lan-demo"))
             throw new InvalidOperationException("MEDICARE_NETWORK_MODE must be 'loopback' (default) or 'lan-demo'.");
 
         var isLanDemo = rawMode == "lan-demo";
-        var cert = TryLoadTlsCertificate(configuration);
+        var cert = TryLoadTlsCertificate(getSetting);
 
         var allowedCidrs = new List<CidrRange>();
-        var rawCidrs = configuration["MEDICARE_LAN_ALLOWED_CIDRS"];
+        var rawCidrs = getSetting("MEDICARE_LAN_ALLOWED_CIDRS");
         if (!string.IsNullOrWhiteSpace(rawCidrs))
         {
             foreach (var token in rawCidrs.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
@@ -173,18 +171,18 @@ public sealed class SecurityConfig
                 throw new InvalidOperationException("MEDICARE_NETWORK_MODE=lan-demo requires MEDICARE_LAN_ALLOWED_CIDRS with private RFC1918/loopback CIDRs.");
         }
 
-        var mqttEnabled = configuration.GetValue<bool>("MEDICARE_MQTT_ENABLED");
-        var mqttTlsEnabled = configuration.GetValue<bool?>("MEDICARE_MQTT_TLS_ENABLED") ?? isLanDemo;
+        var mqttEnabled = ParseBool(getSetting("MEDICARE_MQTT_ENABLED"), defaultValue: false);
+        var mqttTlsEnabled = ParseOptionalBool(getSetting("MEDICARE_MQTT_TLS_ENABLED")) ?? isLanDemo;
         if (isLanDemo && mqttEnabled && !mqttTlsEnabled)
             throw new InvalidOperationException("MEDICARE_NETWORK_MODE=lan-demo forbids plaintext MQTT. Set MEDICARE_MQTT_TLS_ENABLED=true.");
         if (mqttEnabled && mqttTlsEnabled && cert is null)
             throw new InvalidOperationException("MEDICARE_MQTT_TLS_ENABLED=true requires a TLS certificate.");
 
-        var mqttPort = ParsePort(configuration["MEDICARE_MQTT_PORT"], 1883, "MEDICARE_MQTT_PORT");
-        var mqttTlsPort = ParsePort(configuration["MEDICARE_MQTT_TLS_PORT"], 8883, "MEDICARE_MQTT_TLS_PORT");
+        var mqttPort = ParsePort(getSetting("MEDICARE_MQTT_PORT"), 1883, "MEDICARE_MQTT_PORT");
+        var mqttTlsPort = ParsePort(getSetting("MEDICARE_MQTT_TLS_PORT"), 8883, "MEDICARE_MQTT_TLS_PORT");
 
         var bindIp = IPAddress.Loopback;
-        var rawBindIp = configuration["MEDICARE_LAN_BIND_IP"];
+        var rawBindIp = getSetting("MEDICARE_LAN_BIND_IP");
         if (!string.IsNullOrWhiteSpace(rawBindIp))
         {
             if (!isLanDemo)
@@ -198,11 +196,11 @@ public sealed class SecurityConfig
             bindIp = parsedBind;
         }
 
-        var requireHttps = isLanDemo || configuration.GetValue<bool>("MEDICARE_REQUIRE_HTTPS");
+        var requireHttps = isLanDemo || ParseBool(getSetting("MEDICARE_REQUIRE_HTTPS"), defaultValue: false);
         if (requireHttps && cert is null)
             throw new InvalidOperationException("MEDICARE_REQUIRE_HTTPS=true requires a TLS certificate.");
 
-        return new SecurityConfig(
+        return new NetworkSecurityConfig(
             rawMode,
             requireHttps,
             cert,
@@ -227,6 +225,12 @@ public sealed class SecurityConfig
         return false;
     }
 
+    private static bool ParseBool(string? raw, bool defaultValue) =>
+        bool.TryParse(raw?.Trim(), out var parsed) ? parsed : defaultValue;
+
+    private static bool? ParseOptionalBool(string? raw) =>
+        bool.TryParse(raw?.Trim(), out var parsed) ? parsed : null;
+
     private static int ParsePort(string? raw, int defaultPort, string name)
     {
         if (string.IsNullOrWhiteSpace(raw)) return defaultPort;
@@ -235,17 +239,17 @@ public sealed class SecurityConfig
         return port;
     }
 
-    private static X509Certificate2? TryLoadTlsCertificate(IConfiguration configuration)
+    private static X509Certificate2? TryLoadTlsCertificate(Func<string, string?> getSetting)
     {
-        var pfxPath = configuration["MEDICARE_TLS_PFX_PATH"];
-        var certPath = configuration["MEDICARE_TLS_CERT_PATH"];
-        var keyPath = configuration["MEDICARE_TLS_KEY_PATH"];
+        var pfxPath = getSetting("MEDICARE_TLS_PFX_PATH");
+        var certPath = getSetting("MEDICARE_TLS_CERT_PATH");
+        var keyPath = getSetting("MEDICARE_TLS_KEY_PATH");
 
         if (!string.IsNullOrWhiteSpace(pfxPath))
         {
             if (!File.Exists(pfxPath))
                 throw new InvalidOperationException($"TLS PFX file not found: {pfxPath}");
-            var cert = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, configuration["MEDICARE_TLS_PFX_PASSWORD"]);
+            var cert = X509CertificateLoader.LoadPkcs12FromFile(pfxPath, getSetting("MEDICARE_TLS_PFX_PASSWORD"));
             if (!cert.HasPrivateKey)
                 throw new InvalidOperationException("TLS PFX certificate must include a private key.");
             return cert;
@@ -258,7 +262,6 @@ public sealed class SecurityConfig
             if (!File.Exists(certPath) || !File.Exists(keyPath))
                 throw new InvalidOperationException("Configured PEM TLS certificate or key file does not exist.");
             using var pem = X509Certificate2.CreateFromPemFile(certPath, keyPath);
-            // Re-import via PKCS#12 so both Linux OpenSSL and Windows SChannel can access the private key.
             var exported = pem.Export(X509ContentType.Pkcs12);
             return X509CertificateLoader.LoadPkcs12(exported, null);
         }
