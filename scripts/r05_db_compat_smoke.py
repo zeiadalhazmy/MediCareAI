@@ -116,7 +116,7 @@ def phase_seed_r01(base_url: str, admin_key: str, db_path: str, state_file: Path
             "objectDetected": True,
         },
         {"X-Device-Key": active_key},
-        201,
+        200,
     )
     _, _, r1_partial = http_req(
         base_url,
@@ -131,7 +131,7 @@ def phase_seed_r01(base_url: str, admin_key: str, db_path: str, state_file: Path
             "objectDetected": True,
         },
         {"X-Device-Key": active_key},
-        201,
+        200,
     )
     _, _, s1_c1 = http_req(
         base_url,
@@ -177,7 +177,7 @@ def phase_seed_r01(base_url: str, admin_key: str, db_path: str, state_file: Path
             "objectDetected": True,
         },
         {"X-Device-Key": active_key},
-        201,
+        200,
     )
     _, _, s2_c1 = http_req(
         base_url,
@@ -203,7 +203,7 @@ def phase_seed_r01(base_url: str, admin_key: str, db_path: str, state_file: Path
             "objectDetected": True,
         },
         {"X-Device-Key": revoked_key},
-        201,
+        200,
     )
     http_req(base_url, "POST", "/api/v1/devices/r05-dev-revoked/revoke", None, admin_hdr, 204)
 
@@ -220,7 +220,7 @@ def phase_seed_r01(base_url: str, admin_key: str, db_path: str, state_file: Path
             "objectDetected": True,
         },
         {"X-Device-Key": idle_key},
-        201,
+        200,
     )
 
     _, _, s1_msgs = http_req(base_url, "GET", f"/api/v1/assistant/sessions/{s1['id']}/messages", None, admin_hdr, 200)
@@ -333,7 +333,7 @@ def phase_verify_and_extend(base_url: str, admin_key: str, db_path: str, state_f
             "objectDetected": True,
         },
         {"X-Device-Key": state["devices"]["active"]["deviceKey"]},
-        201,
+        200,
     )
 
     # 6. Continue working: append new chat on R01's active s2, finish s2, and create a brand-new R05 device + session
@@ -365,7 +365,7 @@ def phase_verify_and_extend(base_url: str, admin_key: str, db_path: str, state_f
             "objectDetected": True,
         },
         {"X-Device-Key": d_new["deviceKey"]},
-        201,
+        200,
     )
     _, _, s4_c1 = http_req(
         base_url,
@@ -451,7 +451,7 @@ def phase_verify_restart(base_url: str, admin_key: str, db_path: str, state_file
         "/api/v1/simulation/readings",
         {"deviceId": "r05-dev-new", "sessionId": ext["s4Id"], "temperatureC": 36.8, "heartRateBpm": 75, "spo2Percent": 98, "objectDetected": True},
         {"X-Device-Key": ext["newDeviceKey"]},
-        201,
+        200,
     )
     http_req(
         base_url,
