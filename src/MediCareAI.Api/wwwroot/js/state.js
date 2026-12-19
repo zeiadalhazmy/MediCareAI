@@ -45,12 +45,15 @@ export function mergeDevice(
     ? existing.lastSeenUtc
     : (incoming.lastSeenUtc ?? null);
 
+  // Device revocation is irreversible: stale REST/SignalR payloads cannot re-activate a revoked device.
+  const effectiveActive = existing.active === false ? false : Boolean(incoming.active);
+
   let connectionStatus;
-  if (!incoming.active) {
+  if (!effectiveActive) {
     connectionStatus = effectiveLastSeenUtc ? 'offline' : 'never_seen';
   } else if (existingIsNewer) {
     connectionStatus = evaluateDeviceConnectionStatus(
-      { ...incoming, lastSeenUtc: effectiveLastSeenUtc },
+      { ...incoming, active: effectiveActive, lastSeenUtc: effectiveLastSeenUtc },
       nowMs,
       onlineWindowMs,
     );
@@ -58,7 +61,7 @@ export function mergeDevice(
     connectionStatus =
       incoming.connectionStatus ??
       evaluateDeviceConnectionStatus(
-        { ...incoming, lastSeenUtc: effectiveLastSeenUtc },
+        { ...incoming, active: effectiveActive, lastSeenUtc: effectiveLastSeenUtc },
         nowMs,
         onlineWindowMs,
       );
@@ -66,6 +69,7 @@ export function mergeDevice(
 
   return {
     ...incoming,
+    active: effectiveActive,
     lastSeenUtc: effectiveLastSeenUtc,
     connectionStatus,
   };

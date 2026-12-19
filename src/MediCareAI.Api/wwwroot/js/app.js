@@ -98,7 +98,20 @@ export function mountApp(root, deps = {}) {
   let lastRenderedThreadKey = null;
   let logoutInFlight = null;
   let connectivityTimerId = null;
+  let serverClockOffsetMs = 0;
   const htmlCache = new WeakMap();
+
+  function syncServerClock(serverTimeIso) {
+    if (!serverTimeIso) return;
+    const srvMs = Date.parse(serverTimeIso);
+    if (!Number.isNaN(srvMs)) {
+      serverClockOffsetMs = srvMs - Date.now();
+    }
+  }
+
+  function serverNowMs() {
+    return Date.now() + serverClockOffsetMs;
+  }
 
   function deviceOnlineWindowMs() {
     const seconds = Number(state.capabilities?.deviceOnlineWindowSeconds);
@@ -123,7 +136,7 @@ export function mountApp(root, deps = {}) {
       }
       const { changed, devices } = refreshDeviceConnectivity(
         state.devices,
-        Date.now(),
+        serverNowMs(),
         deviceOnlineWindowMs(),
       );
       if (changed) {
@@ -304,7 +317,7 @@ export function mountApp(root, deps = {}) {
       },
       onDeviceChanged: (device) => {
         if (destroyed || hubEpoch !== authEpoch) return;
-        state.devices = upsertDevice(state.devices, device, Date.now(), deviceOnlineWindowMs());
+        state.devices = upsertDevice(state.devices, device, serverNowMs(), deviceOnlineWindowMs());
         if (!state.selectedDeviceId && device.active) {
           state.selectedDeviceId = device.deviceId;
           void loadDeviceContext(device.deviceId, hubEpoch);
@@ -341,7 +354,7 @@ export function mountApp(root, deps = {}) {
               lastSeenUtc: reading.receivedAtUtc,
               connectionStatus: 'online',
             },
-            Date.now(),
+            serverNowMs(),
             deviceOnlineWindowMs(),
           );
         }
@@ -414,6 +427,7 @@ export function mountApp(root, deps = {}) {
       if (destroyed || opEpoch !== authEpoch) return;
       state.health = h;
       state.capabilities = caps;
+      syncServerClock(caps?.serverTimeUtc ?? h?.serverTimeUtc);
       state.auth = currentAuth;
       state.authChecked = true;
 
@@ -431,7 +445,7 @@ export function mountApp(root, deps = {}) {
       state.devices = mergeDeviceLists(
         state.devices,
         deviceList,
-        Date.now(),
+        serverNowMs(),
         deviceOnlineWindowMs(),
       );
       startConnectivityTimer();
@@ -541,7 +555,7 @@ export function mountApp(root, deps = {}) {
           lastSeenUtc: null,
           connectionStatus: 'never_seen',
         },
-        Date.now(),
+        serverNowMs(),
         deviceOnlineWindowMs(),
       );
       state.selectedDeviceId = created.deviceId;
@@ -1248,7 +1262,7 @@ export function mountApp(root, deps = {}) {
         : null
       : latestDeviceReading;
 
-    const assessment = assessReading(displayedReading);
+    const assessment = assessReading(displayedReading, serverNowMs());
     const canStart = Boolean(dev?.active && !active && state.busyAction === null);
 
     const metricTag = (field, isPresent) => {

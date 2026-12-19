@@ -134,7 +134,8 @@ app.MapGet("/health", () => Results.Ok(new
     status = "ready",
     mode = "simulation",
     version = "0.9.0",
-    networkMode = security.NetworkMode
+    networkMode = security.NetworkMode,
+    serverTimeUtc = DateTimeOffset.UtcNow
 }));
 
 var api = app.MapGroup("/api/v1");
@@ -153,6 +154,7 @@ api.MapGet("/capabilities", () => Results.Ok(new
     deviceSessionSync = true,
     deviceHeartbeat = true,
     deviceOnlineWindowSeconds = deviceOnlineSeconds,
+    serverTimeUtc = DateTimeOffset.UtcNow,
     examSessions = true,
     realtime = true,
     ai = aiProvider.IsAvailable,

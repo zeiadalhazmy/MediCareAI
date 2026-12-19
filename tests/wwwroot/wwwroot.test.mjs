@@ -376,7 +376,7 @@ test('state: isolates readings per device and excludes non-persisted emergency t
   assert.equal(afterExpiry.devices[0].connectionStatus, 'offline');
   assert.equal(afterExpiry.devices[0].lastSeenUtc, tNew);
 
-  // Revocation marks offline while preserving newer lastSeenUtc
+  // Revocation marks offline while preserving newer lastSeenUtc AND cannot be undone by stale REST/SignalR active=true
   const revoked = upsertDevice(
     list,
     { deviceId: 'sim-hb', active: false, lastSeenUtc: tOld, connectionStatus: 'offline' },
@@ -386,6 +386,31 @@ test('state: isolates readings per device and excludes non-persisted emergency t
   assert.equal(revoked[0].active, false);
   assert.equal(revoked[0].lastSeenUtc, tNew);
   assert.equal(evaluateDeviceConnectionStatus(revoked[0], nowInside, winMs), 'offline');
+
+  const afterStaleActiveEvent = upsertDevice(
+    revoked,
+    { deviceId: 'sim-hb', active: true, lastSeenUtc: tNew, connectionStatus: 'online' },
+    nowInside,
+    winMs,
+  );
+  assert.equal(afterStaleActiveEvent[0].active, false, 'Stale DeviceChanged must never re-activate a revoked device');
+  assert.equal(afterStaleActiveEvent[0].connectionStatus, 'offline');
+
+  const afterStaleRestList = mergeDeviceLists(
+    revoked,
+    [{ deviceId: 'sim-hb', active: true, lastSeenUtc: tNew, connectionStatus: 'online' }],
+    nowInside,
+    winMs,
+  );
+  assert.equal(afterStaleRestList[0].active, false, 'Stale GET /devices must never re-activate a revoked device');
+  assert.equal(afterStaleRestList[0].connectionStatus, 'offline');
+
+  // Server-clock evaluation remains accurate under large client clock skew (+5 minutes client skew)
+  const skewedClientNow = Date.parse('2026-12-19T12:05:13.000Z');
+  const serverNow = Date.parse('2026-12-19T12:00:13.000Z');
+  const offsetMs = serverNow - skewedClientNow;
+  assert.equal(evaluateDeviceConnectionStatus(list[0], skewedClientNow + offsetMs, winMs), 'online');
+  assert.equal(evaluateDeviceConnectionStatus(list[0], skewedClientNow + offsetMs + 6000, winMs), 'offline');
 });
 
 test('voice: Arabic PTT, half-duplex anti-overlap, permission errors, and stale callback isolation', () => {
