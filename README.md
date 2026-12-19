@@ -194,3 +194,13 @@ Allows an authenticated simulation device (using its existing `X-Device-Key` hea
   - `connectionStatus` (`never_seen` / `online` / `offline`) and `lastSeenUtc` represent actual device contact (updated by heartbeat or accepted telemetry readings), evaluated against `MEDICARE_DEVICE_ONLINE_SECONDS` (default `60`, range `5–3600`).
   - Existing SQLite databases (including R01) automatically receive the nullable `last_seen_utc` column via idempotent `ALTER TABLE` without data loss.
 - Regression & restart test: `python3 scripts/device_sync_smoke.py --phase run --admin-key <key> --state-file <path> --offline-wait-seconds 6`, then `--phase restart` after restart.
+
+## Measurement Idempotency (P09-B2)
+
+Prevents duplicate telemetry storage and duplicate SignalR `ReadingReceived` broadcasts when devices retry transmissions across HTTP or MQTT, concurrently, after restarts, or after older rows are trimmed from the 100-row `readings` table:
+
+- Optional `measurementId` field (`1–128` ASCII `[A-Za-z0-9_.:-]`) on `POST /api/v1/simulation/readings` and MQTT `medicare/v1/simulation/devices/{deviceId}/readings` (omitting `measurementId` remains supported for backward compatibility).
+- Scoped per device (`PRIMARY KEY (device_id, measurement_id)`) in a dedicated permanent SQLite ledger (`measurement_dedup`) that is **never** trimmed when `readings` trims to the latest 100 rows.
+- Duplicate retries return the original stored `Reading` (`200 OK` with `X-Medicare-Duplicate: true` over HTTP; QoS 1 `PUBACK Success` over MQTT) without inserting duplicate rows into `readings` or `exam_readings` and without re-broadcasting on SignalR.
+- Advertised via `/api/v1/capabilities` (`measurementIdempotency: true`).
+- Regression & restart test: `python3 scripts/idempotency_smoke.py --phase run --admin-key <key> --state-file <path> --db-path <db>`, then `--phase restart` after restart.

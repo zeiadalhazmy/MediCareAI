@@ -36,6 +36,14 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 payload TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS ix_readings_device_seq ON readings(device_id, seq DESC);
+            CREATE TABLE IF NOT EXISTS measurement_dedup (
+                device_id TEXT NOT NULL REFERENCES devices(id),
+                measurement_id TEXT NOT NULL,
+                reading_id TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_utc TEXT NOT NULL,
+                PRIMARY KEY (device_id, measurement_id)
+            );
             """;
         cmd.ExecuteNonQuery();
         EnsureLastSeenColumn(connection);
@@ -237,7 +245,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         return new DeviceActiveSessionSync(deviceId, true, lastSeen, status, nowUtc, activeSession);
     }
 
-    public IngestResult TryIngest(Reading reading, byte[] hash, bool valid)
+    public IngestAttempt TryIngest(Reading reading, byte[] hash, bool valid)
     {
         lock (_gate)
         {
@@ -248,16 +256,58 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             {
                 auth.Transaction = tx;
                 using var reader = auth.ExecuteReader();
-                if (!reader.Read()) return IngestResult.Unauthorized;
+                if (!reader.Read()) return new IngestAttempt(IngestResult.Unauthorized);
                 if (reader.GetValue(0) is not byte[] stored || !CryptographicOperations.FixedTimeEquals(stored, hash))
-                    return IngestResult.Unauthorized;
+                    return new IngestAttempt(IngestResult.Unauthorized);
                 existingLastSeen = ParseOptionalUtc(reader, 1);
             }
-            if (!valid) return IngestResult.Invalid;
+            if (!valid) return new IngestAttempt(IngestResult.Invalid);
+
+            // Idempotency check against permanent per-device dedup ledger (unaffected by readings 100-row trim).
+            if (reading.MeasurementId is not null)
+            {
+                using var lookup = Command(
+                    connection,
+                    "SELECT payload FROM measurement_dedup WHERE device_id=$id AND measurement_id=$mid;",
+                    ("$id", reading.DeviceId),
+                    ("$mid", reading.MeasurementId));
+                lookup.Transaction = tx;
+                if (lookup.ExecuteScalar() is string existingJson)
+                {
+                    var existingReading = JsonSerializer.Deserialize<Reading>(existingJson)!;
+                    var dupLastSeen = MaxUtc(existingLastSeen, reading.ReceivedAtUtc);
+                    if (existingLastSeen is null || dupLastSeen > existingLastSeen.Value)
+                    {
+                        using var touch = Command(connection, "UPDATE devices SET last_seen_utc=$seen WHERE id=$id AND active=1;",
+                            ("$seen", dupLastSeen.ToString("O")), ("$id", reading.DeviceId));
+                        touch.Transaction = tx;
+                        touch.ExecuteNonQuery();
+                    }
+                    tx.Commit();
+                    return new IngestAttempt(IngestResult.Duplicate, existingReading);
+                }
+            }
+
             if (reading.SessionId is not null && !AppendSessionReading(connection, tx, reading))
-                return IngestResult.SessionConflict;
+                return new IngestAttempt(IngestResult.SessionConflict);
+
+            var serialized = JsonSerializer.Serialize(reading);
+            if (reading.MeasurementId is not null)
+            {
+                using var dedup = Command(
+                    connection,
+                    "INSERT INTO measurement_dedup(device_id,measurement_id,reading_id,payload,created_utc) VALUES($id,$mid,$rid,$payload,$created);",
+                    ("$id", reading.DeviceId),
+                    ("$mid", reading.MeasurementId),
+                    ("$rid", reading.Id.ToString("D")),
+                    ("$payload", serialized),
+                    ("$created", reading.ReceivedAtUtc.ToString("O")));
+                dedup.Transaction = tx;
+                dedup.ExecuteNonQuery();
+            }
+
             using (var insert = Command(connection, "INSERT INTO readings(device_id,payload) VALUES($id,$payload);",
-                ("$id", reading.DeviceId), ("$payload", JsonSerializer.Serialize(reading))))
+                ("$id", reading.DeviceId), ("$payload", serialized)))
             {
                 insert.Transaction = tx;
                 insert.ExecuteNonQuery();
@@ -280,7 +330,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             }
             tx.Commit();
             _events?.PublishReading(reading);
-            return IngestResult.Accepted;
+            return new IngestAttempt(IngestResult.Accepted, reading);
         }
     }
 
