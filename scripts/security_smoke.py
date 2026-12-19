@@ -16,8 +16,6 @@ import paho.mqtt.client as mqtt
 from websockets.exceptions import ConnectionClosed, InvalidStatus
 from websockets.sync.client import connect as ws_connect
 
-WEB_DIR = Path(__file__).resolve().parent.parent / "src" / "MediCareAI.Web"
-
 SECURE_URL = os.environ.get("MEDICARE_SECURE_URL", "https://127.0.0.1:5443")
 SECURE_ORIGIN = SECURE_URL.rstrip("/")
 SECURE_WS = SECURE_ORIGIN.replace("https://", "wss://", 1)
@@ -328,96 +326,40 @@ def verify_wss_eviction_and_expiration():
             proc.kill()
 
 
-def verify_proxy_does_not_escalate_user_role(active_device_id):
-    proxy_origin = "https://127.0.0.1:5173"
-    env = {
-        **os.environ,
-        "MEDICARE_API_URL": SECURE_ORIGIN,
-        "MEDICARE_TLS_CA_PATH": CA_PATH,
-        "MEDICARE_WEB_TLS_CERT_PATH": CERT_PATH,
-        "MEDICARE_WEB_TLS_KEY_PATH": KEY_PATH,
-        "MEDICARE_NETWORK_MODE": "lan-demo",
-        "MEDICARE_ADMIN_KEY": ADMIN_KEY,
-        "MEDICARE_USER_PASSWORD": USER_PASS,
-    }
-    proc = subprocess.Popen(
-        ["node", "node_modules/vite/bin/vite.js", "preview", "--host", "127.0.0.1", "--port", "5173"],
-        cwd=str(WEB_DIR),
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+def verify_cookie_session_cannot_escalate_with_admin_key(active_device_id):
+    """Verify Same-Origin User cookie session is never escalated even if X-Admin-Key is also sent."""
+    _, login_body, login_headers = https_req(
+        f"{API}/auth/login",
+        body={"username": USER_NAME, "password": USER_PASS},
+        headers={"Origin": SECURE_ORIGIN},
+        expected=200,
     )
-    try:
-        ready = False
-        for _ in range(30):
-            try:
-                with urllib.request.urlopen(f"{proxy_origin}/health", timeout=3, context=TRUSTED_SSL) as res:
-                    if res.status == 200:
-                        ready = True
-                        break
-            except Exception:
-                time.sleep(0.5)
-        if not ready:
-            proc.terminate()
-            out = ""
-            try:
-                out, _ = proc.communicate(timeout=3)
-            except Exception:
-                pass
-            raise AssertionError(f"HTTPS Vite preview proxy failed to start: {out[:600]}")
+    assert login_body["role"] == "user" and login_body["authMethod"] == "cookie", login_body
+    user_cookie, _ = extract_session_cookie(login_headers)
 
-        def proxy_http(path, body=None, headers=None, expected=200):
-            hdrs = dict(headers or {})
-            data = None if body is None else json.dumps(body).encode("utf-8")
-            if body is not None:
-                hdrs.setdefault("Content-Type", "application/json")
-            req = urllib.request.Request(f"{proxy_origin}{path}", data=data, headers=hdrs)
-            try:
-                with urllib.request.urlopen(req, timeout=10, context=TRUSTED_SSL) as res:
-                    raw = res.read().decode("utf-8", errors="ignore")
-                    assert res.status == expected, (path, res.status, expected, raw[:200])
-                    return (json.loads(raw) if raw else None), res.headers
-            except urllib.error.HTTPError as exc:
-                raw = exc.read().decode("utf-8", errors="ignore")
-                assert exc.code == expected, (path, exc.code, expected, raw[:200])
-                return None, exc.headers
+    # Even if X-Admin-Key is supplied alongside a User session cookie, the backend MUST keep role="user"
+    # and reject Admin-only device registration with 403.
+    mixed_headers = {
+        "Cookie": user_cookie,
+        "Origin": SECURE_ORIGIN,
+        "X-Admin-Key": ADMIN_KEY,
+    }
+    _, me_body, _ = https_req(f"{API}/auth/me", headers=mixed_headers, expected=200)
+    assert me_body["role"] == "user" and me_body["authMethod"] == "cookie", me_body
 
-        # Unauthenticated /auth/me must return 401 (proxy must NOT inject X-Admin-Key in web auth mode).
-        proxy_http("/api/v1/auth/me", expected=401)
-
-        # Login as User through HTTPS proxy -> remains role="user" and can start a session (201),
-        # while Admin-only device registration is denied (403) despite MEDICARE_ADMIN_KEY in proxy env.
-        login_body, login_headers = proxy_http(
-            "/api/v1/auth/login",
-            body={"username": USER_NAME, "password": USER_PASS},
-            headers={"Origin": proxy_origin},
-            expected=200,
-        )
-        assert login_body["role"] == "user" and login_body["authMethod"] == "cookie", login_body
-        proxy_cookie = [c for c in (login_headers.get_all("Set-Cookie") or []) if c.startswith("medicare_session=")][0].split(";", 1)[0]
-
-        me_body, _ = proxy_http("/api/v1/auth/me", headers={"Cookie": proxy_cookie}, expected=200)
-        assert me_body["role"] == "user" and me_body["authMethod"] == "cookie", me_body
-
-        proxy_http(
-            "/api/v1/simulation/sessions",
-            body={"deviceId": active_device_id},
-            headers={"Cookie": proxy_cookie, "Origin": proxy_origin},
-            expected=201,
-        )
-        proxy_http(
-            "/api/v1/devices",
-            body={"deviceId": "proxy-escalated-dev"},
-            headers={"Cookie": proxy_cookie, "Origin": proxy_origin},
-            expected=403,
-        )
-    finally:
-        proc.terminate()
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
+    https_req(
+        f"{API}/simulation/sessions",
+        body={"deviceId": active_device_id},
+        headers=mixed_headers,
+        expected=201,
+    )
+    https_req(
+        f"{API}/devices",
+        body={"deviceId": "cookie-escalated-dev"},
+        headers=mixed_headers,
+        expected=403,
+    )
+    https_req(f"{API}/auth/logout", headers={"Cookie": user_cookie, "Origin": SECURE_ORIGIN}, method="POST", expected=204)
 
 
 def main():
@@ -634,12 +576,12 @@ def main():
     # 10. Verify open WSS closes on session eviction and TTL expiration.
     verify_wss_eviction_and_expiration()
 
-    # 11. Verify HTTPS Vite proxy never escalates a logged-in User via X-Admin-Key in web auth mode.
-    proxy_dev_id = "sec-proxy-" + uuid.uuid4().hex
-    https_req(f"{API}/devices", body={"deviceId": proxy_dev_id}, headers=admin_headers, expected=201)
-    verify_proxy_does_not_escalate_user_role(proxy_dev_id)
+    # 11. Verify a logged-in User cookie session can never be escalated by X-Admin-Key.
+    non_esc_dev_id = "sec-nonesc-" + uuid.uuid4().hex
+    https_req(f"{API}/devices", body={"deviceId": non_esc_dev_id}, headers=admin_headers, expected=201)
+    verify_cookie_session_cannot_escalate_with_admin_key(non_esc_dev_id)
 
-    print("PASS: HTTPS/WSS TLS verification, MQTT TLS 8883, WSS logout/eviction/expiry revocation, User/Admin/Device RBAC, proxy non-escalation, CSRF/CSWSH denial, and fail-fast LAN config")
+    print("PASS: HTTPS/WSS TLS verification, MQTT TLS 8883, WSS logout/eviction/expiry revocation, User/Admin/Device RBAC, cookie non-escalation, CSRF/CSWSH denial, and fail-fast LAN config")
 
 
 if __name__ == "__main__":

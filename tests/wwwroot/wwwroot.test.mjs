@@ -59,6 +59,13 @@ test('static security: index.html is Arabic RTL, offline (no CDN), and CSP-safe 
   const signalrPath = path.join(WWWROOT, 'vendor', 'signalr.min.js');
   assert.equal(fs.existsSync(signalrPath), true);
   assert.ok(fs.statSync(signalrPath).size > 20_000);
+
+  const noticePath = path.join(WWWROOT, 'vendor', 'SIGNALR-NOTICE.md');
+  assert.equal(fs.existsSync(noticePath), true);
+  const notice = fs.readFileSync(noticePath, 'utf8');
+  assert.match(notice, /@microsoft\/signalr/);
+  assert.match(notice, /8\.0\.29/);
+  assert.match(notice, /MIT License/);
 });
 
 test('static security: wwwroot JS modules contain zero secret keys or admin header injection', () => {

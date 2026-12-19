@@ -41,6 +41,7 @@ export function mountApp(root, deps = {}) {
     authChecked: false,
     loginError: null,
     isLoggingIn: false,
+    isLoggingOut: false,
     loginUsername: '',
 
     realtimeStatus: 'disconnected',
@@ -91,6 +92,8 @@ export function mountApp(root, deps = {}) {
   let destroyed = false;
   let mountedShellMode = null;
   let lastSyncedComposerSessionId = null;
+  let lastRenderedThreadKey = null;
+  let logoutInFlight = null;
   const htmlCache = new WeakMap();
 
   function setHtmlIfChanged(el, html) {
@@ -311,6 +314,7 @@ export function mountApp(root, deps = {}) {
     resetSessionVoiceAndErrors();
     realtimeStarted = false;
     lastSyncedComposerSessionId = null;
+    lastRenderedThreadKey = null;
     state.auth = null;
     state.isSyncing = false;
     state.globalError = null;
@@ -394,6 +398,9 @@ export function mountApp(root, deps = {}) {
   }
 
   async function handleLogin(username, password) {
+    if (state.isLoggingOut || logoutInFlight) {
+      return;
+    }
     const trimmedUser = username.trim();
     if (!trimmedUser || !password) {
       state.loginError = 'يرجى إدخال اسم المستخدم وكلمة المرور.';
@@ -421,12 +428,26 @@ export function mountApp(root, deps = {}) {
   }
 
   async function handleLogout() {
+    if (logoutInFlight) return logoutInFlight;
+    state.isLoggingOut = true;
     invalidateAuthSession(null);
-    try {
-      await api.logout();
-    } catch {
-      // Local UI state is already invalidated even if logout request fails.
-    }
+    const opEpoch = authEpoch;
+    const run = (async () => {
+      try {
+        await api.logout();
+      } catch {
+        if (!destroyed && opEpoch === authEpoch) {
+          state.loginError =
+            'تم مسح الجلسة محليًا، لكن تعذر إبلاغ الخادم بإنهاء الجلسة بسبب انقطاع الشبكة. يرجى إعادة المحاولة عند استعادة الاتصال أو إغلاق المتصفح.';
+        }
+      } finally {
+        logoutInFlight = null;
+        state.isLoggingOut = false;
+        if (!destroyed) render();
+      }
+    })();
+    logoutInFlight = run;
+    return run;
   }
 
   async function handleRegisterDevice() {
@@ -971,7 +992,7 @@ export function mountApp(root, deps = {}) {
     `;
     setHtmlIfChanged(root.querySelector('#slot-login-alerts'), alertsHtml);
 
-    const disabled = state.isLoggingIn || !webAuthEnabled;
+    const disabled = state.isLoggingIn || state.isLoggingOut || !webAuthEnabled;
     const userInput = root.querySelector('#login-username');
     const passInput = root.querySelector('#login-password');
     const submitBtn = root.querySelector('#login-submit-btn');
@@ -979,7 +1000,11 @@ export function mountApp(root, deps = {}) {
     if (passInput) passInput.disabled = disabled;
     if (submitBtn) {
       submitBtn.disabled = disabled;
-      submitBtn.textContent = state.isLoggingIn ? 'جارٍ التحقق...' : 'تسجيل الدخول';
+      submitBtn.textContent = state.isLoggingOut
+        ? 'جارٍ إنهاء الجلسة السابقة...'
+        : state.isLoggingIn
+          ? 'جارٍ التحقق...'
+          : 'تسجيل الدخول';
     }
   }
 
@@ -1632,7 +1657,14 @@ export function mountApp(root, deps = {}) {
               `;
             })
             .join('');
-    setHtmlIfChanged(root.querySelector('#slot-chat-thread'), threadHtml);
+    const threadEl = root.querySelector('#slot-chat-thread');
+    setHtmlIfChanged(threadEl, threadHtml);
+    const lastMsg = messages.length > 0 ? messages[messages.length - 1] : null;
+    const threadKey = `${sid ?? ''}:${messages.length}:${lastMsg?.id ?? ''}`;
+    if (threadEl && threadKey !== lastRenderedThreadKey) {
+      lastRenderedThreadKey = threadKey;
+      threadEl.scrollTop = threadEl.scrollHeight;
+    }
 
     // Update persistent composer in-place without destroying focus, caret, or unsaved text.
     const textarea = root.querySelector('#assistant-message-input');
@@ -1647,7 +1679,8 @@ export function mountApp(root, deps = {}) {
       if (textarea.placeholder !== nextPlaceholder) {
         textarea.placeholder = nextPlaceholder;
       }
-      textarea.disabled = !sess || isSending;
+      textarea.disabled = !sess;
+      textarea.readOnly = isSending;
       if (lastSyncedComposerSessionId !== sid) {
         textarea.value = draft;
         lastSyncedComposerSessionId = sid;
@@ -1676,6 +1709,7 @@ export function mountApp(root, deps = {}) {
     if (mountedShellMode === targetMode) return;
     mountedShellMode = targetMode;
     lastSyncedComposerSessionId = null;
+    lastRenderedThreadKey = null;
 
     let mainSkeleton = '';
     if (targetMode === 'loading') {

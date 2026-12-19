@@ -93,15 +93,19 @@ FAKE_SPEECH_INIT_SCRIPT = """
     ) {
       const rule = window.__deferRule;
       window.__deferRule = null;
-      return new Promise((resolve) => {
-        window.__deferredFetches.push(() =>
+      return new Promise((resolve, reject) => {
+        window.__deferredFetches.push(() => {
+          if (rule.rejectNetwork) {
+            reject(new TypeError('Failed to fetch'));
+            return;
+          }
           resolve(
             new Response(JSON.stringify(rule.body), {
               status: rule.status,
               headers: { 'Content-Type': 'application/json' },
             }),
-          ),
-        );
+          );
+        });
       });
     }
     return origFetch(input, init);
@@ -257,10 +261,11 @@ def main() -> int:
         """)
         page.fill("#new-device-id", "leaked-dev-99")
         page.locator("#register-device-form button[type='submit']").click()
-        page.wait_for_function("window.__deferredFetches.length === 1", timeout=5000)
+        page.wait_for_function("() => window.__deferredFetches.length === 1", timeout=5000)
 
         page.locator("[data-action='logout']").click()
         page.locator("#login-form").wait_for(state="visible", timeout=10000)
+        page.wait_for_function("() => !document.getElementById('login-submit-btn')?.disabled", timeout=10000)
 
         # Login as User (operator), then release the late 201 admin response containing a secret key
         page.fill("#login-username", args.user_name)
@@ -385,9 +390,36 @@ def main() -> int:
         page.locator("[data-action='cancel-stt']").wait_for(state="visible", timeout=5000)
         page.locator("[data-action='cancel-stt']").click()
 
+        # Send additional turns so chat thread overflows max-height (390px), then verify latest emergency
+        # reply auto-scrolls into view WITHOUT stealing focus from #assistant-message-input (R04).
+        for follow_up in ("هل نسبة الأكسجين مستقرة؟", "ما دلالة معدل النبض الحالي؟"):
+            page.fill("#assistant-message-input", follow_up)
+            page.locator("#chat-form button[type='submit']").click()
+            page.wait_for_function("() => document.getElementById('assistant-message-input')?.value === ''", timeout=10000)
+
+        page.locator("#assistant-message-input").focus()
         page.fill("#assistant-message-input", "أشعر بألم شديد في الصدر وضيق تنفس")
-        page.locator("#chat-form button[type='submit']").click()
-        page.get_by_text("طوارئ").first.wait_for(state="visible", timeout=10000)
+        page.locator("#assistant-message-input").focus()
+        page.evaluate("document.getElementById('chat-form').requestSubmit()")
+        page.locator(".chat-bubble-emergency").first.wait_for(state="visible", timeout=10000)
+        scroll_check = page.evaluate("""
+          () => {
+            const thread = document.getElementById('slot-chat-thread');
+            const em = thread?.querySelector('.chat-bubble-emergency:last-of-type');
+            const threadRect = thread?.getBoundingClientRect();
+            const emRect = em?.getBoundingClientRect();
+            return {
+              focusedId: document.activeElement?.id || null,
+              scrollTop: thread?.scrollTop ?? 0,
+              scrollHeight: thread?.scrollHeight ?? 0,
+              clientHeight: thread?.clientHeight ?? 0,
+              emVisibleInThread: Boolean(threadRect && emRect && emRect.bottom <= threadRect.bottom + 4 && emRect.top >= threadRect.top - 4),
+            };
+          }
+        """)
+        assert scroll_check["focusedId"] == "assistant-message-input", f"Chat scroll/reply stole focus: {scroll_check}"
+        assert scroll_check["scrollHeight"] > scroll_check["clientHeight"], f"Expected overflowing chat thread: {scroll_check}"
+        assert scroll_check["emVisibleInThread"] is True, f"Latest emergency reply not scrolled into view: {scroll_check}"
 
         if shot_dir:
             page.screenshot(path=str(shot_dir / "02-dashboard-desktop.png"), full_page=True)
@@ -446,10 +478,11 @@ def main() -> int:
         )
         page.fill("#assistant-message-input", "رسالة قبل الخروج مباشرة")
         page.locator("#chat-form button[type='submit']").click()
-        page.wait_for_function("window.__deferredFetches.length === 1", timeout=5000)
+        page.wait_for_function("() => window.__deferredFetches.length === 1", timeout=5000)
 
         page.locator("[data-action='logout']").click()
         page.locator("#login-form").wait_for(state="visible", timeout=10000)
+        page.wait_for_function("() => !document.getElementById('login-submit-btn')?.disabled", timeout=10000)
 
         # Login as admin, then release the late chat reply from prior user
         page.fill("#login-username", args.admin_user)
@@ -462,12 +495,37 @@ def main() -> int:
         assert "رد متأخر من مستخدم سابق لا يجوز ظهوره" not in page.content(), "Late chat reply leaked after logout/switch!"
         assert page.evaluate("window.__fakeUtterances.length") == utterances_before, "Late chat reply triggered TTS after logout!"
 
-        # Finish active session cleanly before testing 401 expiry
+        # Finish active session cleanly before testing logout-overlap/network-failure and 401 expiry
         if page.locator("[data-action='finish-session']").count() > 0:
             page.locator("[data-action='finish-session']").click()
             page.locator("[data-action='start-session']").wait_for(state="visible", timeout=10000)
 
-        # 10. Auth expiry (401) mid-session clears sensitive state & returns to login gate (R03-FIX-01)
+        # 10. Logout overlap guard + network failure message (R04)
+        page.evaluate("""
+          window.__deferRule = {
+            method: 'POST',
+            urlPart: '/api/v1/auth/logout',
+            rejectNetwork: true,
+          };
+        """)
+        page.locator("[data-action='logout']").click()
+        page.locator("#login-form").wait_for(state="visible", timeout=10000)
+        page.wait_for_function("() => window.__deferredFetches.length === 1", timeout=5000)
+        assert page.locator("#login-submit-btn").is_disabled() is True, "Login must be blocked while logout is in-flight"
+        assert "جارٍ إنهاء الجلسة السابقة" in page.locator("#login-submit-btn").inner_text()
+
+        # Release the network failure on logout -> clear Arabic warning appears and login re-enables
+        page.evaluate("window.__deferredFetches.shift()()")
+        page.wait_for_function("() => !document.getElementById('login-submit-btn')?.disabled", timeout=5000)
+        assert "تعذر إبلاغ الخادم بإنهاء الجلسة" in page.content(), "Expected Arabic warning when logout fails due to network"
+
+        # Log back in as admin to test 401 auth expiry
+        page.fill("#login-username", args.admin_user)
+        page.fill("#login-password", args.admin_password)
+        page.locator("#login-form button[type='submit']").click()
+        page.locator("#register-device-form").wait_for(state="visible", timeout=10000)
+
+        # 11. Auth expiry (401) mid-session clears sensitive state & returns to login gate (R03-FIX-01)
         def expired_401_route(route):
             route.fulfill(status=401, content_type="application/json", body='{"error":"Session expired"}')
 

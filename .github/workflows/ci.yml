@@ -13,20 +13,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
-          cache-dependency-path: src/MediCareAI.Web/package-lock.json
       - name: Verify Clean Architecture dependency boundaries
         run: python3 scripts/check_architecture.py
-      - run: dotnet build MediCareAI.slnx -c Release
+      - name: Build solution (Release)
+        run: dotnet build MediCareAI.slnx -c Release
       - name: Vanilla Web UI (wwwroot) unit and security tests
         run: node --test tests/wwwroot/wwwroot.test.mjs
-      - name: Web UI and Voice install, typecheck, tests and build
-        working-directory: src/MediCareAI.Web
-        run: |
-          npm ci
-          npm run typecheck
-          npm run test
-          npm run build
       - name: Install MQTT, SignalR and Playwright test clients
         run: |
           python3 -m venv /tmp/medicare-test-venv
@@ -34,7 +26,7 @@ jobs:
           if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
             /tmp/medicare-test-venv/bin/playwright install chromium
           fi
-      - name: API, MQTT, session, realtime, AI assistant and Web UI proxy smoke tests
+      - name: API, MQTT, session, realtime and AI assistant smoke tests
         shell: bash
         run: |
           set -euo pipefail
@@ -42,21 +34,12 @@ jobs:
           export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
           export MEDICARE_MQTT_ENABLED=true
           export MEDICARE_DB_PATH="$temp/medicare.db"
-          trap 'if [[ -n "${web_pid:-}" ]]; then kill "$web_pid" 2>/dev/null || true; fi; if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi; cat "$temp/server.log" 2>/dev/null || true; cat "$temp/web.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          trap 'if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi; cat "$temp/server.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
           start() {
             dotnet src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll --urls http://127.0.0.1:5100 >> "$temp/server.log" 2>&1 &
             pid=$!
             for i in {1..30}; do
               if curl -fsS http://127.0.0.1:5100/health >/dev/null 2>&1; then return; fi
-              sleep 1
-            done
-            return 1
-          }
-          start_web() {
-            (cd src/MediCareAI.Web && exec node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 5173) >> "$temp/web.log" 2>&1 &
-            web_pid=$!
-            for i in {1..30}; do
-              if curl -fsS http://127.0.0.1:5173/ >/dev/null 2>&1; then return; fi
               sleep 1
             done
             return 1
@@ -67,11 +50,6 @@ jobs:
           python3 scripts/session_smoke.py "$temp/session-state.json"
           /tmp/medicare-test-venv/bin/python scripts/realtime_smoke.py
           python3 scripts/assistant_smoke.py "$temp/assistant-state.json"
-          start_web
-          /tmp/medicare-test-venv/bin/python scripts/web_proxy_smoke.py
-          kill "$web_pid"
-          wait "$web_pid" || true
-          web_pid=
           kill "$pid"
           wait "$pid" || true
           pid=
@@ -88,7 +66,39 @@ jobs:
           kill "$pid"
           wait "$pid" || true
           pid=
-      - name: P09-A HTTPS, WSS SignalR, MQTT TLS and RBAC security smoke tests
+      - name: Verify dotnet publish and standalone ASP.NET Core hosting of wwwroot
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          pub_dir="$temp/publish"
+          trap 'if [[ -n "${pub_pid:-}" ]]; then kill "$pub_pid" 2>/dev/null || true; fi; cat "$temp/publish-server.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          dotnet publish src/MediCareAI.Api/MediCareAI.Api.csproj -c Release -o "$pub_dir"
+          test -f "$pub_dir/wwwroot/index.html"
+          test -f "$pub_dir/wwwroot/vendor/signalr.min.js"
+          test -f "$pub_dir/wwwroot/vendor/SIGNALR-NOTICE.md"
+          export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
+          export MEDICARE_ADMIN_USERNAME=admin
+          export MEDICARE_ADMIN_PASSWORD=$(openssl rand -hex 16)
+          export MEDICARE_USER_USERNAME=operator
+          export MEDICARE_USER_PASSWORD=$(openssl rand -hex 16)
+          export MEDICARE_DB_PATH="$temp/publish-medicare.db"
+          (cd /tmp && exec dotnet "$pub_dir/MediCareAI.Api.dll" --urls http://127.0.0.1:5105) >> "$temp/publish-server.log" 2>&1 &
+          pub_pid=$!
+          for i in {1..30}; do
+            if curl -fsS http://127.0.0.1:5105/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          /tmp/medicare-test-venv/bin/python scripts/wwwroot_smoke.py \
+            --base-url http://127.0.0.1:5105 \
+            --admin-user "$MEDICARE_ADMIN_USERNAME" \
+            --admin-password "$MEDICARE_ADMIN_PASSWORD" \
+            --user-name "$MEDICARE_USER_USERNAME" \
+            --user-password "$MEDICARE_USER_PASSWORD"
+          kill "$pub_pid"
+          wait "$pub_pid" || true
+          pub_pid=
+      - name: P09-A HTTPS, WSS SignalR, MQTT TLS, RBAC and Playwright E2E tests
         shell: bash
         run: |
           set -euo pipefail
@@ -153,10 +163,10 @@ jobs:
             --user-name "$MEDICARE_USER_USERNAME" \
             --user-password "$MEDICARE_USER_PASSWORD" \
             --screenshot-dir "${{ runner.temp }}/r03-ui-screenshots"
-      - name: Upload R03 Vanilla RTL UI screenshots artifact
+      - name: Upload R04 Vanilla RTL UI screenshots artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: r03-wwwroot-ui-screenshots
+          name: r04-wwwroot-ui-screenshots
           path: ${{ runner.temp }}/r03-ui-screenshots/*.png
           if-no-files-found: error

@@ -168,11 +168,13 @@ def main() -> int:
     assert headers.get("x-content-type-options", "").lower() == "nosniff", "Missing X-Content-Type-Options"
     assert headers.get("x-frame-options", "").upper() == "DENY", "Missing X-Frame-Options"
 
-    # 2. Local SignalR + CSS + ES Modules (200 & zero secrets)
-    for asset in ["/vendor/signalr.min.js", "/css/app.css", *JS_MODULES]:
+    # 2. Local SignalR + license notice + CSS + ES Modules (200 & zero secrets)
+    for asset in ["/vendor/signalr.min.js", "/vendor/SIGNALR-NOTICE.md", "/css/app.css", *JS_MODULES]:
         st, _, body = request_raw(anon_opener, "GET", f"{base}{asset}")
         assert st == 200, f"GET {asset} returned {st}"
         assert len(body) > 50, f"Asset {asset} unexpectedly empty"
+        if asset == "/vendor/SIGNALR-NOTICE.md":
+            assert "8.0.29" in body and "MIT" in body, "SIGNALR-NOTICE.md missing version or MIT license"
         if asset.startswith("/js/"):
             for secret in FORBIDDEN_ASSET_SUBSTRINGS:
                 assert secret.lower() not in body.lower(), f"Asset {asset} leaked forbidden token {secret}"
