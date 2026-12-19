@@ -15,8 +15,11 @@ public sealed record IngestReadingOutcome(
     Reading? Reading = null,
     Dictionary<string, string[]>? ValidationErrors = null);
 
-public sealed class TelemetryUseCases(ISimulationStore store)
+public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOnlineWindow = null)
 {
+    private readonly TimeSpan _deviceOnlineWindow = deviceOnlineWindow ?? DeviceConnectionRule.DefaultOnlineWindow;
+
+    public TimeSpan DeviceOnlineWindow => _deviceOnlineWindow;
     public RegisterDeviceOutcome RegisterDevice(string? deviceId)
     {
         if (!DeviceIdRule.IsValid(deviceId))
@@ -29,9 +32,34 @@ public sealed class TelemetryUseCases(ISimulationStore store)
         return new RegisterDeviceOutcome(true, false, deviceId, key);
     }
 
-    public IReadOnlyList<DeviceInfo> ListDevices() => store.Devices();
+    public IReadOnlyList<DeviceInfo> ListDevices()
+    {
+        var now = DateTimeOffset.UtcNow;
+        return store.Devices()
+            .Select(d => d with
+            {
+                ConnectionStatus = DeviceConnectionRule.Evaluate(d.Active, d.LastSeenUtc, now, _deviceOnlineWindow)
+            })
+            .ToArray();
+    }
 
     public bool RevokeDevice(string deviceId) => store.Revoke(deviceId);
+
+    public DeviceActiveSessionSync? RecordHeartbeat(string? deviceId, string? deviceKey)
+    {
+        if (!DeviceIdRule.IsValid(deviceId) || string.IsNullOrEmpty(deviceKey))
+            return null;
+
+        return store.RecordHeartbeat(deviceId!, KeyHash(deviceKey), DateTimeOffset.UtcNow, _deviceOnlineWindow);
+    }
+
+    public DeviceActiveSessionSync? GetDeviceActiveSession(string? deviceId, string? deviceKey)
+    {
+        if (!DeviceIdRule.IsValid(deviceId) || string.IsNullOrEmpty(deviceKey))
+            return null;
+
+        return store.GetDeviceActiveSession(deviceId!, KeyHash(deviceKey), DateTimeOffset.UtcNow, _deviceOnlineWindow);
+    }
 
     public IngestReadingOutcome IngestReading(ReadingInput input, string? deviceKey)
     {

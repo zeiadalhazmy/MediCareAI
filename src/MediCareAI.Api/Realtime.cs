@@ -134,6 +134,7 @@ public sealed class RealtimeBroadcaster(
     IHubContext<SimulationHub> hub,
     AppAuthService auth,
     SignalRSessionRegistry registry,
+    TelemetryUseCases telemetry,
     ILogger<RealtimeBroadcaster> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -172,11 +173,34 @@ public sealed class RealtimeBroadcaster(
 
     private async Task RunSessionSweepAsync(PeriodicTimer timer, CancellationToken stoppingToken)
     {
+        var knownOnlineDevices = new HashSet<string>(StringComparer.Ordinal);
         try
         {
             while (await timer.WaitForNextTickAsync(stoppingToken))
             {
                 auth.PurgeExpiredSessions();
+                try
+                {
+                    foreach (var device in telemetry.ListDevices())
+                    {
+                        if (device.Active && device.ConnectionStatus == DeviceConnectionStatus.Online)
+                        {
+                            knownOnlineDevices.Add(device.DeviceId);
+                        }
+                        else if (knownOnlineDevices.Remove(device.DeviceId) && device.Active)
+                        {
+                            bus.PublishDevice(device);
+                        }
+                        else if (!device.Active)
+                        {
+                            knownOnlineDevices.Remove(device.DeviceId);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Failed to evaluate device connectivity transitions.");
+                }
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

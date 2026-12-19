@@ -401,9 +401,11 @@ textarea:focus-visible,
 
 .device-select-btn {
   flex: 1;
+  min-width: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   border: none;
   background: transparent;
@@ -411,6 +413,25 @@ textarea:focus-visible,
   text-align: right;
   font-family: inherit;
   cursor: pointer;
+}
+
+.device-select-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.device-last-seen {
+  font-size: 0.74rem;
+  color: var(--muted);
+}
+
+.device-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
 }
 
 .device-id,

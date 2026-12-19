@@ -77,6 +77,8 @@ public interface ISimulationStore
     bool Authenticate(string id, byte[] hash);
     bool Exists(string id);
     bool Revoke(string id);
+    DeviceActiveSessionSync? RecordHeartbeat(string deviceId, byte[] hash, DateTimeOffset seenAtUtc, TimeSpan onlineWindow);
+    DeviceActiveSessionSync? GetDeviceActiveSession(string deviceId, byte[] hash, DateTimeOffset nowUtc, TimeSpan onlineWindow);
     IngestResult TryIngest(Reading reading, byte[] hash, bool valid);
     IReadOnlyList<Reading> Readings(string id, int limit);
 

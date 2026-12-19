@@ -186,7 +186,13 @@ def main():
         reg_a = http_req(f"{API}/devices", {"deviceId": dev_a}, ADMIN, expected=201)
         key_a = {"X-Device-Key": reg_a["deviceKey"]}
         evt, payload = client.next_event()
-        assert evt == "DeviceChanged" and payload == {"deviceId": dev_a, "active": True}, (evt, payload)
+        assert (
+            evt == "DeviceChanged"
+            and payload["deviceId"] == dev_a
+            and payload["active"] is True
+            and payload.get("connectionStatus") == "never_seen"
+            and payload.get("lastSeenUtc") is None
+        ), (evt, payload)
 
         # Duplicate registration must not emit an event.
         http_req(f"{API}/devices", {"deviceId": dev_a}, ADMIN, expected=409)
@@ -260,7 +266,10 @@ def main():
         e2 = client.next_event()
         by_name = dict([e1, e2])
         assert set(by_name.keys()) == {"DeviceChanged", "SessionChanged"}, (e1, e2)
-        assert by_name["DeviceChanged"] == {"deviceId": dev_a, "active": False}
+        assert by_name["DeviceChanged"]["deviceId"] == dev_a
+        assert by_name["DeviceChanged"]["active"] is False
+        assert by_name["DeviceChanged"].get("connectionStatus") == "offline"
+        assert by_name["DeviceChanged"].get("lastSeenUtc") is not None
         assert by_name["SessionChanged"]["id"] == s2["id"]
         assert by_name["SessionChanged"]["deviceId"] == dev_a
         assert by_name["SessionChanged"]["status"] == "cancelled"

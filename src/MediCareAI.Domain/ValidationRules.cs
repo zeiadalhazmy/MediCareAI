@@ -8,6 +8,24 @@ public static class DeviceIdRule
         id is not null && Regex.IsMatch(id, @"\A[A-Za-z0-9_-]{1,64}\z");
 }
 
+public static class DeviceConnectionRule
+{
+    public static readonly TimeSpan DefaultOnlineWindow = TimeSpan.FromSeconds(60);
+
+    public static string Evaluate(
+        bool active,
+        DateTimeOffset? lastSeenUtc,
+        DateTimeOffset nowUtc,
+        TimeSpan onlineWindow)
+    {
+        if (lastSeenUtc is null) return DeviceConnectionStatus.NeverSeen;
+        if (!active) return DeviceConnectionStatus.Offline;
+        return (nowUtc - lastSeenUtc.Value) <= onlineWindow
+            ? DeviceConnectionStatus.Online
+            : DeviceConnectionStatus.Offline;
+    }
+}
+
 public static class ReadingValidation
 {
     public static Dictionary<string, string[]> Validate(ReadingInput input)

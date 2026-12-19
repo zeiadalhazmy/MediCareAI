@@ -66,6 +66,18 @@ export function formatRealtimeStatus(status) {
   }
 }
 
+export function formatDeviceConnectionStatus(status) {
+  switch (status) {
+    case 'online':
+      return 'متصل الآن';
+    case 'offline':
+      return 'غير متصل';
+    case 'never_seen':
+    default:
+      return 'لم يتصل بعد';
+  }
+}
+
 export function formatReliability(reliability) {
   switch (reliability) {
     case 'none':

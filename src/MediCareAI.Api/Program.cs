@@ -34,8 +34,11 @@ builder.WebHost.ConfigureKestrel(o =>
     }
 });
 
+var deviceOnlineSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_DEVICE_ONLINE_SECONDS") ?? 60, 5, 3600);
+var deviceOnlineWindow = TimeSpan.FromSeconds(deviceOnlineSeconds);
+
 var realtime = new RealtimeEventBus();
-ISimulationStore store = new SqliteSimulationStore(dbPath, realtime);
+ISimulationStore store = new SqliteSimulationStore(dbPath, realtime, deviceOnlineWindow);
 var aiProviderName = builder.Configuration["MEDICARE_AI_PROVIDER"];
 IAiProvider aiProvider = string.IsNullOrWhiteSpace(aiProviderName) || string.Equals(aiProviderName.Trim(), "Fake", StringComparison.OrdinalIgnoreCase)
     ? new FakeAiProvider()
@@ -50,7 +53,7 @@ builder.Services.AddSingleton(realtime);
 builder.Services.AddSingleton<IRealtimeEventBus>(realtime);
 builder.Services.AddSingleton(store);
 builder.Services.AddSingleton(aiProvider);
-builder.Services.AddSingleton(new TelemetryUseCases(store));
+builder.Services.AddSingleton(new TelemetryUseCases(store, deviceOnlineWindow));
 builder.Services.AddSingleton(new AssistantUseCases(
     store,
     aiProvider,
@@ -131,7 +134,8 @@ app.MapGet("/health", () => Results.Ok(new
     status = "ready",
     mode = "simulation",
     version = "0.9.0",
-    networkMode = security.NetworkMode
+    networkMode = security.NetworkMode,
+    serverTimeUtc = DateTimeOffset.UtcNow
 }));
 
 var api = app.MapGroup("/api/v1");
@@ -147,6 +151,10 @@ api.MapGet("/capabilities", () => Results.Ok(new
     mqttMode = !security.MqttEnabled ? "disabled" : security.MqttTlsEnabled ? "tls-simulation-ingress" : "local-simulation-ingress",
     persistence = true,
     deviceAuthentication = true,
+    deviceSessionSync = true,
+    deviceHeartbeat = true,
+    deviceOnlineWindowSeconds = deviceOnlineSeconds,
+    serverTimeUtc = DateTimeOffset.UtcNow,
     examSessions = true,
     realtime = true,
     ai = aiProvider.IsAvailable,
@@ -220,6 +228,18 @@ operatorGroup.MapGet("/devices", (TelemetryUseCases telemetry) => Results.Ok(tel
 
 adminOnlyGroup.MapPost("/devices/{deviceId}/revoke", (string deviceId, TelemetryUseCases telemetry) =>
     telemetry.RevokeDevice(deviceId) ? Results.NoContent() : Results.NotFound());
+
+api.MapGet("/simulation/devices/{deviceId}/session", (HttpContext context, string deviceId, TelemetryUseCases telemetry) =>
+{
+    var sync = telemetry.GetDeviceActiveSession(deviceId, Header(context, "X-Device-Key"));
+    return sync is null ? Results.Unauthorized() : Results.Ok(sync);
+});
+
+api.MapPost("/simulation/devices/{deviceId}/heartbeat", (HttpContext context, string deviceId, TelemetryUseCases telemetry) =>
+{
+    var sync = telemetry.RecordHeartbeat(deviceId, Header(context, "X-Device-Key"));
+    return sync is null ? Results.Unauthorized() : Results.Ok(sync);
+});
 
 api.MapPost("/simulation/readings", (HttpContext context, ReadingInput input, TelemetryUseCases telemetry) =>
 {

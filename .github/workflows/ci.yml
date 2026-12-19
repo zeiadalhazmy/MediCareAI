@@ -55,10 +55,26 @@ jobs:
           kill "$pid"
           wait "$pid" || true
           pid=
+          export MEDICARE_DEVICE_ONLINE_SECONDS=5
           start
           pwsh -NoProfile -File scripts/smoke.ps1 -StateFile "$temp/state.json" -VerifyRestart
           python3 scripts/session_smoke.py "$temp/session-state.json" --restart
           python3 scripts/assistant_smoke.py "$temp/assistant-state.json" --restart
+          python3 scripts/device_sync_smoke.py \
+            --phase run \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/device-sync-state.json" \
+            --offline-wait-seconds 6
+          kill "$pid"
+          wait "$pid" || true
+          pid=
+          start
+          python3 scripts/device_sync_smoke.py \
+            --phase restart \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/device-sync-state.json"
           kill "$pid"
           wait "$pid" || true
           pid=
@@ -203,6 +219,7 @@ jobs:
           export MEDICARE_MQTT_ENABLED=true
           export MEDICARE_MQTT_TLS_ENABLED=true
           export MEDICARE_MQTT_TLS_PORT=8883
+          export MEDICARE_DEVICE_ONLINE_SECONDS=5
           export MEDICARE_DB_PATH="$temp/secure-medicare.db"
           export MEDICARE_API_DLL="src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll"
           export MEDICARE_SECURE_URL="https://127.0.0.1:5443"
