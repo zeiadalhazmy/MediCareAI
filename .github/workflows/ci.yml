@@ -46,7 +46,7 @@ jobs:
             return 1
           }
           start_web() {
-            npm --prefix src/MediCareAI.Web run preview >> "$temp/web.log" 2>&1 &
+            (cd src/MediCareAI.Web && exec node node_modules/vite/bin/vite.js preview --host 127.0.0.1 --port 5173) >> "$temp/web.log" 2>&1 &
             web_pid=$!
             for i in {1..30}; do
               if curl -fsS http://127.0.0.1:5173/ >/dev/null 2>&1; then return; fi

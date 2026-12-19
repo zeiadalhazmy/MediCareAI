@@ -72,7 +72,7 @@ export function isAllowedHostHeader(
   headers: IncomingHttpHeaders,
   port: number = DEFAULT_PROXY_PORT,
 ): boolean {
-  const host = singleHeader(headers.host);
+  const host = singleHeader(headers.host) ?? singleHeader(headers[':authority']);
   if (!host) return false;
   return host.toLowerCase() === `${DEFAULT_PROXY_HOST}:${port}`;
 }

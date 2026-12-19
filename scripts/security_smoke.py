@@ -358,7 +358,14 @@ def verify_proxy_does_not_escalate_user_role(active_device_id):
                         break
             except Exception:
                 time.sleep(0.5)
-        assert ready, "HTTPS Vite preview proxy failed to start against HTTPS backend"
+        if not ready:
+            proc.terminate()
+            out = ""
+            try:
+                out, _ = proc.communicate(timeout=3)
+            except Exception:
+                pass
+            raise AssertionError(f"HTTPS Vite preview proxy failed to start: {out[:600]}")
 
         def proxy_http(path, body=None, headers=None, expected=200):
             hdrs = dict(headers or {})
