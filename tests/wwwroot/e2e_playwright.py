@@ -129,6 +129,16 @@ def find_browser_executable() -> str | None:
     return None
 
 
+def wait_until(page, predicate, timeout_sec: float = 10.0, message: str = "Condition timed out") -> None:
+    """CSP-safe polling helper (avoids Playwright wait_for_function eval under strict script-src 'self')."""
+    deadline = time.time() + timeout_sec
+    while time.time() < deadline:
+        if predicate():
+            return
+        page.wait_for_timeout(30)
+    raise AssertionError(message)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright E2E parity test for wwwroot")
     parser.add_argument("--base-url", required=True)
@@ -261,11 +271,21 @@ def main() -> int:
         """)
         page.fill("#new-device-id", "leaked-dev-99")
         page.locator("#register-device-form button[type='submit']").click()
-        page.wait_for_function("() => window.__deferredFetches.length === 1", timeout=5000)
+        wait_until(
+            page,
+            lambda: page.evaluate("() => window.__deferredFetches.length === 1"),
+            5.0,
+            "Expected deferred in-flight request",
+        )
 
         page.locator("[data-action='logout']").click()
         page.locator("#login-form").wait_for(state="visible", timeout=10000)
-        page.wait_for_function("() => !document.getElementById('login-submit-btn')?.disabled", timeout=10000)
+        wait_until(
+            page,
+            lambda: page.evaluate("() => !document.getElementById('login-submit-btn')?.disabled"),
+            10.0,
+            "Expected login button to re-enable after logout",
+        )
 
         # Login as User (operator), then release the late 201 admin response containing a secret key
         page.fill("#login-username", args.user_name)
@@ -395,7 +415,12 @@ def main() -> int:
         for follow_up in ("هل نسبة الأكسجين مستقرة؟", "ما دلالة معدل النبض الحالي؟"):
             page.fill("#assistant-message-input", follow_up)
             page.locator("#chat-form button[type='submit']").click()
-            page.wait_for_function("() => document.getElementById('assistant-message-input')?.value === ''", timeout=10000)
+            wait_until(
+                page,
+                lambda: page.evaluate("() => document.getElementById('assistant-message-input')?.value === ''"),
+                10.0,
+                "Expected chat input to clear after sending follow-up",
+            )
 
         page.locator("#assistant-message-input").focus()
         page.fill("#assistant-message-input", "أشعر بألم شديد في الصدر وضيق تنفس")
@@ -478,11 +503,21 @@ def main() -> int:
         )
         page.fill("#assistant-message-input", "رسالة قبل الخروج مباشرة")
         page.locator("#chat-form button[type='submit']").click()
-        page.wait_for_function("() => window.__deferredFetches.length === 1", timeout=5000)
+        wait_until(
+            page,
+            lambda: page.evaluate("() => window.__deferredFetches.length === 1"),
+            5.0,
+            "Expected deferred in-flight request",
+        )
 
         page.locator("[data-action='logout']").click()
         page.locator("#login-form").wait_for(state="visible", timeout=10000)
-        page.wait_for_function("() => !document.getElementById('login-submit-btn')?.disabled", timeout=10000)
+        wait_until(
+            page,
+            lambda: page.evaluate("() => !document.getElementById('login-submit-btn')?.disabled"),
+            10.0,
+            "Expected login button to re-enable after logout",
+        )
 
         # Login as admin, then release the late chat reply from prior user
         page.fill("#login-username", args.admin_user)
@@ -510,13 +545,23 @@ def main() -> int:
         """)
         page.locator("[data-action='logout']").click()
         page.locator("#login-form").wait_for(state="visible", timeout=10000)
-        page.wait_for_function("() => window.__deferredFetches.length === 1", timeout=5000)
+        wait_until(
+            page,
+            lambda: page.evaluate("() => window.__deferredFetches.length === 1"),
+            5.0,
+            "Expected deferred POST /api/v1/auth/logout",
+        )
         assert page.locator("#login-submit-btn").is_disabled() is True, "Login must be blocked while logout is in-flight"
         assert "جارٍ إنهاء الجلسة السابقة" in page.locator("#login-submit-btn").inner_text()
 
         # Release the network failure on logout -> clear Arabic warning appears and login re-enables
         page.evaluate("window.__deferredFetches.shift()()")
-        page.wait_for_function("() => !document.getElementById('login-submit-btn')?.disabled", timeout=5000)
+        wait_until(
+            page,
+            lambda: page.evaluate("() => !document.getElementById('login-submit-btn')?.disabled"),
+            5.0,
+            "Expected login button to re-enable after failed logout",
+        )
         assert "تعذر إبلاغ الخادم بإنهاء الجلسة" in page.content(), "Expected Arabic warning when logout fails due to network"
 
         # Log back in as admin to test 401 auth expiry

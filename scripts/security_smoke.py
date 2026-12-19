@@ -90,7 +90,7 @@ def login(username, password):
 
 
 def assert_ws_rejected(path, origin=None, headers=None, expected_status=401):
-    kwargs = {"ssl": TRUSTED_SSL, "open_timeout": 5}
+    kwargs = {"ssl": TRUSTED_SSL, "open_timeout": 15}
     if origin is not None:
         kwargs["origin"] = origin
     if headers:
