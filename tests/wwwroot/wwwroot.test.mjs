@@ -24,7 +24,10 @@ import {
   applySessionReading,
   countPersistedUserTurns,
   createTransientEmergencyMessages,
+  evaluateDeviceConnectionStatus,
   getCombinedSessionMessages,
+  mergeDeviceLists,
+  refreshDeviceConnectivity,
   toPersistedChatMessage,
   upsertDevice,
   upsertSession,
@@ -331,6 +334,58 @@ test('state: isolates readings per device and excludes non-persisted emergency t
     { id: 's2', startedAtUtc: '2026-12-19T10:00:00Z' },
   );
   assert.equal(sessions[0].id, 's2');
+
+  // Monotonic lastSeenUtc guard + automatic offline window transition (P09-B1-FIX-01)
+  const tNew = '2026-12-19T12:00:10.000Z';
+  const tOld = '2026-12-19T12:00:02.000Z';
+  const nowInside = Date.parse('2026-12-19T12:00:13.000Z');
+  const nowExpired = Date.parse('2026-12-19T12:00:20.000Z');
+  const winMs = 5000;
+
+  let list = upsertDevice(
+    [],
+    { deviceId: 'sim-hb', active: true, lastSeenUtc: tNew, connectionStatus: 'online' },
+    nowInside,
+    winMs,
+  );
+  // Stale REST / SignalR payload with older or null lastSeenUtc must NOT regress lastSeenUtc
+  list = upsertDevice(
+    list,
+    { deviceId: 'sim-hb', active: true, lastSeenUtc: tOld, connectionStatus: 'offline' },
+    nowInside,
+    winMs,
+  );
+  assert.equal(list[0].lastSeenUtc, tNew);
+  assert.equal(list[0].connectionStatus, 'online');
+
+  list = mergeDeviceLists(
+    list,
+    [{ deviceId: 'sim-hb', active: true, lastSeenUtc: null, connectionStatus: 'never_seen' }],
+    nowInside,
+    winMs,
+  );
+  assert.equal(list[0].lastSeenUtc, tNew);
+  assert.equal(list[0].connectionStatus, 'online');
+
+  // Automatic transition to offline once onlineWindow elapses (active remains true)
+  const beforeExpiry = refreshDeviceConnectivity(list, nowInside, winMs);
+  assert.equal(beforeExpiry.changed, false);
+  const afterExpiry = refreshDeviceConnectivity(list, nowExpired, winMs);
+  assert.equal(afterExpiry.changed, true);
+  assert.equal(afterExpiry.devices[0].active, true);
+  assert.equal(afterExpiry.devices[0].connectionStatus, 'offline');
+  assert.equal(afterExpiry.devices[0].lastSeenUtc, tNew);
+
+  // Revocation marks offline while preserving newer lastSeenUtc
+  const revoked = upsertDevice(
+    list,
+    { deviceId: 'sim-hb', active: false, lastSeenUtc: tOld, connectionStatus: 'offline' },
+    nowInside,
+    winMs,
+  );
+  assert.equal(revoked[0].active, false);
+  assert.equal(revoked[0].lastSeenUtc, tNew);
+  assert.equal(evaluateDeviceConnectionStatus(revoked[0], nowInside, winMs), 'offline');
 });
 
 test('voice: Arabic PTT, half-duplex anti-overlap, permission errors, and stale callback isolation', () => {

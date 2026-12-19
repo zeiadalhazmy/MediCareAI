@@ -15,6 +15,8 @@ Verifies:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+from datetime import datetime
 import json
 import time
 import urllib.error
@@ -137,6 +139,30 @@ def phase_run(base_url: str, admin_key: str, state_file: Path, check_offline_wai
     assert devices[dev_b]["active"] is False
     assert devices[dev_b]["lastSeenUtc"] is not None
     assert devices[dev_b]["connectionStatus"] == "offline"
+
+    # 9b. Concurrent heartbeat + reading requests must keep lastSeenUtc strictly non-decreasing
+    def _send_concurrent(idx: int) -> None:
+        if idx % 2 == 0:
+            http_req(base_url, "POST", f"/api/v1/simulation/devices/{dev_a}/heartbeat", headers={"X-Device-Key": key_a}, expected=200)
+        else:
+            http_req(
+                base_url,
+                "POST",
+                "/api/v1/simulation/readings",
+                {"deviceId": dev_a, "temperatureC": 36.7, "heartRateBpm": 72, "spo2Percent": 98, "objectDetected": True},
+                headers={"X-Device-Key": key_a},
+                expected=200,
+            )
+
+    prev_seen = datetime.fromisoformat(hb_a2["lastSeenUtc"])
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+        futs = [pool.submit(_send_concurrent, i) for i in range(10)]
+        for f in futs:
+            f.result()
+
+    after_concurrent = http_req(base_url, "GET", f"/api/v1/simulation/devices/{dev_a}/session", headers={"X-Device-Key": key_a}, expected=200)
+    curr_seen = datetime.fromisoformat(after_concurrent["lastSeenUtc"])
+    assert curr_seen >= prev_seen, f"lastSeenUtc regressed under concurrency: {prev_seen} -> {curr_seen}"
 
     # 10. Optional live offline-window expiration test (proves active=True can become offline without revoke)
     if check_offline_wait > 0:

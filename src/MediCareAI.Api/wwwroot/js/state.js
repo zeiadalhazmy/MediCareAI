@@ -1,13 +1,118 @@
+export const DEFAULT_DEVICE_ONLINE_WINDOW_MS = 60 * 1000;
+
 export function sortDevices(list) {
   return [...list].sort((a, b) => a.deviceId.localeCompare(b.deviceId));
 }
 
-export function upsertDevice(list, device) {
-  const exists = list.some((d) => d.deviceId === device.deviceId);
-  const next = exists
-    ? list.map((d) => (d.deviceId === device.deviceId ? device : d))
-    : [...list, device];
+export function evaluateDeviceConnectionStatus(
+  device,
+  nowMs = Date.now(),
+  onlineWindowMs = DEFAULT_DEVICE_ONLINE_WINDOW_MS,
+) {
+  if (!device?.lastSeenUtc) return 'never_seen';
+  if (!device.active) return 'offline';
+  const seenMs = Date.parse(device.lastSeenUtc);
+  if (Number.isNaN(seenMs)) return device.connectionStatus ?? 'offline';
+  return nowMs - seenMs <= onlineWindowMs ? 'online' : 'offline';
+}
+
+/**
+ * Monotonically merges an incoming DeviceInfo with existing client state so
+ * late REST responses or out-of-order SignalR frames can never regress lastSeenUtc.
+ */
+export function mergeDevice(
+  existing,
+  incoming,
+  nowMs = Date.now(),
+  onlineWindowMs = DEFAULT_DEVICE_ONLINE_WINDOW_MS,
+) {
+  if (!existing) {
+    return {
+      ...incoming,
+      lastSeenUtc: incoming.lastSeenUtc ?? null,
+      connectionStatus:
+        incoming.connectionStatus ??
+        evaluateDeviceConnectionStatus(incoming, nowMs, onlineWindowMs),
+    };
+  }
+
+  const existingMs = existing.lastSeenUtc ? Date.parse(existing.lastSeenUtc) : Number.NaN;
+  const incomingMs = incoming.lastSeenUtc ? Date.parse(incoming.lastSeenUtc) : Number.NaN;
+  const existingIsNewer =
+    !Number.isNaN(existingMs) && (Number.isNaN(incomingMs) || existingMs > incomingMs);
+
+  const effectiveLastSeenUtc = existingIsNewer
+    ? existing.lastSeenUtc
+    : (incoming.lastSeenUtc ?? null);
+
+  let connectionStatus;
+  if (!incoming.active) {
+    connectionStatus = effectiveLastSeenUtc ? 'offline' : 'never_seen';
+  } else if (existingIsNewer) {
+    connectionStatus = evaluateDeviceConnectionStatus(
+      { ...incoming, lastSeenUtc: effectiveLastSeenUtc },
+      nowMs,
+      onlineWindowMs,
+    );
+  } else {
+    connectionStatus =
+      incoming.connectionStatus ??
+      evaluateDeviceConnectionStatus(
+        { ...incoming, lastSeenUtc: effectiveLastSeenUtc },
+        nowMs,
+        onlineWindowMs,
+      );
+  }
+
+  return {
+    ...incoming,
+    lastSeenUtc: effectiveLastSeenUtc,
+    connectionStatus,
+  };
+}
+
+export function upsertDevice(
+  list,
+  device,
+  nowMs = Date.now(),
+  onlineWindowMs = DEFAULT_DEVICE_ONLINE_WINDOW_MS,
+) {
+  const existing = list.find((d) => d.deviceId === device.deviceId) ?? null;
+  const merged = mergeDevice(existing, device, nowMs, onlineWindowMs);
+  const next = existing
+    ? list.map((d) => (d.deviceId === device.deviceId ? merged : d))
+    : [...list, merged];
   return sortDevices(next);
+}
+
+export function mergeDeviceLists(
+  existingList,
+  incomingList,
+  nowMs = Date.now(),
+  onlineWindowMs = DEFAULT_DEVICE_ONLINE_WINDOW_MS,
+) {
+  const byId = new Map(existingList.map((d) => [d.deviceId, d]));
+  const merged = incomingList.map((inc) =>
+    mergeDevice(byId.get(inc.deviceId) ?? null, inc, nowMs, onlineWindowMs),
+  );
+  return sortDevices(merged);
+}
+
+export function refreshDeviceConnectivity(
+  list,
+  nowMs = Date.now(),
+  onlineWindowMs = DEFAULT_DEVICE_ONLINE_WINDOW_MS,
+) {
+  let changed = false;
+  const devices = list.map((device) => {
+    const nextStatus = evaluateDeviceConnectionStatus(device, nowMs, onlineWindowMs);
+    if (nextStatus !== device.connectionStatus) {
+      changed = true;
+      return { ...device, connectionStatus: nextStatus };
+    }
+    return device;
+  });
+  return { changed, devices };
 }
 
 export function upsertSession(list, session) {

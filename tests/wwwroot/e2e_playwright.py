@@ -217,8 +217,12 @@ def main() -> int:
             assert len(device_key) >= 12, "Expected non-empty one-time device key"
             page.locator("[data-action='dismiss-device-key']").click()
 
-        # Verify P09-B1 separation: newly registered device shows 'تسجيل مفعّل' + 'لم يتصل بعد',
-        # then switches live to 'متصل الآن' when device sends a heartbeat (via SignalR DeviceChanged).
+        # Verify P09-B1 / P09-B1-FIX-01:
+        # 1) Newly registered device shows 'تسجيل مفعّل' + 'لم يتصل بعد'.
+        # 2) Heartbeat switches live to 'متصل الآن' (SignalR DeviceChanged).
+        # 3) Without any manual resync/reload, device automatically transitions to 'غير متصل'
+        #    after deviceOnlineWindowSeconds while preserving focus/caret/text on #new-device-id.
+        # 4) A new heartbeat automatically restores 'متصل الآن' without manual resync or focus loss.
         if device_key:
             sim_item = page.locator(f".device-item:has([data-device-id='{args.device_id}'])")
             assert "تسجيل مفعّل" in sim_item.inner_text()
@@ -230,6 +234,64 @@ def main() -> int:
             )
             assert hb_resp.status == 200, f"Heartbeat failed: {hb_resp.status}"
             sim_item.get_by_text("متصل الآن").wait_for(state="visible", timeout=10000)
+
+            caps = context.request.get(f"{base_url}/api/v1/capabilities").json()
+            online_window_sec = int(caps.get("deviceOnlineWindowSeconds") or 60)
+            if online_window_sec <= 10:
+                hb_input = page.locator("#new-device-id")
+                hb_input.click()
+                hb_input.fill("keep-focus-hb")
+                page.evaluate("""
+                  const el = document.getElementById('new-device-id');
+                  window.__savedHbInput = el;
+                  el.focus();
+                  el.setSelectionRange(4, 4);
+                """)
+                # Wait for automatic online -> offline transition WITHOUT manual resync/reload
+                sim_item.get_by_text("غير متصل").wait_for(
+                    state="visible", timeout=(online_window_sec + 8) * 1000
+                )
+                assert "تسجيل مفعّل" in sim_item.inner_text(), "Registration validity must stay active when offline"
+                hb_focus_offline = page.evaluate("""
+                  () => {
+                    const el = document.getElementById('new-device-id');
+                    return {
+                      sameNode: el === window.__savedHbInput,
+                      focused: document.activeElement === el,
+                      value: el.value,
+                      start: el.selectionStart,
+                      end: el.selectionEnd,
+                    };
+                  }
+                """)
+                assert hb_focus_offline["sameNode"] is True, f"Input node rebuilt on auto-offline: {hb_focus_offline}"
+                assert hb_focus_offline["focused"] is True, f"Input lost focus on auto-offline: {hb_focus_offline}"
+                assert hb_focus_offline["value"] == "keep-focus-hb", f"Input value changed: {hb_focus_offline}"
+                assert hb_focus_offline["start"] == 4 and hb_focus_offline["end"] == 4, f"Caret moved: {hb_focus_offline}"
+
+                # New heartbeat automatically transitions offline -> online without manual resync or focus loss
+                hb_resp2 = context.request.post(
+                    f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                    headers={"X-Device-Key": device_key},
+                )
+                assert hb_resp2.status == 200, f"Second heartbeat failed: {hb_resp2.status}"
+                sim_item.get_by_text("متصل الآن").wait_for(state="visible", timeout=10000)
+                hb_focus_online = page.evaluate("""
+                  () => {
+                    const el = document.getElementById('new-device-id');
+                    return {
+                      sameNode: el === window.__savedHbInput,
+                      focused: document.activeElement === el,
+                      value: el.value,
+                      start: el.selectionStart,
+                      end: el.selectionEnd,
+                    };
+                  }
+                """)
+                assert hb_focus_online["sameNode"] is True and hb_focus_online["focused"] is True
+                assert hb_focus_online["value"] == "keep-focus-hb"
+                assert hb_focus_online["start"] == 4 and hb_focus_online["end"] == 4
+                hb_input.fill("")
 
         # Verify Admin #new-device-id keeps focus, caret, and text during live SignalR ReadingReceived
         if device_key:

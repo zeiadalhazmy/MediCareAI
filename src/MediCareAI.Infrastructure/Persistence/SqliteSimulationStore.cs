@@ -173,6 +173,9 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         return reader.Read() ? ReadSession(reader) : null;
     }
 
+    private static DateTimeOffset MaxUtc(DateTimeOffset? existing, DateTimeOffset candidate) =>
+        existing is not null && existing.Value > candidate ? existing.Value : candidate;
+
     public DeviceActiveSessionSync? RecordHeartbeat(
         string deviceId,
         byte[] hash,
@@ -183,24 +186,31 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         {
             using var connection = Open();
             using var tx = connection.BeginTransaction();
-            using (var auth = Command(connection, "SELECT key_hash FROM devices WHERE id=$id AND active=1;", ("$id", deviceId)))
+            DateTimeOffset? existingLastSeen;
+            using (var auth = Command(connection, "SELECT key_hash,last_seen_utc FROM devices WHERE id=$id AND active=1;", ("$id", deviceId)))
             {
                 auth.Transaction = tx;
-                if (auth.ExecuteScalar() is not byte[] stored || !CryptographicOperations.FixedTimeEquals(stored, hash))
+                using var reader = auth.ExecuteReader();
+                if (!reader.Read()) return null;
+                if (reader.GetValue(0) is not byte[] stored || !CryptographicOperations.FixedTimeEquals(stored, hash))
                     return null;
+                existingLastSeen = ParseOptionalUtc(reader, 1);
             }
-            using (var update = Command(connection, "UPDATE devices SET last_seen_utc=$seen WHERE id=$id AND active=1;",
-                ("$seen", seenAtUtc.ToString("O")), ("$id", deviceId)))
+            var effectiveLastSeen = MaxUtc(existingLastSeen, seenAtUtc);
+            if (existingLastSeen is null || effectiveLastSeen > existingLastSeen.Value)
             {
+                using var update = Command(connection, "UPDATE devices SET last_seen_utc=$seen WHERE id=$id AND active=1;",
+                    ("$seen", effectiveLastSeen.ToString("O")), ("$id", deviceId));
                 update.Transaction = tx;
                 update.ExecuteNonQuery();
             }
             var activeSession = FindActiveSessionForDevice(connection, tx, deviceId);
             tx.Commit();
 
-            var status = DeviceConnectionRule.Evaluate(true, seenAtUtc, seenAtUtc, onlineWindow);
-            _events?.PublishDevice(new DeviceInfo(deviceId, true, seenAtUtc, status));
-            return new DeviceActiveSessionSync(deviceId, true, seenAtUtc, status, seenAtUtc, activeSession);
+            var nowForEval = effectiveLastSeen > seenAtUtc ? effectiveLastSeen : seenAtUtc;
+            var status = DeviceConnectionRule.Evaluate(true, effectiveLastSeen, nowForEval, onlineWindow);
+            _events?.PublishDevice(new DeviceInfo(deviceId, true, effectiveLastSeen, status));
+            return new DeviceActiveSessionSync(deviceId, true, effectiveLastSeen, status, seenAtUtc, activeSession);
         }
     }
 
@@ -233,11 +243,15 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         {
             using var connection = Open();
             using var tx = connection.BeginTransaction();
-            using (var auth = Command(connection, "SELECT key_hash FROM devices WHERE id=$id AND active=1;", ("$id", reading.DeviceId)))
+            DateTimeOffset? existingLastSeen;
+            using (var auth = Command(connection, "SELECT key_hash,last_seen_utc FROM devices WHERE id=$id AND active=1;", ("$id", reading.DeviceId)))
             {
                 auth.Transaction = tx;
-                if (auth.ExecuteScalar() is not byte[] stored || !CryptographicOperations.FixedTimeEquals(stored, hash))
+                using var reader = auth.ExecuteReader();
+                if (!reader.Read()) return IngestResult.Unauthorized;
+                if (reader.GetValue(0) is not byte[] stored || !CryptographicOperations.FixedTimeEquals(stored, hash))
                     return IngestResult.Unauthorized;
+                existingLastSeen = ParseOptionalUtc(reader, 1);
             }
             if (!valid) return IngestResult.Invalid;
             if (reading.SessionId is not null && !AppendSessionReading(connection, tx, reading))
@@ -256,9 +270,11 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 trim.Transaction = tx;
                 trim.ExecuteNonQuery();
             }
-            using (var touch = Command(connection, "UPDATE devices SET last_seen_utc=$seen WHERE id=$id AND active=1;",
-                ("$seen", reading.ReceivedAtUtc.ToString("O")), ("$id", reading.DeviceId)))
+            var effectiveLastSeen = MaxUtc(existingLastSeen, reading.ReceivedAtUtc);
+            if (existingLastSeen is null || effectiveLastSeen > existingLastSeen.Value)
             {
+                using var touch = Command(connection, "UPDATE devices SET last_seen_utc=$seen WHERE id=$id AND active=1;",
+                    ("$seen", effectiveLastSeen.ToString("O")), ("$id", reading.DeviceId));
                 touch.Transaction = tx;
                 touch.ExecuteNonQuery();
             }

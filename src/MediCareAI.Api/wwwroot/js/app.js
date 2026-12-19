@@ -18,8 +18,10 @@ import {
   applySessionReading,
   countPersistedUserTurns,
   createTransientEmergencyMessages,
+  DEFAULT_DEVICE_ONLINE_WINDOW_MS,
   getCombinedSessionMessages,
-  sortDevices,
+  mergeDeviceLists,
+  refreshDeviceConnectivity,
   toPersistedChatMessage,
   upsertDevice,
   upsertSession,
@@ -95,7 +97,44 @@ export function mountApp(root, deps = {}) {
   let lastSyncedComposerSessionId = null;
   let lastRenderedThreadKey = null;
   let logoutInFlight = null;
+  let connectivityTimerId = null;
   const htmlCache = new WeakMap();
+
+  function deviceOnlineWindowMs() {
+    const seconds = Number(state.capabilities?.deviceOnlineWindowSeconds);
+    return Number.isFinite(seconds) && seconds > 0
+      ? seconds * 1000
+      : DEFAULT_DEVICE_ONLINE_WINDOW_MS;
+  }
+
+  function stopConnectivityTimer() {
+    if (connectivityTimerId !== null) {
+      clearInterval(connectivityTimerId);
+      connectivityTimerId = null;
+    }
+  }
+
+  function startConnectivityTimer() {
+    if (connectivityTimerId !== null || destroyed || !state.auth) return;
+    connectivityTimerId = setInterval(() => {
+      if (destroyed || !state.auth) {
+        stopConnectivityTimer();
+        return;
+      }
+      const { changed, devices } = refreshDeviceConnectivity(
+        state.devices,
+        Date.now(),
+        deviceOnlineWindowMs(),
+      );
+      if (changed) {
+        state.devices = devices;
+        if (mountedShellMode && mountedShellMode.startsWith('dashboard:')) {
+          updateDevicesPanel();
+          setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
+        }
+      }
+    }, 1000);
+  }
 
   function setHtmlIfChanged(el, html) {
     if (!el) return;
@@ -265,7 +304,7 @@ export function mountApp(root, deps = {}) {
       },
       onDeviceChanged: (device) => {
         if (destroyed || hubEpoch !== authEpoch) return;
-        state.devices = upsertDevice(state.devices, device);
+        state.devices = upsertDevice(state.devices, device, Date.now(), deviceOnlineWindowMs());
         if (!state.selectedDeviceId && device.active) {
           state.selectedDeviceId = device.deviceId;
           void loadDeviceContext(device.deviceId, hubEpoch);
@@ -295,11 +334,16 @@ export function mountApp(root, deps = {}) {
         if (destroyed || hubEpoch !== authEpoch) return;
         const matchedDev = state.devices.find((d) => d.deviceId === reading.deviceId);
         if (matchedDev && matchedDev.active) {
-          state.devices = upsertDevice(state.devices, {
-            ...matchedDev,
-            lastSeenUtc: reading.receivedAtUtc,
-            connectionStatus: 'online',
-          });
+          state.devices = upsertDevice(
+            state.devices,
+            {
+              ...matchedDev,
+              lastSeenUtc: reading.receivedAtUtc,
+              connectionStatus: 'online',
+            },
+            Date.now(),
+            deviceOnlineWindowMs(),
+          );
         }
         if (reading.deviceId !== state.selectedDeviceId) {
           render();
@@ -322,6 +366,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function clearSignedInState() {
+    stopConnectivityTimer();
     resetSessionVoiceAndErrors();
     realtimeStarted = false;
     lastSyncedComposerSessionId = null;
@@ -381,9 +426,15 @@ export function mountApp(root, deps = {}) {
         return;
       }
 
-      const deviceList = sortDevices(await api.listDevices());
+      const deviceList = await api.listDevices();
       if (destroyed || opEpoch !== authEpoch) return;
-      state.devices = deviceList;
+      state.devices = mergeDeviceLists(
+        state.devices,
+        deviceList,
+        Date.now(),
+        deviceOnlineWindowMs(),
+      );
+      startConnectivityTimer();
 
       const validCurrent =
         state.selectedDeviceId && deviceList.some((d) => d.deviceId === state.selectedDeviceId);
@@ -482,12 +533,17 @@ export function mountApp(root, deps = {}) {
       state.newDeviceId = '';
       const deviceInput = root.querySelector('#new-device-id');
       if (deviceInput) deviceInput.value = '';
-      state.devices = upsertDevice(state.devices, {
-        deviceId: created.deviceId,
-        active: true,
-        lastSeenUtc: null,
-        connectionStatus: 'never_seen',
-      });
+      state.devices = upsertDevice(
+        state.devices,
+        {
+          deviceId: created.deviceId,
+          active: true,
+          lastSeenUtc: null,
+          connectionStatus: 'never_seen',
+        },
+        Date.now(),
+        deviceOnlineWindowMs(),
+      );
       state.selectedDeviceId = created.deviceId;
       await loadDeviceContext(created.deviceId, opEpoch);
     } catch (err) {
@@ -1994,6 +2050,7 @@ export function mountApp(root, deps = {}) {
   return {
     destroy() {
       destroyed = true;
+      stopConnectivityTimer();
       voice.dispose();
       void realtime.stop();
       root.removeEventListener('click', handleClick);
