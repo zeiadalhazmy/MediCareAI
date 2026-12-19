@@ -289,6 +289,8 @@ def main() -> int:
             page.locator("[data-action='finish-session']").wait_for(state="visible", timeout=10000)
 
         if device_key:
+            active_session_id = page.locator("[data-action='select-session']").first.get_attribute("data-session-id")
+            assert active_session_id, "Expected active session id in history panel"
             chat_input = page.locator("#assistant-message-input")
             chat_input.click()
             chat_input.fill("نص تجريبي أثناء البث اللحظي")
@@ -303,6 +305,7 @@ def main() -> int:
                 headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
                 data=json.dumps({
                     "deviceId": args.device_id,
+                    "sessionId": active_session_id,
                     "temperatureC": 37.4,
                     "heartRateBpm": 84,
                     "spo2Percent": 98,
