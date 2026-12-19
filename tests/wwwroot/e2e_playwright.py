@@ -217,6 +217,20 @@ def main() -> int:
             assert len(device_key) >= 12, "Expected non-empty one-time device key"
             page.locator("[data-action='dismiss-device-key']").click()
 
+        # Verify P09-B1 separation: newly registered device shows 'تسجيل مفعّل' + 'لم يتصل بعد',
+        # then switches live to 'متصل الآن' when device sends a heartbeat (via SignalR DeviceChanged).
+        if device_key:
+            sim_item = page.locator(f".device-item:has([data-device-id='{args.device_id}'])")
+            assert "تسجيل مفعّل" in sim_item.inner_text()
+            assert "لم يتصل بعد" in sim_item.inner_text()
+
+            hb_resp = context.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            )
+            assert hb_resp.status == 200, f"Heartbeat failed: {hb_resp.status}"
+            sim_item.get_by_text("متصل الآن").wait_for(state="visible", timeout=10000)
+
         # Verify Admin #new-device-id keeps focus, caret, and text during live SignalR ReadingReceived
         if device_key:
             page.locator("[data-action='history-view'][data-view='device']").click()

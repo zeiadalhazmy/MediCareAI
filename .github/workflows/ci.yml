@@ -35,6 +35,7 @@ jobs:
           temp=$(mktemp -d)
           export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
           export MEDICARE_MQTT_ENABLED=true
+          export MEDICARE_DEVICE_ONLINE_SECONDS=5
           export MEDICARE_DB_PATH="$temp/medicare.db"
           trap 'if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi; cat "$temp/server.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
           start() {
@@ -52,6 +53,12 @@ jobs:
           python3 scripts/session_smoke.py "$temp/session-state.json"
           /tmp/medicare-test-venv/bin/python scripts/realtime_smoke.py
           python3 scripts/assistant_smoke.py "$temp/assistant-state.json"
+          python3 scripts/device_sync_smoke.py \
+            --phase run \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/device-sync-state.json" \
+            --offline-wait-seconds 6
           kill "$pid"
           wait "$pid" || true
           pid=
@@ -59,6 +66,11 @@ jobs:
           pwsh -NoProfile -File scripts/smoke.ps1 -StateFile "$temp/state.json" -VerifyRestart
           python3 scripts/session_smoke.py "$temp/session-state.json" --restart
           python3 scripts/assistant_smoke.py "$temp/assistant-state.json" --restart
+          python3 scripts/device_sync_smoke.py \
+            --phase restart \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/device-sync-state.json"
           kill "$pid"
           wait "$pid" || true
           pid=

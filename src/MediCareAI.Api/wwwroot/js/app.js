@@ -1,6 +1,7 @@
 import { ApiError, createApiClient } from './api.js';
 import {
   escapeHtml,
+  formatDeviceConnectionStatus,
   formatFieldName,
   formatMetricValue,
   formatObjectDetected,
@@ -291,7 +292,17 @@ export function mountApp(root, deps = {}) {
         }
       },
       onReadingReceived: (reading) => {
-        if (destroyed || hubEpoch !== authEpoch || reading.deviceId !== state.selectedDeviceId) {
+        if (destroyed || hubEpoch !== authEpoch) return;
+        const matchedDev = state.devices.find((d) => d.deviceId === reading.deviceId);
+        if (matchedDev && matchedDev.active) {
+          state.devices = upsertDevice(state.devices, {
+            ...matchedDev,
+            lastSeenUtc: reading.receivedAtUtc,
+            connectionStatus: 'online',
+          });
+        }
+        if (reading.deviceId !== state.selectedDeviceId) {
+          render();
           return;
         }
         state.deviceReadingsHistory = applyDeviceReading(
@@ -471,7 +482,12 @@ export function mountApp(root, deps = {}) {
       state.newDeviceId = '';
       const deviceInput = root.querySelector('#new-device-id');
       if (deviceInput) deviceInput.value = '';
-      state.devices = upsertDevice(state.devices, { deviceId: created.deviceId, active: true });
+      state.devices = upsertDevice(state.devices, {
+        deviceId: created.deviceId,
+        active: true,
+        lastSeenUtc: null,
+        connectionStatus: 'never_seen',
+      });
       state.selectedDeviceId = created.deviceId;
       await loadDeviceContext(created.deviceId, opEpoch);
     } catch (err) {
@@ -497,7 +513,9 @@ export function mountApp(root, deps = {}) {
       if (destroyed || opEpoch !== authEpoch) return;
       state.confirmRevokeId = null;
       state.devices = state.devices.map((d) =>
-        d.deviceId === deviceId ? { ...d, active: false } : d,
+        d.deviceId === deviceId
+          ? { ...d, active: false, connectionStatus: d.lastSeenUtc ? 'offline' : 'never_seen' }
+          : d,
       );
       if (state.selectedDeviceId === deviceId) {
         await loadDeviceContext(deviceId, opEpoch);
@@ -1015,7 +1033,7 @@ export function mountApp(root, deps = {}) {
           <div>
             <h2 id="devices-heading">الأجهزة والاتصال</h2>
             <p class="muted-text">
-              ملاحظة: حالة «مفعّل» تعبّر عن صلاحية تسجيل الجهاز في الخادم فقط، ولا تعني اتصالًا فعليًا مباشرًا عبر الشبكة.
+              صلاحية تسجيل الجهاز مفصولة عن حالة اتصاله الفعلية (تُحدَّث عبر Heartbeat أو آخر قراءة مصادق عليها).
             </p>
           </div>
           <span class="pill pill-neutral" id="slot-devices-count"></span>
@@ -1098,6 +1116,13 @@ export function mountApp(root, deps = {}) {
                 const isSelected = device.deviceId === state.selectedDeviceId;
                 const isConfirming = state.confirmRevokeId === device.deviceId;
                 const escapedId = escapeHtml(device.deviceId);
+                const connStatus = device.connectionStatus ?? (device.lastSeenUtc ? 'offline' : 'never_seen');
+                const connPillCls =
+                  connStatus === 'online'
+                    ? 'pill-ok'
+                    : connStatus === 'offline'
+                      ? 'pill-warn'
+                      : 'pill-neutral';
                 return `
                   <li class="device-item ${isSelected ? 'device-item-selected' : ''}">
                     <button
@@ -1107,9 +1132,23 @@ export function mountApp(root, deps = {}) {
                       data-device-id="${escapedId}"
                       aria-pressed="${isSelected}"
                     >
-                      <span class="device-id" dir="ltr">${escapedId}</span>
-                      <span class="pill ${device.active ? 'pill-ok' : 'pill-neutral'}">
-                        ${device.active ? 'مفعّل (تسجيل صالح)' : 'ملغى'}
+                      <span class="device-select-main">
+                        <span class="device-id" dir="ltr">${escapedId}</span>
+                        <span class="device-last-seen">
+                          ${
+                            device.lastSeenUtc
+                              ? `آخر اتصال: ${escapeHtml(formatUtcTimestamp(device.lastSeenUtc))}`
+                              : 'لم يُسجَّل اتصال بعد'
+                          }
+                        </span>
+                      </span>
+                      <span class="device-badges">
+                        <span class="pill ${device.active ? 'pill-info' : 'pill-neutral'}">
+                          ${device.active ? 'تسجيل مفعّل' : 'تسجيل ملغى'}
+                        </span>
+                        <span class="pill ${connPillCls}">
+                          ${escapeHtml(formatDeviceConnectionStatus(connStatus))}
+                        </span>
                       </span>
                     </button>
                     ${
@@ -1183,7 +1222,11 @@ export function mountApp(root, deps = {}) {
             <p class="muted-text">
               ${
                 dev
-                  ? `الجهاز المحدد: ${escapeHtml(dev.deviceId)}`
+                  ? `الجهاز المحدد: ${escapeHtml(dev.deviceId)} • ${escapeHtml(
+                      formatDeviceConnectionStatus(
+                        dev.connectionStatus ?? (dev.lastSeenUtc ? 'offline' : 'never_seen'),
+                      ),
+                    )}${dev.lastSeenUtc ? ` (آخر اتصال: ${escapeHtml(formatUtcTimestamp(dev.lastSeenUtc))})` : ''}`
                   : 'اختر جهازًا مفعّلًا من لوحة الأجهزة لبدء جلسة فحص أو متابعة قياساته.'
               }
             </p>

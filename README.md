@@ -182,3 +182,15 @@ Automated Web UI & parity test commands:
 Web login endpoints (`POST /api/v1/auth/login`, `POST /api/v1/auth/logout`, `GET /api/v1/auth/me`) issue server-hashed random tokens in `HttpOnly; SameSite=Strict` (+ `Secure` on HTTPS) cookies with failed-login rate limiting and same-origin CSRF/CSWSH enforcement — never returning secrets to browser JavaScript or storing keys in `localStorage`. Active SignalR connections are bound to their auth session hash (`SignalRSessionRegistry`) and are immediately aborted and excluded from broadcasts upon logout, session expiration, or capacity eviction while other valid users remain connected. Never commit `.pem`, `.key`, or `.pfx` files to Git.
 
 Security regression test (HTTPS, WSS SignalR, MQTT TLS 8883, RBAC, cookie non-escalation, CSRF/CSWSH denial, logout revocation, fail-fast config): `python3 scripts/security_smoke.py` (automatically executed in GitHub Actions with an ephemeral OpenSSL CA).
+
+## Device Session Sync & Heartbeat (P09-B1)
+
+Allows an authenticated simulation device (using its existing `X-Device-Key` header only — never exposing other devices' sessions or accepting admin/user credentials) to report liveness and query its own active exam session:
+
+- `GET /api/v1/simulation/devices/{deviceId}/session` — returns `{ deviceId, active, lastSeenUtc, connectionStatus, serverTimeUtc, activeSession }` strictly for `{deviceId}` (`401` on missing/invalid/wrong-device/revoked `X-Device-Key`).
+- `POST /api/v1/simulation/devices/{deviceId}/heartbeat` — records `lastSeenUtc` in SQLite, broadcasts `DeviceChanged` over SignalR, and returns the same device-scoped sync payload (`401` if unauthorized or revoked).
+- **Registration vs Connectivity Separation:**
+  - `active` (`true`/`false`) strictly represents server-side registration validity.
+  - `connectionStatus` (`never_seen` / `online` / `offline`) and `lastSeenUtc` represent actual device contact (updated by heartbeat or accepted telemetry readings), evaluated against `MEDICARE_DEVICE_ONLINE_SECONDS` (default `60`, range `5–3600`).
+  - Existing SQLite databases (including R01) automatically receive the nullable `last_seen_utc` column via idempotent `ALTER TABLE` without data loss.
+- Regression & restart test: `python3 scripts/device_sync_smoke.py --phase run --admin-key <key> --state-file <path> --offline-wait-seconds 6`, then `--phase restart` after restart.

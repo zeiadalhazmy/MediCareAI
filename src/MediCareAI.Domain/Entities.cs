@@ -28,7 +28,26 @@ public enum AssistantStoreResult
     LimitReached
 }
 
-public sealed record DeviceInfo(string DeviceId, bool Active);
+public static class DeviceConnectionStatus
+{
+    public const string Online = "online";
+    public const string Offline = "offline";
+    public const string NeverSeen = "never_seen";
+}
+
+public sealed record DeviceInfo(
+    string DeviceId,
+    bool Active,
+    DateTimeOffset? LastSeenUtc = null,
+    string ConnectionStatus = DeviceConnectionStatus.NeverSeen);
+
+public sealed record DeviceActiveSessionSync(
+    string DeviceId,
+    bool Active,
+    DateTimeOffset? LastSeenUtc,
+    string ConnectionStatus,
+    DateTimeOffset ServerTimeUtc,
+    ExamSession? ActiveSession);
 
 public sealed record ReadingInput(
     string? DeviceId,

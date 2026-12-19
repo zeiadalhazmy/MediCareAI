@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { ApiError, createApiClient } from '../../src/MediCareAI.Api/wwwroot/js/api.js';
 import {
   escapeHtml,
+  formatDeviceConnectionStatus,
   formatFieldName,
   formatMetricValue,
   formatObjectDetected,
@@ -113,6 +114,9 @@ test('format: distinguishes numeric 0 from null and escapes HTML against XSS', (
   assert.equal(formatSessionStatus('completed'), 'مكتملة');
   assert.equal(formatSessionStatus('cancelled'), 'ملغاة');
   assert.equal(formatRealtimeStatus('connected'), 'متصل لحظيًا (SignalR)');
+  assert.equal(formatDeviceConnectionStatus('online'), 'متصل الآن');
+  assert.equal(formatDeviceConnectionStatus('offline'), 'غير متصل');
+  assert.equal(formatDeviceConnectionStatus('never_seen'), 'لم يتصل بعد');
   assert.equal(formatReliability('simulation_ok'), 'محاكاة مكتملة (غير معايرة طبيًا)');
   assert.equal(formatFieldName('spo2Percent'), 'تشبع الأكسجين');
   assert.equal(shortId('abcdef1234567890'), 'abcdef12…');
