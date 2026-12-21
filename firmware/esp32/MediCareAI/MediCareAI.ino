@@ -4,7 +4,11 @@
 #include <MAX30100_PulseOximeter.h>
 #include <math.h>
 
-// P11-01: local sensor acquisition. No network submission.
+// P11-02B: local acquisition plus optional provisioned LAN transport.
+#if __has_include("DeviceSecrets.h")
+#include "LanTransport.h"
+#define MEDICARE_LAN_ENABLED 1
+#endif
 namespace Pins {
 constexpr uint8_t I2cSda = 21;
 constexpr uint8_t I2cScl = 22;
@@ -107,6 +111,11 @@ void reportSensors(uint32_t now) {
   const bool surfaceCandidate = temperatureReady && isfinite(surface) &&
                                 surface >= 0.0 && surface <= 60.0;
 
+#ifdef MEDICARE_LAN_ENABLED
+  Lan::submit({millis(), surface, bpm, spo2, surfaceCandidate, pulseCandidate,
+               objectDetected});
+#endif
+
   // Diagnostic-only JSON. Not an API payload or a clinical assessment.
   Serial.print("{\"uptimeMs\":");
   Serial.print(now);
@@ -159,7 +168,12 @@ void setup() {
   objectChangedAt = millis();
   lastReportAt = millis();
 
+#ifdef MEDICARE_LAN_ENABLED
+  Serial.println("MediCareAI P11-02B LAN SENSOR TEST");
+  Lan::begin();
+#else
   Serial.println("MediCareAI P11-01 LOCAL SENSOR TEST");
+#endif
   Serial.println("Educational prototype; no clinical interpretation.");
 }
 
