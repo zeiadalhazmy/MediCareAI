@@ -58,7 +58,7 @@ inline bool heartbeat(String& session) {
   JsonDocument doc;
   const auto error = deserializeJson(doc, http.getString());
   http.end();
-  if (error || doc["deviceId"].as<String>() != DEVICE_ID || doc["active"] != true) {
+  if (error || doc["deviceId"].as<String>() != DEVICE_ID || !doc["active"].is<bool>() || !doc["active"].as<bool>()) {
     Serial.println("LAN heartbeat response invalid");
     return false;
   }
