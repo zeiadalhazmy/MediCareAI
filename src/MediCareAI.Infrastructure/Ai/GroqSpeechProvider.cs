@@ -1,5 +1,6 @@
 using System.Net.Http.Headers;
-using System.Net.Http.Json;
+using System.Text;
+using System.Text.Json;
 
 namespace MediCareAI.Infrastructure.Ai;
 
@@ -53,7 +54,7 @@ public sealed class GroqSpeechProvider : IDisposable
             timeout.CancelAfter(TimeSpan.FromSeconds(7));
             using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
             {
-                Content = JsonContent.Create(new { model = Model, voice = Voice, input, response_format = "wav" })
+                Content = new StringContent(JsonSerializer.Serialize(new { model = Model, voice = Voice, input, response_format = "wav" }), Encoding.UTF8, "application/json")
             };
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);

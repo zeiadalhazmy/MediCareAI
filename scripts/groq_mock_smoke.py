@@ -485,7 +485,7 @@ def main() -> int:
                 assert response.headers["Cache-Control"] == "no-store"
             assert mock_state.calls[-1]["payload"] == {
                 "model": "canopylabs/orpheus-arabic-saudi", "voice": "noura",
-                "input": "مرحبًا بك", "response_format": "wav"}
+                "input": "مرحبًا بك", "response_format": "wav"}, mock_state.calls[-1]["payload"]
             mock_state.set_mode("http_429")
             http_req(base, "POST", speech_path, {"text": "مرحبًا", "externalSpeechConsent": True}, admin_hdr, 429)
             mock_state.set_mode("malformed_json")
