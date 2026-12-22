@@ -615,12 +615,15 @@ def main() -> int:
         #     speech-clean TTS, auto-resume listening, and confirmed exam voice command
         page.set_viewport_size({"width": 1440, "height": 900})
         page.locator("#voice-assistant-card").wait_for(state="visible", timeout=10000)
-        # Ensure selected device is online and has an active session for voice conversation check
+
+        # Explicitly select args.device_id and send a fresh heartbeat so the selected device is online
+        dev_btn = page.locator(f"[data-action='select-device'][data-device-id='{args.device_id}']")
+        if dev_btn.count() > 0:
+            dev_btn.click()
         if page.locator("[data-action='start-session']").count() > 0:
             page.locator("[data-action='start-session']").click()
             page.locator("[data-action='finish-session']").wait_for(state="visible", timeout=10000)
 
-        # Send a fresh device heartbeat so selected device is definitely online before activating voice
         if device_key:
             hb_voice = context.request.post(
                 f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
@@ -629,6 +632,18 @@ def main() -> int:
             assert hb_voice.status == 200
             sim_item = page.locator(f".device-item:has([data-device-id='{args.device_id}'])")
             sim_item.get_by_text("متصل الآن").wait_for(state="visible", timeout=10000)
+
+        def finish_all_fake_tts_chunks():
+            page.evaluate("""
+              (() => {
+                for (let i = 0; i < 12; i++) {
+                  const u = window.__fakeUtterances[window.__fakeUtterances.length - 1];
+                  if (!u || u.__done) break;
+                  u.__done = true;
+                  u.onend?.();
+                }
+              })()
+            """)
 
         page.evaluate("sessionStorage.clear()")
         utt_before_voice = page.evaluate("window.__fakeUtterances.length")
@@ -645,7 +660,7 @@ def main() -> int:
 
         # Complete greeting TTS -> auto-resumes listening after echo guard
         recs_before_resume = page.evaluate("window.__fakeRecognitions.length")
-        page.evaluate("window.__fakeUtterances[window.__fakeUtterances.length - 1].onend?.()")
+        finish_all_fake_tts_chunks()
         wait_until(
             page,
             lambda: page.evaluate(f"window.__fakeRecognitions.length > {recs_before_resume}"),
@@ -666,6 +681,7 @@ def main() -> int:
             )
 
         # Speak a voice question -> stored ONLY in voice channel history, NOT text chat history
+        utt_before_reply = page.evaluate("window.__fakeUtterances.length")
         page.evaluate("""
           (() => {
             const rec = window.__fakeRecognitions[window.__fakeRecognitions.length - 1];
@@ -683,10 +699,16 @@ def main() -> int:
         assert "سؤال صوتي مستقل عن القراءة" not in page.locator("#slot-chat-thread").inner_text(), (
             "Voice Assistant message leaked into Text Chat history!"
         )
+        wait_until(
+            page,
+            lambda: page.evaluate(f"window.__fakeUtterances.length > {utt_before_reply}"),
+            5.0,
+            "Expected Voice Assistant reply to trigger TTS",
+        )
 
-        # Complete reply TTS -> auto-resumes listening -> issue voice command 'أنهِ الفحص' -> confirm 'نعم'
+        # Complete all reply TTS chunks -> auto-resumes listening -> issue voice command 'أنهِ الفحص' -> confirm
         recs_before_cmd = page.evaluate("window.__fakeRecognitions.length")
-        page.evaluate("window.__fakeUtterances[window.__fakeUtterances.length - 1].onend?.()")
+        finish_all_fake_tts_chunks()
         wait_until(
             page,
             lambda: page.evaluate(f"window.__fakeRecognitions.length > {recs_before_cmd}"),
