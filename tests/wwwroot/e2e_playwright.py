@@ -191,7 +191,7 @@ def main() -> int:
         )
 
         # 1. Load unauthenticated page -> verify RTL & login gate
-        page.goto(base_url, wait_until="networkidle")
+        page.goto(base_url + "/?view=management", wait_until="networkidle")
         assert page.evaluate("document.documentElement.dir") == "rtl", "Document dir must be rtl"
         assert page.evaluate("document.documentElement.lang") == "ar", "Document lang must be ar"
         page.locator("#login-form").wait_for(state="visible", timeout=10000)
@@ -810,6 +810,34 @@ def main() -> int:
         assert "انتهت صلاحية جلسة المصادقة" in page.content(), "Expected session-expired Arabic message on 401"
         page.unroute("**/api/v1/devices", expired_401_route)
 
+        # Default patient product is the actual authenticated app, not the design prototype.
+        product = browser.new_context(viewport={"width": 1280, "height": 860},
+                                      ignore_https_errors=args.ignore_https_errors)
+        view = product.new_page()
+        view.goto(base_url, wait_until="networkidle")
+        view.fill("#login-username", args.admin_user)
+        view.fill("#login-password", args.admin_password)
+        view.locator("#login-form button[type='submit']").click()
+        view.locator("#product-avatar").wait_for(state="visible", timeout=15000)
+        view.locator("#product-avatar[data-renderer]").wait_for(state="visible", timeout=20000)
+        assert view.locator("#panel-slot-voice").is_visible()
+        assert not view.locator("#panel-slot-exam").is_visible()
+        renderer = view.locator("#product-avatar").get_attribute("data-renderer")
+        assert renderer in ("webgl", "unavailable")
+        if renderer == "webgl":
+            assert view.locator("#product-avatar canvas").count() == 1
+        view.locator("[data-tab='home']").click()
+        view.locator(".product-home").wait_for(state="visible")
+        view.locator(".product-service[data-tab='exam']").click()
+        view.locator("#panel-slot-exam").wait_for(state="visible")
+        view.locator(".product-nav-voice").click()
+        view.locator("#product-avatar").wait_for(state="visible")
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p13-robot-product-desktop.png"))
+        view.set_viewport_size({"width": 390, "height": 844})
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p13-robot-product-mobile.png"))
+        product.close()
         browser.close()
 
     assert not external_requests, f"External (non-same-origin) requests detected: {external_requests}"

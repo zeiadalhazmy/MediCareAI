@@ -1,0 +1,22 @@
+const icons = {
+ home:'<path d="m3 10 9-7 9 7v10H3z"/><path d="M9 20v-7h6v7"/>',
+ chat:'<path d="M20 11a8 8 0 0 1-8 8H5l-3 2 1-6a8 8 0 1 1 17-4Z"/><path d="M7 10h10M7 14h6"/>',
+ voice:'<rect x="4" y="5" width="16" height="15" rx="5"/><path d="M12 2v3M1 11v5M23 11v5M9 15q3 3 6 0"/><circle cx="8.5" cy="11" r=".8"/><circle cx="15.5" cy="11" r=".8"/>',
+ history:'<rect x="5" y="3" width="14" height="19" rx="2"/><path d="M9 7h6M8 16l3-4 3 3 3-5"/>',
+ devices:'<circle cx="12" cy="12" r="3"/><path d="m9 3 6 0 1 3 3 1 2 5-2 5-3 1-1 3H9l-1-3-3-1-2-5 2-5 3-1z"/>',
+ exam:'<path d="M2 13h5l3-8 4 14 3-6h5"/>',
+ about:'<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7h.01"/>'
+};
+const icon=name=>'<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">'+icons[name]+'</svg>';
+export function productNav(active) {
+ return [['home','الرئيسية'],['chat','الدردشة'],['voice','الروبوت'],['history','النتائج'],['devices','الإعدادات']].map(([tab,label])=>`<button type="button" class="mobile-tab product-nav-${tab} ${active===tab?'mobile-tab-active':''}" data-action="mobile-tab" data-tab="${tab}" ${active===tab?'aria-current="page"':''}><span>${icon(tab)}</span>${label}</button>`).join('');
+}
+export function productHome() {
+ return `<section class="product-home"><div class="product-home-hero"><div><h2>كيف يمكنني مساعدتك؟</h2><p>اختر الخدمة، أو تحدث إلى مساعدك الصحي.</p><button class="btn btn-primary" data-action="mobile-tab" data-tab="voice">العودة إلى الروبوت</button></div><span class="product-home-mark" aria-hidden="true">${icon('voice')}</span></div><div class="product-service-grid">${[['exam','جلسة الفحص','ابدأ أو تابع الفحص والقياسات المباشرة'],['chat','الدردشة الكتابية','اطرح سؤالًا صحيًا'],['history','نتائج الفحص','استعرض القياسات المسجلة'],['about','من أنا؟','تعرف على MediCareAI']].map(([tab,title,desc])=>`<button class="product-service" data-action="mobile-tab" data-tab="${tab}"><span>${icon(tab)}</span><strong>${title}</strong><small>${desc}</small></button>`).join('')}</div></section>`;
+}
+export function productAbout() {
+ return '<section class="card"><h2>أنا MediCareAI</h2><p>مساعد صحي تفاعلي جامعي يتيح التوعية الصحية وقياسات تجريبية للنبض وتشبع الأكسجين وحرارة السطح.</p><p>لا أقدم تشخيصًا طبيًا أو وصفات علاجية. تُستكمل معلومات الفريق بعد اعتماد الأسماء.</p><button class="btn btn-primary" data-action="mobile-tab" data-tab="voice">العودة إلى الروبوت</button></section>';
+}
+export function robotStage() {
+ return `<div class="product-stage"><div id="product-avatar" class="product-avatar" aria-label="روبوت MediCareAI ثلاثي الأبعاد"><div class="product-avatar-fallback">${icon('voice')}<span>MediCareAI</span></div></div><div class="product-stage-top"><div id="product-device-state"></div><div id="product-voice-state"></div></div><div id="product-result" class="product-result" hidden></div><div class="product-subtitle" id="product-spoken-caption" aria-live="polite"></div></div>`;
+}

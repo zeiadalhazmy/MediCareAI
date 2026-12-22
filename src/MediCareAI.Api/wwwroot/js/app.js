@@ -1,3 +1,4 @@
+import { productNav, productHome, productAbout, robotStage } from './productExperience.js';
 import { ApiError, createApiClient } from './api.js';
 import {
   escapeHtml,
@@ -38,6 +39,10 @@ const MAX_NORMAL_TURNS = 20;
 const VOICE_DUPLICATE_WINDOW_MS = 1500;
 
 export function mountApp(root, deps = {}) {
+  const productExperience = deps.productExperience === true;
+  let avatarScene = null;
+  let avatarMountGeneration = 0;
+  let avatarLoading = false;
   const api = deps.apiClient ?? createApiClient();
   const realtime = deps.realtimeClient ?? createSimulationHubClient();
   const voice = deps.voiceAdapter ?? createBrowserVoiceAdapter();
@@ -101,7 +106,8 @@ export function mountApp(root, deps = {}) {
     voicePendingConfirmation: null,
 
     busyAction: null,
-    mobileTab: 'exam',
+    mobileTab: productExperience ? 'voice' : 'exam',
+    voiceCaption: '',
   };
 
   let authEpoch = 0;
@@ -186,6 +192,7 @@ export function mountApp(root, deps = {}) {
       if (mountedShellMode && mountedShellMode.startsWith('dashboard:')) {
         setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
         updateReadingAge();
+        if (productExperience) updateProductRobot();
       }
     }, 1000);
   }
@@ -373,6 +380,7 @@ export function mountApp(root, deps = {}) {
 
   function speakVoiceAssistant(text, { resumeAfter = true } = {}) {
     if (!state.voiceAssistantActive || destroyed) return;
+    state.voiceCaption = text;
     const opEpoch = authEpoch;
     const modeSeq = ++voiceModeSeq;
     clearVoiceResumeTimer();
@@ -942,6 +950,8 @@ export function mountApp(root, deps = {}) {
     lastSyncedComposerSessionId = null;
     lastRenderedThreadKey = null;
     state.auth = null;
+    state.mobileTab = productExperience ? 'voice' : 'exam';
+    state.voiceCaption = '';
     state.isSyncing = false;
     state.globalError = null;
     state.busyAction = null;
@@ -1481,6 +1491,12 @@ export function mountApp(root, deps = {}) {
   }
 
   function renderTopBanner() {
+    if (productExperience && state.auth) {
+      return `<header class="top-header"><div class="product-header-main">
+        <div class="product-logo">MediCare<span>AI</span></div>
+        <button class="btn btn-secondary" data-action="logout">تسجيل الخروج</button>
+      </div><p class="product-legal">نموذج جامعي للتوعية والقياسات التجريبية، وليس للتشخيص أو العلاج.</p></header>`;
+    }
     const serverReady = state.health?.status === 'ready';
     const aiAvailable = state.capabilities?.ai ?? false;
     const rtClass =
@@ -2143,15 +2159,16 @@ export function mountApp(root, deps = {}) {
   function buildVoiceAssistantShellHtml() {
     return `
       <section class="card" id="voice-assistant-card" aria-labelledby="voice-assistant-heading">
+        ${productExperience ? robotStage() : ''}
         <div class="card-header" id="slot-voice-assistant-header"></div>
         <div class="voice-controls-row" id="slot-voice-assistant-controls"></div>
         <label class="voice-toggle" id="slot-voice-consent-wrap" hidden>
           <input type="checkbox" id="voice-external-ai-consent-toggle" />
           <span>أوافق على إرسال سياق القراءات التجريبية (دون بيانات شخصية) إلى مزود الذكاء الاصطناعي الخارجي (Groq).</span>
         </label>
-        <p class="muted-text">
+        ${productExperience ? '<div class="product-exam-links" id="product-exam-links"></div><p class="product-disclosure">يُطلب إذن الميكروفون مرة واحدة عند التفعيل. يُحفظ نص الحوار الصوتي حاليًا في سجل منفصل عن الدردشة.</p>' : `<p class="muted-text">
           مساعد صوتي مستقل عن الدردشة النصية بسجل منفصل • يستخدم ميكروفون وسماعة الجهاز عبر المتصفح ولا يرفع الصوت الخام إلى Groq • إرشادات الفحص الحتمية محلية بالكامل.
-        </p>
+        </p>`}
         <div id="slot-voice-assistant-alerts"></div>
         <div class="chat-thread" id="slot-voice-assistant-thread" aria-live="polite" aria-label="سجل المساعد الصوتي"></div>
       </section>
@@ -2274,6 +2291,7 @@ export function mountApp(root, deps = {}) {
     `;
     setHtmlIfChanged(root.querySelector('#slot-voice-assistant-alerts'), alertsHtml);
 
+    if (productExperience) updateProductRobot();
     const threadHtml =
       voiceMsgs.length === 0
         ? `<div class="empty-state">${
@@ -2597,8 +2615,67 @@ export function mountApp(root, deps = {}) {
     }
   }
 
+  function disposeProductRobot() {
+    avatarMountGeneration++;
+    avatarLoading = false;
+    avatarScene?.dispose();
+    avatarScene = null;
+  }
+
+  function updateProductRobot() {
+    if (!productExperience) return;
+    const host = root.querySelector('#product-avatar');
+    if (!host) return;
+    const visible = state.mobileTab === 'voice';
+    if (!avatarScene && !avatarLoading && visible) {
+      avatarLoading = true;
+      const generation = avatarMountGeneration;
+      import('./robotScene.js').then(({ mountRobotScene }) => {
+        if (destroyed || generation !== avatarMountGeneration || !host.isConnected) return;
+        avatarScene = mountRobotScene(host);
+        avatarLoading = false;
+        updateProductRobot();
+      }).catch(() => {
+        if (generation !== avatarMountGeneration) return;
+        host.dataset.renderer = 'unavailable';
+        // Avoid retries on every telemetry event.
+      });
+    }
+    const device = selectedDevice();
+    const online = Boolean(device?.active && device.connectionStatus === 'online');
+    const active = activeSession();
+    const readings = state.selectedSessionDetails?.session.id === active?.id
+      ? state.selectedSessionDetails?.readings ?? [] : [];
+    const reading = readings[readings.length - 1];
+    const assessment = assessReading(reading ?? null, serverNowMs(), 12000);
+    const results = [];
+    if (online && active && reading && !assessment.isStale && reading.deviceId === device.deviceId && reading.sessionId === active.id) {
+      for (const [field, label, unit] of [['temperatureC','حرارة السطح','°C'],['heartRateBpm','النبض','/د'],['spo2Percent','الأكسجين','%']]) {
+        if (Number.isFinite(reading[field]) && !assessment.unreliableFields.includes(field))
+          results.push(`<div>${label}<strong>${escapeHtml(String(reading[field]))} ${unit}</strong></div>`);
+      }
+    }
+    const result = root.querySelector('#product-result');
+    if (result) {
+      result.hidden = results.length === 0;
+      setHtmlIfChanged(result, results.join('') + '<small>قياسات تجريبية</small>');
+    }
+    avatarScene?.setState(state.voiceAssistantStatus, results.length > 0);
+    avatarScene?.setVisible(visible);
+    setHtmlIfChanged(root.querySelector('#product-device-state'), `<span class="product-status ${online?'on':''}"><i></i>${online?'الجهاز متصل':'الجهاز غير متصل'}</span>`);
+    const statuses = {inactive:'جاهز للتفعيل',ready:'جاهز',listening:'أستمع إليك',processing:'أفكر',speaking:'أتحدث إليك',confirming:'بانتظار التأكيد',muted:'مكتوم'};
+    setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="product-status"><i></i>${statuses[state.voiceAssistantStatus] ?? 'جاهز'}</span>`);
+    const caption = root.querySelector('#product-spoken-caption');
+    const message = state.voiceCaption || (online ? 'مرحبًا، أنا مساعدك الصحي. فعّل الصوت للتحدث معي.' : 'مرحبًا، أنا مساعدك الصحي. وصّل جهاز الفحص للبدء.');
+    if (caption && caption.textContent !== message) caption.textContent = message;
+    setHtmlIfChanged(root.querySelector('#product-exam-links'), active
+      ? '<button class="btn btn-secondary" data-action="mobile-tab" data-tab="exam">عرض الفحص</button>'
+      : `<button class="btn btn-primary" data-action="start-session" ${!online || state.busyAction !== null?'disabled':''}>بدء جلسة فحص</button>`);
+  }
+
   function ensureShell(targetMode) {
     if (mountedShellMode === targetMode) return;
+    disposeProductRobot();
     mountedShellMode = targetMode;
     lastSyncedComposerSessionId = null;
     lastRenderedThreadKey = null;
@@ -2614,19 +2691,20 @@ export function mountApp(root, deps = {}) {
         <nav class="mobile-tabs" id="slot-mobile-tabs" aria-label="التنقل بين الأقسام"></nav>
         <main class="dashboard-grid">
           <div class="col-primary">
+            ${productExperience ? `<div class="panel-slot" id="panel-slot-home">${productHome()}</div><div class="panel-slot" id="panel-slot-about">${productAbout()}</div>` : ''}
             <div class="panel-slot" id="panel-slot-exam"><div id="slot-exam-dashboard"></div></div>
             <div class="panel-slot" id="panel-slot-voice">${buildVoiceAssistantShellHtml()}</div>
             <div class="panel-slot" id="panel-slot-chat">${buildChatShellHtml()}</div>
           </div>
           <div class="col-secondary">
-            <div class="panel-slot" id="panel-slot-devices">${buildDevicesShellHtml(canManage)}</div>
+            <div class="panel-slot" id="panel-slot-devices">${productExperience ? '<div class="card product-settings-intro"><h2>الإعدادات</h2><a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a></div>' : ''}${buildDevicesShellHtml(canManage)}</div>
             <div class="panel-slot" id="panel-slot-history"><div id="slot-history"></div></div>
           </div>
         </main>
       `;
     }
 
-    root.innerHTML = `<div class="app-shell"><div id="slot-top-banner"></div>${mainSkeleton}</div>`;
+    root.innerHTML = `<div class="app-shell ${productExperience && targetMode.startsWith('dashboard:') ? 'product-experience' : ''}"><div id="slot-top-banner"></div>${mainSkeleton}</div>`;
   }
 
   function updateMobileTabsAndSlots() {
@@ -2637,9 +2715,9 @@ export function mountApp(root, deps = {}) {
       <button type="button" class="mobile-tab ${state.mobileTab === 'history' ? 'mobile-tab-active' : ''}" data-action="mobile-tab" data-tab="history">السجل</button>
       <button type="button" class="mobile-tab ${state.mobileTab === 'devices' ? 'mobile-tab-active' : ''}" data-action="mobile-tab" data-tab="devices">الأجهزة</button>
     `;
-    setHtmlIfChanged(root.querySelector('#slot-mobile-tabs'), tabsHtml);
+    setHtmlIfChanged(root.querySelector('#slot-mobile-tabs'), productExperience ? productNav(state.mobileTab) : tabsHtml);
 
-    for (const tabName of ['exam', 'voice', 'chat', 'history', 'devices']) {
+    for (const tabName of ['exam', 'voice', 'chat', 'history', 'devices', 'home', 'about']) {
       const slot = root.querySelector(`#panel-slot-${tabName}`);
       if (slot) {
         slot.classList.toggle('slot-active', state.mobileTab === tabName);
@@ -2694,6 +2772,12 @@ export function mountApp(root, deps = {}) {
         if (nextTab && nextTab !== state.mobileTab) {
           if (nextTab !== 'chat' && activeSttOp?.owner === 'text-chat') {
             cancelListeningOps(false);
+          }
+          if (productExperience && nextTab !== 'voice' && state.voiceAssistantActive) {
+            state.voiceAssistantActive = false;
+            state.voicePendingConfirmation = null;
+            voiceConfirm.clear();
+            stopVoiceAssistantActivity('inactive');
           }
           state.mobileTab = nextTab;
           render();
@@ -2907,6 +2991,7 @@ export function mountApp(root, deps = {}) {
   return {
     destroy() {
       destroyed = true;
+      disposeProductRobot();
       stopConnectivityTimer();
       clearVoiceResumeTimer();
       voice.dispose();
