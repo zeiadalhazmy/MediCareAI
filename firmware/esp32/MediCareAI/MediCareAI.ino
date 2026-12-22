@@ -4,8 +4,9 @@
 #include <MAX30100_PulseOximeter.h>
 #include <math.h>
 #include "SensorQuality.h"
+#include "Indicators.h"
 
-// P11-03: live experimental acquisition plus optional provisioned LAN transport.
+// P11: live experimental acquisition, local indicators, plus optional provisioned LAN transport.
 #if __has_include("DeviceSecrets.h")
 #include "LanTransport.h"
 #define MEDICARE_LAN_ENABLED 1
@@ -14,11 +15,19 @@ namespace Pins {
 constexpr uint8_t I2cSda = 21;
 constexpr uint8_t I2cScl = 22;
 constexpr uint8_t Object = 27;
-constexpr uint8_t Red = 18;
-constexpr uint8_t Yellow = 19;
-constexpr uint8_t Blue = 23;
-constexpr uint8_t Buzzer = 25;
+constexpr uint8_t Red = Indicators::DefaultRedPin;       // GPIO 18
+constexpr uint8_t Yellow = Indicators::DefaultYellowPin; // GPIO 19
+constexpr uint8_t Blue = Indicators::DefaultBluePin;     // GPIO 23
+constexpr uint8_t Buzzer = Indicators::DefaultBuzzerPin; // GPIO 25
 }
+
+// Indicator hardware configuration:
+// - LEDs are verified Active-HIGH.
+// - Buzzer on GPIO 25 is disabled by default until Active/Passive type and polarity are verified.
+constexpr bool LedActiveHigh = true;
+constexpr bool BuzzerEnabled = false;
+constexpr Indicators::BuzzerMode BuzzerType = Indicators::BuzzerMode::Active;
+constexpr bool BuzzerActiveHigh = true;
 
 constexpr uint32_t ReportMs = 1000;
 constexpr uint32_t DiagnosticMs = 2000;
@@ -40,6 +49,37 @@ bool beatPending = false;
 SensorQuality::DebouncedObject objectFilter;
 SensorQuality::Window<5> surfaceWindow;
 SensorQuality::PulseWindow pulseWindow;
+
+Indicators::HardwareConfig makeIndicatorConfig() {
+  Indicators::HardwareConfig cfg{};
+  cfg.bluePin = Pins::Blue;
+  cfg.yellowPin = Pins::Yellow;
+  cfg.redPin = Pins::Red;
+  cfg.buzzerPin = Pins::Buzzer;
+  cfg.ledActiveHigh = LedActiveHigh;
+  cfg.buzzerEnabled = BuzzerEnabled;
+  cfg.buzzerMode = BuzzerType;
+  cfg.buzzerActiveHigh = BuzzerActiveHigh;
+  return cfg;
+}
+
+Indicators::Controller indicatorController(makeIndicatorConfig());
+Indicators::HardwareDriver indicatorDriver;
+
+void updateIndicators(uint32_t now) {
+  Indicators::Input in{};
+  in.sensorInitFailed = !temperatureReady || !pulseReady;
+#ifdef MEDICARE_LAN_ENABLED
+  in.network = Lan::networkState();
+  in.examActive = Lan::examActive();
+  in.completedExamSeq = Lan::completedExamCount();
+#else
+  in.network = Indicators::NetworkState::LocalOnly;
+  in.examActive = false;
+  in.completedExamSeq = 0;
+#endif
+  indicatorDriver.apply(indicatorController.update(in, now));
+}
 
 bool elapsed(uint32_t now, uint32_t since, uint32_t interval) {
   return SensorQuality::elapsed(now, since, interval);
@@ -138,12 +178,10 @@ void reportSensors(uint32_t now) {
 void setup() {
   Serial.begin(115200);
 
-  // Outputs intentionally inactive until LED resistors and buzzer
-  // voltage/current/driver suitability have been verified.
-  pinMode(Pins::Red, INPUT);
-  pinMode(Pins::Yellow, INPUT);
-  pinMode(Pins::Blue, INPUT);
-  pinMode(Pins::Buzzer, INPUT);
+  // Initialize indicator outputs safely OFF before sensor or network startup.
+  // Buzzer GPIO 25 remains INPUT (disabled) unless BuzzerEnabled is explicitly true.
+  indicatorDriver.begin(makeIndicatorConfig());
+  indicatorController.reset(millis());
   pinMode(Pins::Object, INPUT);
 
   Wire.begin(Pins::I2cSda, Pins::I2cScl);
@@ -158,13 +196,19 @@ void setup() {
   Wire.setClock(100000);
   objectFilter.reset(digitalRead(Pins::Object) == LOW, millis());
   lastReportAt = millis();
+  updateIndicators(lastReportAt);
 
 #ifdef MEDICARE_LAN_ENABLED
-  Serial.println("MediCareAI P11-03 LIVE SENSOR TEST");
+  Serial.println("MediCareAI P11 LIVE SENSOR & INDICATORS");
   Lan::begin();
 #else
-  Serial.println("MediCareAI P11-01 LOCAL SENSOR TEST");
+  Serial.println("MediCareAI P11 LOCAL SENSOR & INDICATORS");
 #endif
+  Serial.printf("Indicators: Blue=%u Yellow=%u Red=%u Buzzer=%u (%s, %s, %s)\n",
+                Pins::Blue, Pins::Yellow, Pins::Red, Pins::Buzzer,
+                BuzzerEnabled ? "enabled" : "disabled-by-default",
+                BuzzerType == Indicators::BuzzerMode::Passive ? "passive" : "active",
+                BuzzerActiveHigh ? "active-high" : "active-low");
   Serial.println("Educational prototype; no clinical interpretation.");
 }
 
@@ -180,6 +224,7 @@ void loop() {
 #endif
   servicePulse();
   const uint32_t now = millis();
+  updateIndicators(now);
   updateObject(now);
   if (elapsed(now, lastReportAt, ReportMs)) {
     lastReportAt = now;

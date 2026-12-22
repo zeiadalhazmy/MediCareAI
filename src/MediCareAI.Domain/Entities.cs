@@ -49,7 +49,8 @@ public sealed record DeviceActiveSessionSync(
     DateTimeOffset? LastSeenUtc,
     string ConnectionStatus,
     DateTimeOffset ServerTimeUtc,
-    ExamSession? ActiveSession);
+    ExamSession? ActiveSession,
+    ExamSession? LastEndedSession = null);
 
 public sealed record ReadingInput(
     string? DeviceId,

@@ -84,17 +84,19 @@ def phase_run(base_url: str, admin_key: str, state_file: Path, check_offline_wai
     http_req(base_url, "GET", "/api/v1/devices", headers={"X-Device-Key": key_a}, expected=401)
     http_req(base_url, "GET", "/api/v1/simulation/sessions", headers={"X-Device-Key": key_a}, expected=401)
 
-    # 4. Pre-heartbeat GET /session -> active=True, never_seen, activeSession=None
+    # 4. Pre-heartbeat GET /session -> active=True, never_seen, activeSession=None, lastEndedSession=None
     sync_a0 = http_req(base_url, "GET", f"/api/v1/simulation/devices/{dev_a}/session", headers={"X-Device-Key": key_a}, expected=200)
     assert sync_a0["deviceId"] == dev_a and sync_a0["active"] is True
     assert sync_a0["lastSeenUtc"] is None and sync_a0["connectionStatus"] == "never_seen"
     assert sync_a0["activeSession"] is None
+    assert sync_a0["lastEndedSession"] is None
 
     # 5. Heartbeat updates lastSeenUtc & switches Device A to online while Device B remains never_seen
     hb_a1 = http_req(base_url, "POST", f"/api/v1/simulation/devices/{dev_a}/heartbeat", headers={"X-Device-Key": key_a}, expected=200)
     assert hb_a1["deviceId"] == dev_a and hb_a1["active"] is True
     assert hb_a1["lastSeenUtc"] is not None and hb_a1["connectionStatus"] == "online"
     assert hb_a1["activeSession"] is None
+    assert hb_a1["lastEndedSession"] is None
 
     devices = {d["deviceId"]: d for d in http_req(base_url, "GET", "/api/v1/devices", headers=admin_hdr, expected=200)}
     assert devices[dev_a]["connectionStatus"] == "online" and devices[dev_a]["lastSeenUtc"] is not None
@@ -117,18 +119,40 @@ def phase_run(base_url: str, admin_key: str, state_file: Path, check_offline_wai
     hb_a2 = http_req(base_url, "POST", f"/api/v1/simulation/devices/{dev_a}/heartbeat", headers={"X-Device-Key": key_a}, expected=200)
     assert hb_a2["activeSession"]["id"] == s1["id"]
 
-    # 7. Finish S1 -> Device A sees activeSession=None
+    # 7. Finish S1 -> Device A sees activeSession=None and lastEndedSession=S1 (completed), isolated from Device B
     http_req(base_url, "POST", f"/api/v1/simulation/sessions/{s1['id']}/finish", headers=admin_hdr, expected=200)
     sync_a_done = http_req(base_url, "GET", f"/api/v1/simulation/devices/{dev_a}/session", headers={"X-Device-Key": key_a}, expected=200)
     assert sync_a_done["activeSession"] is None
+    assert sync_a_done["lastEndedSession"] is not None
+    assert sync_a_done["lastEndedSession"]["id"] == s1["id"]
+    assert sync_a_done["lastEndedSession"]["status"] == "completed"
+    assert sync_a_done["lastEndedSession"]["deviceId"] == dev_a
 
-    # 8. Start S2 & Cancel S2 -> Device A sees S2 then None
+    hb_a_done = http_req(base_url, "POST", f"/api/v1/simulation/devices/{dev_a}/heartbeat", headers={"X-Device-Key": key_a}, expected=200)
+    assert hb_a_done["activeSession"] is None
+    assert hb_a_done["lastEndedSession"] is not None
+    assert hb_a_done["lastEndedSession"]["id"] == s1["id"]
+    assert hb_a_done["lastEndedSession"]["status"] == "completed"
+
+    sync_b_isolated = http_req(base_url, "GET", f"/api/v1/simulation/devices/{dev_b}/session", headers={"X-Device-Key": key_b}, expected=200)
+    assert sync_b_isolated["lastEndedSession"] is None, "Device B must never see Device A's ended session"
+
+    # 8. Start S2 & Cancel S2 -> Device A sees S2 (with S1 still lastEnded) then None (with S2 cancelled)
     s2 = http_req(base_url, "POST", "/api/v1/simulation/sessions", {"deviceId": dev_a}, admin_hdr, 201)
     sync_a2 = http_req(base_url, "GET", f"/api/v1/simulation/devices/{dev_a}/session", headers={"X-Device-Key": key_a}, expected=200)
     assert sync_a2["activeSession"]["id"] == s2["id"]
+    assert sync_a2["lastEndedSession"]["id"] == s1["id"] and sync_a2["lastEndedSession"]["status"] == "completed"
     http_req(base_url, "POST", f"/api/v1/simulation/sessions/{s2['id']}/cancel", headers=admin_hdr, expected=200)
     sync_a_cancelled = http_req(base_url, "GET", f"/api/v1/simulation/devices/{dev_a}/session", headers={"X-Device-Key": key_a}, expected=200)
     assert sync_a_cancelled["activeSession"] is None
+    assert sync_a_cancelled["lastEndedSession"] is not None
+    assert sync_a_cancelled["lastEndedSession"]["id"] == s2["id"]
+    assert sync_a_cancelled["lastEndedSession"]["status"] == "cancelled"
+
+    hb_a_cancelled = http_req(base_url, "POST", f"/api/v1/simulation/devices/{dev_a}/heartbeat", headers={"X-Device-Key": key_a}, expected=200)
+    assert hb_a_cancelled["activeSession"] is None
+    assert hb_a_cancelled["lastEndedSession"]["id"] == s2["id"]
+    assert hb_a_cancelled["lastEndedSession"]["status"] == "cancelled"
 
     # 9. Revoke Device B -> active session SB cancelled, Device B gets 401 on /session & /heartbeat,
     #    registration is active=False while historical lastSeenUtc is preserved and connectionStatus=offline.
@@ -177,9 +201,18 @@ def phase_run(base_url: str, admin_key: str, state_file: Path, check_offline_wai
     s3 = http_req(base_url, "POST", "/api/v1/simulation/sessions", {"deviceId": dev_a}, admin_hdr, 201)
     hb_a3 = http_req(base_url, "POST", f"/api/v1/simulation/devices/{dev_a}/heartbeat", headers={"X-Device-Key": key_a}, expected=200)
     assert hb_a3["activeSession"]["id"] == s3["id"] and hb_a3["connectionStatus"] == "online"
+    assert hb_a3["lastEndedSession"] is not None
+    assert hb_a3["lastEndedSession"]["id"] == s2["id"] and hb_a3["lastEndedSession"]["status"] == "cancelled"
 
     state = {
-        "devA": {"deviceId": dev_a, "deviceKey": key_a, "lastSeenUtc": hb_a3["lastSeenUtc"], "activeSessionId": s3["id"]},
+        "devA": {
+            "deviceId": dev_a,
+            "deviceKey": key_a,
+            "lastSeenUtc": hb_a3["lastSeenUtc"],
+            "activeSessionId": s3["id"],
+            "lastEndedSessionId": s2["id"],
+            "lastEndedSessionStatus": "cancelled",
+        },
         "devB": {"deviceId": dev_b, "deviceKey": key_b, "lastSeenUtc": devices[dev_b]["lastSeenUtc"]},
     }
     state_file.write_text(json.dumps(state, indent=2), encoding="utf-8")
@@ -207,6 +240,9 @@ def phase_restart(base_url: str, admin_key: str, state_file: Path) -> None:
         expected=200,
     )
     assert sync_a["activeSession"] is not None and sync_a["activeSession"]["id"] == dev_a["activeSessionId"]
+    assert sync_a["lastEndedSession"] is not None
+    assert sync_a["lastEndedSession"]["id"] == dev_a["lastEndedSessionId"]
+    assert sync_a["lastEndedSession"]["status"] == dev_a["lastEndedSessionStatus"]
     assert sync_a["lastSeenUtc"] == dev_a["lastSeenUtc"]
 
     # Revoked device B remains rejected after restart

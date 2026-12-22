@@ -15,6 +15,7 @@
 #include <math.h>
 #include "Mqtt5Packet.h"
 #include "TlsVerify.h"
+#include "Indicators.h"
 #include "DeviceSecrets.h"
 
 namespace Lan {
@@ -34,12 +35,21 @@ struct Sample {
 
 static QueueHandle_t samples = nullptr;
 static std::atomic<uint32_t> sampleGeneration{0};
+static std::atomic<uint8_t> linkState{static_cast<uint8_t>(Indicators::NetworkState::Starting)};
+static std::atomic<bool> examActiveState{false};
+static std::atomic<uint32_t> completedExamSeq{0};
 inline uint32_t generation() { return sampleGeneration.load(); }
+inline Indicators::NetworkState networkState() {
+  return static_cast<Indicators::NetworkState>(linkState.load());
+}
+inline bool examActive() { return examActiveState.load(); }
+inline uint32_t completedExamCount() { return completedExamSeq.load(); }
 constexpr uint32_t HeartbeatMs = 5000;
 constexpr uint32_t PublishMs = 2000;
 constexpr uint32_t MqttIdleMs = 8000;
 constexpr uint32_t FreshSampleMs = 3000;
 constexpr uint32_t PendingMaxMs = 8000; // bounded live retry, not a historical backlog
+constexpr uint32_t StartupGraceMs = 30000;
 constexpr uint32_t NtpRetryMs = 60000;
 constexpr time_t MinValidEpochUtc = 1700000000;
 
@@ -222,7 +232,14 @@ inline void logTlsDiagnostics(const char* stage, uint16_t port, LanTlsClient& cl
   }
 }
 
-inline bool heartbeat(String& session) {
+struct HeartbeatResult {
+  String activeSession;
+  String lastEndedSession;
+  String lastEndedStatus;
+};
+
+inline bool heartbeat(HeartbeatResult& out) {
+  out = HeartbeatResult{};
   LanTlsClient secure;
   secure.setCACert(ROOT_CA);
   secure.setHandshakeTimeout(5);
@@ -248,12 +265,21 @@ inline bool heartbeat(String& session) {
     Serial.println("LAN heartbeat response invalid");
     return false;
   }
-  session = "";
   if (!doc["activeSession"].isNull()) {
     if (doc["activeSession"]["status"].as<String>() != "active" ||
         doc["activeSession"]["deviceId"].as<String>() != DEVICE_ID) return false;
-    session = doc["activeSession"]["id"].as<String>();
-    if (session.length() != 36) return false;
+    out.activeSession = doc["activeSession"]["id"].as<String>();
+    if (out.activeSession.length() != 36) return false;
+  }
+  if (!doc["lastEndedSession"].isNull()) {
+    const String endedDev = doc["lastEndedSession"]["deviceId"].as<String>();
+    const String endedId = doc["lastEndedSession"]["id"].as<String>();
+    const String endedStatus = doc["lastEndedSession"]["status"].as<String>();
+    if (endedDev == DEVICE_ID && endedId.length() == 36 &&
+        (endedStatus == "completed" || endedStatus == "cancelled")) {
+      out.lastEndedSession = endedId;
+      out.lastEndedStatus = endedStatus;
+    }
   }
   return true;
 }
@@ -385,8 +411,11 @@ inline void worker(void*) {
     (unsigned long)esp_random(), (unsigned long)esp_random());
   uint32_t sequence = 0, observedAt = 0, pendingAt = 0, ntpRequestedAt = 0;
   uint32_t heartbeatAt = 0, publishAt = 0;
+  const uint32_t workerStartedAt = millis();
   bool heartbeatAttempted = false, sessionKnown = false, publishAttempted = false;
+  bool everConnected = false;
   MqttLink mqtt;
+  Indicators::SessionEventTracker sessionTracker;
   bool timeStarted = false;
   bool tlsBannerPrinted = false;
   String session, pending, pendingId;
@@ -395,6 +424,12 @@ inline void worker(void*) {
       timeStarted = false;
       sessionKnown = false;
       heartbeatAttempted = false;
+      examActiveState.store(false);
+      const Indicators::NetworkState st =
+          (everConnected || due(millis(), workerStartedAt, StartupGraceMs))
+              ? Indicators::NetworkState::ConnectionLost
+              : Indicators::NetworkState::Starting;
+      linkState.store(static_cast<uint8_t>(st));
       mqtt.close();
       Serial.println("LAN waiting for Wi-Fi");
       vTaskDelay(pdMS_TO_TICKS(5000));
@@ -410,6 +445,12 @@ inline void worker(void*) {
     if (time(nullptr) < MinValidEpochUtc) {
       sessionKnown = false;
       heartbeatAttempted = false;
+      examActiveState.store(false);
+      const Indicators::NetworkState st =
+          (everConnected || due(loopNow, workerStartedAt, StartupGraceMs))
+              ? Indicators::NetworkState::ConnectionLost
+              : Indicators::NetworkState::Starting;
+      linkState.store(static_cast<uint8_t>(st));
       mqtt.close();
       char utcBuf[32]{};
       time_t epochNow = 0;
@@ -436,12 +477,26 @@ inline void worker(void*) {
     if (!heartbeatAttempted || due(millis(), heartbeatAt, HeartbeatMs)) {
       heartbeatAttempted = true;
       heartbeatAt = millis();
-      String current;
-      sessionKnown = heartbeat(current);
+      HeartbeatResult hb;
+      sessionKnown = heartbeat(hb);
       if (!sessionKnown) {
         // No publication while authorization/session is unconfirmed.
+        examActiveState.store(false);
+        linkState.store(static_cast<uint8_t>(Indicators::NetworkState::ConnectionLost));
         mqtt.close();
       } else {
+        everConnected = true;
+        linkState.store(static_cast<uint8_t>(Indicators::NetworkState::Connected));
+        const String& current = hb.activeSession;
+        const bool confirmedCompleted = sessionTracker.observeHeartbeat(
+            current.c_str(), hb.lastEndedSession.c_str(), hb.lastEndedStatus.c_str());
+        if (confirmedCompleted) {
+          completedExamSeq.fetch_add(1);
+          Serial.printf("LAN exam completed confirmed id=%s\n", hb.lastEndedSession.c_str());
+        } else if (session.length() && session != current) {
+          Serial.printf("LAN exam ended status=%s (completion alert suppressed)\n",
+                        hb.lastEndedStatus.length() ? hb.lastEndedStatus.c_str() : "unknown");
+        }
         if (session != current) {
           if (pending.length()) Serial.println("MQTT pending dropped: exam changed");
           mqtt.close();
@@ -452,6 +507,7 @@ inline void worker(void*) {
           ++sampleGeneration; // require acquisition window reset for the new exam
           publishAttempted = false;
         }
+        examActiveState.store(session.length() > 0);
         Serial.printf("LAN heartbeat OK; exam=%s\n", session.length() ? "active" : "none");
       }
     }

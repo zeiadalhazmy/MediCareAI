@@ -181,6 +181,23 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         return reader.Read() ? ReadSession(reader) : null;
     }
 
+    private static ExamSession? FindLastEndedSessionForDevice(SqliteConnection connection, SqliteTransaction? tx, string deviceId)
+    {
+        using var find = Command(
+            connection,
+            """
+            SELECT id,device_id,status,started_utc,ended_utc
+            FROM exam_sessions
+            WHERE device_id=$device AND status IN ('completed','cancelled')
+            ORDER BY ended_utc DESC, id DESC
+            LIMIT 1;
+            """,
+            ("$device", deviceId));
+        find.Transaction = tx;
+        using var reader = find.ExecuteReader();
+        return reader.Read() ? ReadSession(reader) : null;
+    }
+
     private static DateTimeOffset MaxUtc(DateTimeOffset? existing, DateTimeOffset candidate) =>
         existing is not null && existing.Value > candidate ? existing.Value : candidate;
 
@@ -213,12 +230,13 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 update.ExecuteNonQuery();
             }
             var activeSession = FindActiveSessionForDevice(connection, tx, deviceId);
+            var lastEndedSession = FindLastEndedSessionForDevice(connection, tx, deviceId);
             tx.Commit();
 
             var nowForEval = effectiveLastSeen > seenAtUtc ? effectiveLastSeen : seenAtUtc;
             var status = DeviceConnectionRule.Evaluate(true, effectiveLastSeen, nowForEval, onlineWindow);
             _events?.PublishDevice(new DeviceInfo(deviceId, true, effectiveLastSeen, status));
-            return new DeviceActiveSessionSync(deviceId, true, effectiveLastSeen, status, seenAtUtc, activeSession);
+            return new DeviceActiveSessionSync(deviceId, true, effectiveLastSeen, status, seenAtUtc, activeSession, lastEndedSession);
         }
     }
 
@@ -241,8 +259,9 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             lastSeen = ParseOptionalUtc(reader, 1);
         }
         var activeSession = FindActiveSessionForDevice(connection, tx, deviceId);
+        var lastEndedSession = FindLastEndedSessionForDevice(connection, tx, deviceId);
         var status = DeviceConnectionRule.Evaluate(true, lastSeen, nowUtc, onlineWindow);
-        return new DeviceActiveSessionSync(deviceId, true, lastSeen, status, nowUtc, activeSession);
+        return new DeviceActiveSessionSync(deviceId, true, lastSeen, status, nowUtc, activeSession, lastEndedSession);
     }
 
     public IngestAttempt TryIngest(Reading reading, byte[] hash, bool valid)
