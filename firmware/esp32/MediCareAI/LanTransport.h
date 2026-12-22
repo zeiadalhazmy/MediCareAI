@@ -4,6 +4,8 @@
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <mbedtls/sha256.h>
+#include <mbedtls/x509_crt.h>
 #include <time.h>
 #include <esp_system.h>
 #include <freertos/FreeRTOS.h>
@@ -11,9 +13,13 @@
 #include <freertos/queue.h>
 #include <math.h>
 #include "Mqtt5Packet.h"
+#include "TlsVerify.h"
 #include "DeviceSecrets.h"
 
 namespace Lan {
+static_assert(TlsVerify::BadCertCnMismatch == MBEDTLS_X509_BADCERT_CN_MISMATCH,
+              "BadCertCnMismatch constant must match mbedTLS");
+
 struct Sample {
   uint32_t capturedAt;
   double surface;
@@ -28,6 +34,8 @@ static QueueHandle_t samples = nullptr;
 constexpr uint32_t IntervalMs = 10000;
 constexpr uint32_t FreshSampleMs = 3000;
 constexpr uint32_t PendingMaxMs = 45000;
+constexpr uint32_t NtpRetryMs = 60000;
+constexpr time_t MinValidEpochUtc = 1700000000;
 
 inline bool due(uint32_t now, uint32_t before, uint32_t ms) {
   return uint32_t(now - before) >= ms;
@@ -38,8 +46,178 @@ inline void submit(const Sample& s) {
   if (samples) xQueueOverwrite(samples, &s);
 }
 
+inline void formatUtcNow(char* buf, size_t size, time_t& epochOut) {
+  epochOut = time(nullptr);
+  struct tm utc{};
+  gmtime_r(&epochOut, &utc);
+  snprintf(buf, size, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+           utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday,
+           utc.tm_hour, utc.tm_min, utc.tm_sec);
+}
+
+inline void formatSha256Hex(const uint8_t digest[32], char* buf, size_t size) {
+  if (size < 96) {
+    if (size > 0) buf[0] = '\0';
+    return;
+  }
+  size_t pos = 0;
+  for (size_t i = 0; i < 32; ++i) {
+    if (i > 0) buf[pos++] = ':';
+    pos += static_cast<size_t>(snprintf(buf + pos, size - pos, "%02X", digest[i]));
+  }
+  buf[pos] = '\0';
+}
+
+inline bool computeCaSha256(char* outHex, size_t outSize) {
+  mbedtls_x509_crt ca;
+  mbedtls_x509_crt_init(&ca);
+  const int ret = mbedtls_x509_crt_parse(
+      &ca, reinterpret_cast<const unsigned char*>(ROOT_CA), strlen(ROOT_CA) + 1);
+  if (ret != 0 || !ca.raw.p || ca.raw.len == 0) {
+    mbedtls_x509_crt_free(&ca);
+    snprintf(outHex, outSize, "PARSE_ERR(%d)", ret);
+    return false;
+  }
+  uint8_t digest[32]{};
+  const int hashRet = mbedtls_sha256_ret(ca.raw.p, ca.raw.len, digest, 0);
+  mbedtls_x509_crt_free(&ca);
+  if (hashRet != 0) {
+    snprintf(outHex, outSize, "HASH_ERR(%d)", hashRet);
+    return false;
+  }
+  formatSha256Hex(digest, outHex, outSize);
+  return true;
+}
+
+inline void formatX509Time(const mbedtls_x509_time& t, char* buf, size_t size) {
+  snprintf(buf, size, "%04d-%02d-%02dT%02d:%02d:%02dZ",
+           t.year, t.mon, t.day, t.hour, t.min, t.sec);
+}
+
+// WiFiClientSecure wrapper that keeps MBEDTLS_SSL_VERIFY_REQUIRED (never setInsecure)
+// while adding RFC 5280 IPv4 SAN verification for ESP32 Arduino Core 2.0.17 (Mbed TLS 2.28.7)
+// and capturing exact X.509 verification flags for safe diagnostics.
+class LanTlsClient : public WiFiClientSecure {
+ public:
+  struct VerifyState {
+    char expectedHost[65]{};
+    uint8_t expectedIp[4]{};
+    bool hasExpectedIp = false;
+    bool callbackRan = false;
+    uint32_t caFlags = 0;
+    uint32_t leafRawFlags = 0;
+    uint32_t leafFinalFlags = 0;
+    bool ipSanMatched = false;
+    bool hasLeafCert = false;
+    uint8_t leafSha256[32]{};
+    char leafNotBefore[24]{};
+    char leafNotAfter[24]{};
+  };
+
+  LanTlsClient() : WiFiClientSecure() {}
+
+  int connect(const char* host, uint16_t port) override {
+    prepareVerify(host);
+    return WiFiClientSecure::connect(host, port);
+  }
+  int connect(const char* host, uint16_t port, int32_t timeout) override {
+    prepareVerify(host);
+    return WiFiClientSecure::connect(host, port, timeout);
+  }
+  int connect(IPAddress ip, uint16_t port) override {
+    const String s = ip.toString();
+    prepareVerify(s.c_str());
+    return WiFiClientSecure::connect(ip, port);
+  }
+  int connect(IPAddress ip, uint16_t port, int32_t timeout) override {
+    const String s = ip.toString();
+    prepareVerify(s.c_str());
+    return WiFiClientSecure::connect(ip, port, timeout);
+  }
+
+  const VerifyState& verifyState() const { return _verify; }
+
+ private:
+  VerifyState _verify{};
+
+  void prepareVerify(const char* host) {
+    _verify = VerifyState{};
+    if (host) {
+      strncpy(_verify.expectedHost, host, sizeof(_verify.expectedHost) - 1);
+      _verify.expectedHost[sizeof(_verify.expectedHost) - 1] = '\0';
+      _verify.hasExpectedIp = TlsVerify::parseIpv4(_verify.expectedHost, _verify.expectedIp);
+    }
+    if (sslclient) {
+      mbedtls_ssl_set_verify(&sslclient->ssl_ctx, &LanTlsClient::verifyCallback, &_verify);
+    }
+  }
+
+  static int verifyCallback(void* data, mbedtls_x509_crt* crt, int depth, uint32_t* flags) {
+    auto* st = static_cast<VerifyState*>(data);
+    if (!st || !crt || !flags) return 0;
+    st->callbackRan = true;
+    if (depth > 0) {
+      st->caFlags |= *flags;
+      return 0;
+    }
+    st->leafRawFlags = *flags;
+    st->hasLeafCert = true;
+    formatX509Time(crt->valid_from, st->leafNotBefore, sizeof(st->leafNotBefore));
+    formatX509Time(crt->valid_to, st->leafNotAfter, sizeof(st->leafNotAfter));
+    if (crt->raw.p && crt->raw.len > 0) {
+      mbedtls_sha256_ret(crt->raw.p, crt->raw.len, st->leafSha256, 0);
+    }
+    *flags = TlsVerify::applyIpv4SanVerification(
+        depth, *flags, crt->raw.p, crt->raw.len,
+        st->hasExpectedIp, st->expectedIp, st->ipSanMatched);
+    st->leafFinalFlags = *flags;
+    return 0;
+  }
+};
+
+inline void logTlsDiagnostics(const char* stage, uint16_t port, LanTlsClient& client, int httpStatus) {
+  char utcBuf[32]{};
+  time_t epochNow = 0;
+  formatUtcNow(utcBuf, sizeof(utcBuf), epochNow);
+
+  char tlsError[128]{};
+  const int tlsCode = client.lastError(tlsError, sizeof(tlsError));
+  const auto& v = client.verifyState();
+
+  static char caFp[96]{};
+  if (!caFp[0]) computeCaSha256(caFp, sizeof(caFp));
+
+  Serial.printf("TLS diag [%s] utc=%s (epoch=%ld) endpoint=%s:%u mode=%s\n",
+                stage, utcBuf, static_cast<long>(epochNow),
+                v.expectedHost[0] ? v.expectedHost : SERVER_HOST,
+                static_cast<unsigned>(port),
+                v.hasExpectedIp ? "ipv4-san" : "dns");
+  Serial.printf("TLS diag [%s] tlsErr=%d (%s) httpStatus=%d\n",
+                stage, tlsCode, tlsError[0] ? tlsError : "none", httpStatus);
+  Serial.printf("TLS diag [%s] verifyRan=%d caFlags=0x%08lX leafRaw=0x%08lX leafFinal=0x%08lX ipSanMatch=%d\n",
+                stage, v.callbackRan ? 1 : 0,
+                static_cast<unsigned long>(v.caFlags),
+                static_cast<unsigned long>(v.leafRawFlags),
+                static_cast<unsigned long>(v.leafFinalFlags),
+                v.ipSanMatched ? 1 : 0);
+  Serial.printf("TLS diag [%s] caSha256=%s\n", stage, caFp);
+
+  const uint32_t combinedFlags = v.caFlags | v.leafFinalFlags;
+  if (combinedFlags != 0) {
+    char info[256]{};
+    mbedtls_x509_crt_verify_info(info, sizeof(info), " ! ", combinedFlags);
+    Serial.printf("TLS diag [%s] verifyInfo:%s\n", stage, info);
+  }
+  if (v.hasLeafCert) {
+    char leafFp[96]{};
+    formatSha256Hex(v.leafSha256, leafFp, sizeof(leafFp));
+    Serial.printf("TLS diag [%s] leafValid=%s..%s leafSha256=%s\n",
+                  stage, v.leafNotBefore, v.leafNotAfter, leafFp);
+  }
+}
+
 inline bool heartbeat(String& session) {
-  WiFiClientSecure secure;
+  LanTlsClient secure;
   secure.setCACert(ROOT_CA);
   secure.setHandshakeTimeout(5);
   HTTPClient http;
@@ -51,7 +229,9 @@ inline bool heartbeat(String& session) {
   http.addHeader("X-Device-Key", DEVICE_KEY);
   const int status = http.POST("");
   if (status != 200) {
-    Serial.printf("LAN heartbeat HTTP=%d\n", status);
+    Serial.printf("LAN heartbeat HTTP=%d (%s)\n",
+                  status, HTTPClient::errorToString(status).c_str());
+    if (status < 0) logTlsDiagnostics("https-heartbeat", 5443, secure, status);
     http.end();
     return false;
   }
@@ -112,11 +292,12 @@ inline bool readPacket(WiFiClientSecure& c, uint8_t expected, Mqtt5::Body& body)
 // True = received explicit PUBACK; false = delivery unknown or connect failure.
 // Non-success reason codes are returned to caller; never silently accepted.
 inline bool publish(const String& json, uint8_t& reason) {
-  WiFiClientSecure secure;
+  LanTlsClient secure;
   secure.setCACert(ROOT_CA);
   secure.setHandshakeTimeout(5);
   if (!secure.connect(SERVER_HOST, 8883, 5000)) {
     Serial.println("MQTT TLS connect failed");
+    logTlsDiagnostics("mqtt-tls", 8883, secure, 0);
     return false;
   }
   Mqtt5::Body request, response;
@@ -172,24 +353,45 @@ inline void worker(void*) {
   snprintf(bootId, sizeof(bootId), "%08lx%08lx%08lx%08lx",
     (unsigned long)esp_random(), (unsigned long)esp_random(),
     (unsigned long)esp_random(), (unsigned long)esp_random());
-  uint32_t sequence = 0, observedAt = 0, pendingAt = 0;
+  uint32_t sequence = 0, observedAt = 0, pendingAt = 0, ntpRequestedAt = 0;
   bool timeStarted = false;
+  bool tlsBannerPrinted = false;
   String session, pending, pendingId;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
+      timeStarted = false;
       Serial.println("LAN waiting for Wi-Fi");
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
     }
-    if (!timeStarted) {
+    const uint32_t loopNow = millis();
+    if (!timeStarted || (time(nullptr) < MinValidEpochUtc && due(loopNow, ntpRequestedAt, NtpRetryMs))) {
       // Only clock synchronization uses external NTP; measurements stay on LAN.
-      configTime(0, 0, NTP_SERVER);
+      configTime(0, 0, NTP_SERVER, "time.google.com", "time.cloudflare.com");
       timeStarted = true;
+      ntpRequestedAt = loopNow;
     }
-    if (time(nullptr) < 1700000000) {
-      Serial.println("LAN waiting for UTC clock (NTP)");
+    if (time(nullptr) < MinValidEpochUtc) {
+      char utcBuf[32]{};
+      time_t epochNow = 0;
+      formatUtcNow(utcBuf, sizeof(utcBuf), epochNow);
+      Serial.printf("LAN waiting for UTC clock (NTP) currentUtc=%s epoch=%ld\n",
+                    utcBuf, static_cast<long>(epochNow));
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
+    }
+    if (!tlsBannerPrinted) {
+      char utcBuf[32]{};
+      time_t epochNow = 0;
+      formatUtcNow(utcBuf, sizeof(utcBuf), epochNow);
+      uint8_t ipTmp[4]{};
+      const bool isIpv4 = TlsVerify::parseIpv4(SERVER_HOST, ipTmp);
+      char caFp[96]{};
+      computeCaSha256(caFp, sizeof(caFp));
+      Serial.printf("LAN TLS config utc=%s (epoch=%ld) host=%s https=5443 mqtt=8883 mode=%s caSha256=%s\n",
+                    utcBuf, static_cast<long>(epochNow), SERVER_HOST,
+                    isIpv4 ? "ipv4-san" : "dns", caFp);
+      tlsBannerPrinted = true;
     }
     String current;
     if (heartbeat(current)) {
