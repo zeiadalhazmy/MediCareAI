@@ -616,11 +616,20 @@ def main() -> int:
         page.set_viewport_size({"width": 1440, "height": 900})
         page.locator("#voice-assistant-card").wait_for(state="visible", timeout=10000)
 
-        # Explicitly select args.device_id and send a fresh heartbeat so the selected device is online
+        # Explicitly wait for args.device_id to load, select it, and ensure an active session + online heartbeat
         dev_btn = page.locator(f"[data-action='select-device'][data-device-id='{args.device_id}']")
-        if dev_btn.count() > 0:
-            dev_btn.click()
-        if page.locator("[data-action='start-session']").count() > 0:
+        dev_btn.wait_for(state="visible", timeout=10000)
+        dev_btn.first.click()
+        wait_until(
+            page,
+            lambda: (
+                page.locator("[data-action='finish-session']").count() > 0
+                or page.locator("[data-action='start-session']:not([disabled])").count() > 0
+            ),
+            10.0,
+            "Expected active session controls to become ready for selected device",
+        )
+        if page.locator("[data-action='start-session']:not([disabled])").count() > 0:
             page.locator("[data-action='start-session']").click()
             page.locator("[data-action='finish-session']").wait_for(state="visible", timeout=10000)
 
