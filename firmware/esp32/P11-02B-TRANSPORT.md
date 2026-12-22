@@ -65,11 +65,11 @@ pin, API or architecture change):
   Serial diagnostics every two seconds; use Arduino Core Debug Level None for
   hardware timing checks. Check maxPulseGapMs, rawBpm/rawSpO2 and filteredSurfaceC.
 - Require a stable IR detection (300 ms on / 500 ms off). Clear the temperature
-  window when the target disappears; report the median of three valid surface
-  reports only if their spread is at most 1.5 C. The detector must actually view
+  window when the target disappears; report the median of up to five recent surface reports only when at least
+  three values around the median agree within 1.5 C. The detector must actually view
   the same target as the thermometer.
-- Median of three distinct valid beat estimates; reject unstable windows
-  (BPM spread > 15 or SpO2 > 4 percentage points), clear on invalid signal,
+- Median of up to five distinct valid beat estimates; require at least three
+  recent estimates around the median within 15 BPM / 4 SpO2 percentage points, clear on invalid signal,
   on a 3-second beat timeout or upon session-change generation. These are
   **experimental engineering stability heuristics**, not validated clinical
   thresholds, finger-contact detection or calibration. Do not force normal values.

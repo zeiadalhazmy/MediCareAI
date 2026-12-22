@@ -38,7 +38,7 @@ uint32_t sensorGeneration = 0;
 bool pulseServiced = false;
 bool beatPending = false;
 SensorQuality::DebouncedObject objectFilter;
-SensorQuality::Window<3> surfaceWindow;
+SensorQuality::Window<5> surfaceWindow;
 SensorQuality::PulseWindow pulseWindow;
 
 bool elapsed(uint32_t now, uint32_t since, uint32_t interval) {
@@ -93,7 +93,7 @@ void reportSensors(uint32_t now) {
   float filteredSurface = NAN;
   if (surfaceRawValid && objectDetected) surfaceWindow.push(static_cast<float>(surface));
   else surfaceWindow.clear();
-  // Three reports, median only after a steady target; no clamping or invented offset.
+  // Median from up to five reports, requiring three consistent recent values.
   const bool surfaceCandidate = surfaceWindow.estimate(1.5f, filteredSurface);
 
 #ifdef MEDICARE_LAN_ENABLED

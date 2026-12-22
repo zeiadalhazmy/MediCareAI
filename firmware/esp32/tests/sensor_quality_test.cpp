@@ -16,7 +16,7 @@ int main() {
   assert(!detector.update(false, 1200));
   detector.reset(true, UINT32_MAX - 100);
   assert(detector.update(true, 200));
-  Window<3> surface;
+  Window<5> surface;
   float value = 0;
   surface.push(31); surface.push(31.2f);
   assert(!surface.estimate(1.5, value));
@@ -24,7 +24,14 @@ int main() {
   assert(!surface.estimate(1.5, value));
   surface.push(31.3f); surface.push(31.1f); surface.push(31.2f);
   assert(surface.estimate(1.5, value) && value == 31.2f);
+  surface.push(40); surface.push(41);
+  // Two changed reports do not yet outweigh the three steady reports.
+  assert(surface.estimate(1.5, value) && value == 31.3f);
+  surface.push(40.5f);
+  assert(surface.estimate(1.5, value) && value == 40);
   surface.clear(); assert(!surface.estimate(1.5, value));
+  surface.push(31); surface.push(39); surface.push(43); surface.push(32); surface.push(40);
+  assert(!surface.estimate(1.5, value));
   surface.push(NAN); assert(!surface.estimate(1.5, value));
 
   PulseWindow pulse;
@@ -36,7 +43,7 @@ int main() {
   pulse.onBeat(2700, 69, 94);
   assert(pulse.estimate(2800, bpm, spo2) && bpm == 69 && spo2 == 94);
   pulse.onBeat(3500, 39, 94);
-  assert(!pulse.estimate(3600, bpm, spo2));
+  assert(pulse.estimate(3600, bpm, spo2) && bpm == 69);
   pulse.onBeat(4400, 69, 94);
   pulse.onBeat(5300, 68, 95);
   pulse.onBeat(6200, 70, 94);

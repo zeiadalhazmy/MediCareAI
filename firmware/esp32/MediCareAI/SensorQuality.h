@@ -35,17 +35,29 @@ template <size_t N> class Window {
     if (count_ < N) ++count_;
   }
   bool estimate(float maxSpread, float& result) const {
-    if (count_ < N) return false;
+    // Require a majority of three mutually consistent recent samples.
+    // A single outlier must not blank an otherwise steady stream.
+    constexpr size_t required = 3;
+    static_assert(N >= required, "window must contain at least three samples");
+    if (count_ < required) return false;
     float sorted[N];
-    for (size_t i = 0; i < N; ++i) {
+    for (size_t i = 0; i < count_; ++i) {
       size_t j = i;
       while (j > 0 && sorted[j-1] > values_[i]) {
         sorted[j] = sorted[j-1]; --j;
       }
       sorted[j] = values_[i];
     }
-    if (sorted[N-1] - sorted[0] > maxSpread) return false;
-    result = sorted[N/2];
+    const size_t middle = count_ / 2;
+    bool consistent = false;
+    for (size_t i = 0; i + required <= count_; ++i) {
+      if (i <= middle && middle < i + required &&
+          sorted[i + required - 1] - sorted[i] <= maxSpread) {
+        consistent = true; break;
+      }
+    }
+    if (!consistent) return false;
+    result = sorted[middle];
     return true;
   }
  private:
@@ -72,7 +84,7 @@ class PulseWindow {
     return true;
   }
  private:
-  Window<3> bpm_, spo2_;
+  Window<5> bpm_, spo2_;
   uint32_t lastBeat_ = 0;
   bool seen_ = false;
 };

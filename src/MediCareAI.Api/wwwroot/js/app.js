@@ -128,6 +128,16 @@ export function mountApp(root, deps = {}) {
     }
   }
 
+  function updateReadingAge() {
+    const age = root.querySelector('#reading-age');
+    if (!age) return;
+    const received = Date.parse(age.dataset.received);
+    const value = Number.isFinite(received)
+      ? ` (منذ ${Math.max(0, Math.floor((serverNowMs() - received) / 1000))} ث)`
+      : '';
+    if (age.textContent !== value) age.textContent = value;
+  }
+
   function startConnectivityTimer() {
     if (connectivityTimerId !== null || destroyed || !state.auth) return;
     connectivityTimerId = setInterval(() => {
@@ -147,6 +157,7 @@ export function mountApp(root, deps = {}) {
       // Update freshness even if connection status did not change.
       if (mountedShellMode && mountedShellMode.startsWith('dashboard:')) {
         setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
+        updateReadingAge();
       }
     }, 1000);
   }
@@ -1283,9 +1294,6 @@ export function mountApp(root, deps = {}) {
 
     const now = serverNowMs();
     const assessment = assessReading(displayedReading, now, active ? 12000 : undefined);
-    const lastSampleAge = displayedReading
-      ? Math.max(0, Math.floor((now - Date.parse(displayedReading.receivedAtUtc)) / 1000))
-      : null;
     const canStart = Boolean(dev?.active && !active && state.busyAction === null);
 
     const metricTag = (field, isPresent) => {
@@ -1433,7 +1441,7 @@ export function mountApp(root, deps = {}) {
         ${
           displayedReading
             ? `<footer class="reading-footer">
-                <span>آخر تحديث: ${escapeHtml(formatUtcTimestamp(displayedReading.receivedAtUtc))}${active && Number.isFinite(lastSampleAge) ? ` (منذ ${lastSampleAge} ث)` : ''}</span>
+                <span>آخر تحديث: ${escapeHtml(formatUtcTimestamp(displayedReading.receivedAtUtc))}${active ? `<span id="reading-age" data-received="${escapeHtml(displayedReading.receivedAtUtc)}"></span>` : ''}</span>
                 <span>المصدر: ${
                   displayedReading.source === 'simulation'
                     ? 'محاكاة (simulation)'
@@ -1907,6 +1915,7 @@ export function mountApp(root, deps = {}) {
     } else if (targetMode.startsWith('dashboard:')) {
       updateMobileTabsAndSlots();
       setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
+      updateReadingAge();
       setHtmlIfChanged(root.querySelector('#slot-history'), renderHistoryPanel());
       updateDevicesPanel();
       updateChatPanel();
