@@ -61,8 +61,8 @@ public sealed class AssistantUseCases(
             var emergencyTimestamp = DateTimeOffset.UtcNow;
             var emergencySaved = store.TryAppendAssistantTurn(
                 sessionId,
-                new AssistantMessageRecord(Guid.NewGuid(), "user", message, "policy", nowUtc, channel),
-                new AssistantMessageRecord(emergencyReplyId, "assistant", emergencyReply, "policy", emergencyTimestamp, channel),
+                new AssistantMessageRecord(Guid.NewGuid(), "user", message, "policy", nowUtc),
+                new AssistantMessageRecord(emergencyReplyId, "assistant", emergencyReply, "policy", emergencyTimestamp),
                 AssistantPolicy.MaxUserTurnsPerSession,
                 channel);
 
@@ -172,8 +172,8 @@ public sealed class AssistantUseCases(
         var replyTimestamp = DateTimeOffset.UtcNow;
         var saved = store.TryAppendAssistantTurn(
             sessionId,
-            new AssistantMessageRecord(Guid.NewGuid(), "user", message, providerResult.Provider, nowUtc, channel),
-            new AssistantMessageRecord(replyId, "assistant", providerResult.Reply, providerResult.Provider, replyTimestamp, channel),
+            new AssistantMessageRecord(Guid.NewGuid(), "user", message, providerResult.Provider, nowUtc),
+            new AssistantMessageRecord(replyId, "assistant", providerResult.Reply, providerResult.Provider, replyTimestamp),
             AssistantPolicy.MaxUserTurnsPerSession,
             channel);
 

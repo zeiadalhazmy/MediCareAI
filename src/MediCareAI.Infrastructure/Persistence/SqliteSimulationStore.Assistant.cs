@@ -60,8 +60,7 @@ public sealed partial class SqliteSimulationStore
         r.GetString(1),
         r.GetString(2),
         r.GetString(3),
-        DateTimeOffset.Parse(r.GetString(4), CultureInfo.InvariantCulture),
-        r.GetString(5));
+        DateTimeOffset.Parse(r.GetString(4), CultureInfo.InvariantCulture));
 
     public int CountAssistantUserTurns(Guid sessionId, string channel = "text")
     {
@@ -135,9 +134,9 @@ public sealed partial class SqliteSimulationStore
     {
         using var connection = Open();
         using var cmd = Command(connection, """
-            SELECT id, role, content, provider, created_utc, channel
+            SELECT id, role, content, provider, created_utc
             FROM (
-                SELECT seq, id, role, content, provider, created_utc, channel
+                SELECT seq, id, role, content, provider, created_utc
                 FROM assistant_messages
                 WHERE session_id=$session AND channel=$channel
                 ORDER BY seq DESC
@@ -158,7 +157,7 @@ public sealed partial class SqliteSimulationStore
     {
         using var connection = Open();
         using var cmd = Command(connection, """
-            SELECT id, role, content, provider, created_utc, channel
+            SELECT id, role, content, provider, created_utc
             FROM assistant_messages
             WHERE session_id=$session AND channel=$channel
             ORDER BY seq ASC;
