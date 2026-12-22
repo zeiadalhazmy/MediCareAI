@@ -72,6 +72,14 @@ export function createBrowserVoiceAdapter(
   host = typeof window !== 'undefined' ? window : {},
 ) {
   let activeRecognition = null;
+  let activeLease = null;
+  let recognitionTimer = null;
+  function releaseRecognitionLease() {
+    if (recognitionTimer !== null) clearTimeout(recognitionTimer);
+    recognitionTimer = null;
+    activeLease?.release();
+    activeLease = null;
+  }
   let sttGeneration = 0;
   let ttsGeneration = 0;
   let speaking = false;
@@ -133,6 +141,7 @@ export function createBrowserVoiceAdapter(
 
   function cancelListening() {
     sttGeneration += 1;
+    releaseRecognitionLease();
     if (!activeRecognition) return;
     const current = activeRecognition;
     activeRecognition = null;
@@ -150,16 +159,18 @@ export function createBrowserVoiceAdapter(
       current.stop();
     } catch {
       activeRecognition = null;
+      releaseRecognitionLease();
     }
   }
 
-  function startListening(callbacks, lang = 'ar-SA') {
+  function startListening(callbacks, lang = 'ar-SA', lease = null) {
     if (speaking || host.speechSynthesis) {
       stopSpeaking();
     }
 
     const Ctor = getRecognitionCtor();
     if (!Ctor) {
+      lease?.release();
       callbacks.onError({
         code: 'stt-unsupported',
         message: 'المتصفح الحالي لا يدعم تحويل الكلام إلى نص (STT). الإدخال النصي متاح دائمًا.',
@@ -172,7 +183,9 @@ export function createBrowserVoiceAdapter(
     }
 
     const gen = ++sttGeneration;
-    const recognition = new Ctor();
+    let recognition;
+    try { recognition = new Ctor(); }
+    catch { lease?.release(); callbacks.onError(mapSttError('unknown')); return; }
     recognition.lang = lang;
     recognition.continuous = false;
     recognition.interimResults = true;
@@ -201,28 +214,43 @@ export function createBrowserVoiceAdapter(
     recognition.onerror = (event) => {
       if (activeRecognition === recognition) {
         activeRecognition = null;
+        releaseRecognitionLease();
       }
       if (gen !== sttGeneration) return;
-      callbacks.onError(mapSttError(event.error));
+      callbacks.onError(lease && !['not-allowed', 'service-not-allowed', 'no-speech', 'aborted'].includes(event.error)
+        ? {code: 'track-unavailable', message: 'تعذر الالتقاط المتصل؛ سأستمع مجددًا.'}
+        : mapSttError(event.error));
     };
 
     recognition.onend = () => {
       if (activeRecognition === recognition) {
         activeRecognition = null;
+        releaseRecognitionLease();
       }
       if (gen !== sttGeneration) return;
       callbacks.onEnd?.();
     };
 
     activeRecognition = recognition;
+    activeLease = lease;
     try {
-      recognition.start();
+      if (lease) {
+        // If track input is unavailable the application falls back to ordinary STT.
+        if (lease.track.readyState !== 'live') throw Error('expired track');
+        recognitionTimer = setTimeout(() => {
+          if (gen !== sttGeneration) return;
+          cancelListening();
+          callbacks.onError({code: 'no-speech', message: 'انتهت مهلة الالتقاط.'});
+        }, 28000);
+        recognition.start(lease.track);
+      } else recognition.start();
     } catch {
       if (activeRecognition === recognition) {
         activeRecognition = null;
+        releaseRecognitionLease();
       }
       if (gen === sttGeneration) {
-        callbacks.onError(mapSttError('unknown'));
+        callbacks.onError(lease ? {code: 'track-unavailable', message: 'تعذر الالتقاط المتصل؛ سأستمع مجددًا.'} : mapSttError('unknown'));
       }
     }
   }

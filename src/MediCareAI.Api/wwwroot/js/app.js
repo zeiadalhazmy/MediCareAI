@@ -327,7 +327,7 @@ export function mountApp(root, deps = {}) {
     const greeting =
       'مرحبًا بك في المساعد الصوتي لـ MediCareAI. جهاز الفحص متصل وجاهز الآن. يمكنك قول ابدأ الفحص أو طرح أي سؤال صحي توعوي.';
     state.voiceLastGuidance = greeting;
-    speakVoiceAssistant(greeting, { resumeAfter: true });
+    speakVoiceAssistant(greeting, { resumeAfter: true, allowCloud: productExperience });
     return true;
   }
 
@@ -346,7 +346,7 @@ export function mountApp(root, deps = {}) {
       return;
     }
     const dev = selectedDevice();
-    const sess = selectedSession();
+    const sess = productExperience ? activeSession() : selectedSession();
     const readings = state.selectedSessionDetails?.session?.id === sess?.id
       ? state.selectedSessionDetails.readings
       : [];
@@ -359,7 +359,7 @@ export function mountApp(root, deps = {}) {
     });
     if (!cue) return;
     state.voiceLastGuidance = cue.text;
-    speakVoiceAssistant(cue.text, { resumeAfter: true });
+    speakVoiceAssistant(cue.text, { resumeAfter: true, allowCloud: productExperience && cue.key !== 'offline' });
   }
 
   function scheduleVoiceAutoResume(opEpoch, expectedModeSeq, delay = voiceResumeDelayMs) {
@@ -434,10 +434,7 @@ export function mountApp(root, deps = {}) {
           if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
           state.voiceAssistantStatus = 'speaking';
           render();
-          if (productExperience) void bargeIn.start(() => {
-            if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || !state.voiceAssistantActive) return;
-            interruptVoiceReply();
-          });
+
         },
         onEnd: () => {
           if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
@@ -465,34 +462,44 @@ export function mountApp(root, deps = {}) {
           if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
         },
       };
+    if (productExperience) void bargeIn.start(lease => {
+      if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || !state.voiceAssistantActive) {
+        lease?.release();
+        return;
+      }
+      interruptVoiceReply(lease);
+    });
     if (useCloud) {
       state.voiceAssistantStatus = 'processing';
       render();
-      void bargeIn.start(() => {
-        if (!destroyed && opEpoch === authEpoch && activeTtsOp?.opId === opId) interruptVoiceReply();
-      });
       void cloudSpeech.speak(text, {
         ...callbacks,
         onFallback: (remaining) => {
           if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-          bargeIn.stop();
           voice.speak(remaining, callbacks, detectSpokenLang(remaining));
         },
       });
     } else voice.speak(text, callbacks, detectSpokenLang(text));
   }
 
-  function interruptVoiceReply() {
-    if (!state.voiceAssistantActive || state.voiceAssistantMuted) return;
+  function interruptVoiceReply(lease = null) {
+    if (!state.voiceAssistantActive || state.voiceAssistantMuted || destroyed || !state.auth) {
+      lease?.release();
+      return;
+    }
     stopVoiceAssistantActivity('ready');
     state.voiceCaption = 'تفضل، أستمع إليك.';
     render();
-    scheduleVoiceAutoResume(authEpoch, voiceModeSeq, 150);
+    if (lease) startVoiceAssistantListening(lease);
+    else scheduleVoiceAutoResume(authEpoch, voiceModeSeq, 150);
   }
 
-  function startVoiceAssistantListening() {
-    if (!state.voiceAssistantActive || destroyed || !state.auth || state.voiceAssistantMuted) return;
-    if (state.voiceAssistantStatus === 'processing') return;
+  function startVoiceAssistantListening(lease = null) {
+    if (!state.voiceAssistantActive || destroyed || !state.auth || state.voiceAssistantMuted ||
+        state.voiceAssistantStatus === 'processing' || (typeof document !== 'undefined' && document.hidden)) {
+      lease?.release();
+      return;
+    }
     const opEpoch = authEpoch;
     const modeSeq = ++voiceModeSeq;
     clearVoiceResumeTimer();
@@ -501,6 +508,7 @@ export function mountApp(root, deps = {}) {
 
     const voiceCaps = voice.getCapabilities();
     if (!voiceCaps.sttSupported) {
+      lease?.release();
       state.voiceAssistantError = 'المتصفح الحالي لا يدعم الميكروفون عبر Web Speech (STT). يمكنك استخدام الدردشة النصية.';
       state.voiceAssistantStatus = 'ready';
       render();
@@ -545,7 +553,8 @@ export function mountApp(root, deps = {}) {
           updateVoiceAssistantPanel();
           if (isFinal) {
             activeSttOp = null;
-            voice.stopListening();
+            if (productExperience) voice.cancelListening();
+            else voice.stopListening();
             submitIfReady(transcript);
           }
         },
@@ -573,6 +582,12 @@ export function mountApp(root, deps = {}) {
           if (destroyed || opEpoch !== authEpoch || activeSttOp?.opId !== opId) return;
           activeSttOp = null;
           state.voiceInterimTranscript = '';
+          if (lease && err.code === 'track-unavailable') {
+            state.voiceAssistantStatus = 'ready';
+            render();
+            scheduleVoiceAutoResume(opEpoch, modeSeq);
+            return;
+          }
           if (err.code === 'no-speech' && state.voiceAssistantActive && !state.voiceAssistantMuted) {
             state.voiceAssistantStatus = 'ready';
             render();
@@ -593,6 +608,7 @@ export function mountApp(root, deps = {}) {
         },
       },
       'ar-SA',
+      lease,
     );
   }
 
@@ -710,7 +726,7 @@ export function mountApp(root, deps = {}) {
 
     // 3. Conversational health assistant over independent channel='voice'
     if (productExperience && /^(?:من أنت|من انت|ما اسمك|ما إسمك|ايش اسمك|إيش اسمك|اسمك|ما هو اسمك)[؟?!.\s]*$/u.test(trimmed)) {
-      speakVoiceAssistant('أنا ميدي كير إيه آي، مساعدك الصحي التعليمي. أساعدك في الفحص التجريبي والتوعية الصحية.', { resumeAfter: true });
+      speakVoiceAssistant('أنا ميدي كير إيه آي، مساعدك الصحي التعليمي. أساعدك في الفحص التجريبي والتوعية الصحية.', { resumeAfter: true, allowCloud: true });
       return;
     }
     if (!sess && !productExperience) {
@@ -747,8 +763,9 @@ export function mountApp(root, deps = {}) {
       if (productExperience) {
         const controller = new AbortController();
         voiceRequest = controller;
-        void bargeIn.start(() => {
-          if (!destroyed && opEpoch === authEpoch && modeSeq === voiceModeSeq && voiceRequest === controller) interruptVoiceReply();
+        void bargeIn.start(lease => {
+          if (!destroyed && opEpoch === authEpoch && modeSeq === voiceModeSeq && voiceRequest === controller) interruptVoiceReply(lease);
+          else lease?.release();
         });
         try {
           response = await api.sendVoiceConversation({
@@ -819,7 +836,7 @@ export function mountApp(root, deps = {}) {
     const greeted = maybeGreetConnectedDevice();
     if (!greeted) {
       if (productExperience && !activeSession()) {
-        speakVoiceAssistant('مرحبًا، أنا ميدي كير. تفضل بالسؤال عن صحتك، أو اطلب بدء الفحص.', { resumeAfter: true });
+        speakVoiceAssistant('مرحبًا، أنا ميدي كير. تفضل بالسؤال عن صحتك، أو اطلب بدء الفحص.', { resumeAfter: true, allowCloud: true });
         return;
       }
       if (productExperience && activeSession()) maybeTriggerExamGuidance();
@@ -2268,8 +2285,8 @@ export function mountApp(root, deps = {}) {
           <input type="checkbox" id="voice-external-ai-consent-toggle" />
           <span>أوافق على إرسال نص كلامي وسياق القياسات التجريبية إلى مزود الذكاء الاصطناعي الخارجي (Groq). لا أذكر معلومات تعريفية أو صحية شخصية.</span>
         </label>
-        ${productExperience ? '<label class="voice-toggle" id="slot-cloud-speech-wrap" hidden><input type="checkbox" id="cloud-speech-consent-toggle" /> <span>استخدام صوت نورة العربي من Groq (يُرسل نص الرد للنطق وقد تُحتسب تكلفة؛ صوت المتصفح بديل).</span></label>' : ''}
-        ${productExperience ? '<div class="product-exam-links" id="product-exam-links"></div><p class="product-disclosure">الحوار هنا مؤقت ولا يُحفظ في قاعدة بيانات التطبيق. قد يعالج المتصفح الكلام عبر خدماته الصوتية؛ وعند الموافقة يُرسل النص وسياق قصير إلى مزود الذكاء الاصطناعي.</p>' : `<p class="muted-text">
+        ${productExperience ? '<label class="voice-toggle" id="slot-cloud-speech-wrap" hidden><input type="checkbox" id="cloud-speech-consent-toggle" /> <span>استخدام صوت نورة العربي من Groq (يُرسل نص الرد والتعليمات العامة للنطق وقد تُحتسب تكلفة؛ صوت المتصفح بديل).</span></label>' : ''}
+        ${productExperience ? '<div id="product-guided-progress" class="product-guided-progress" hidden></div><div class="product-exam-links" id="product-exam-links"></div><p class="product-disclosure">الحوار هنا مؤقت ولا يُحفظ في قاعدة بيانات التطبيق. قد يعالج المتصفح الكلام عبر خدماته الصوتية؛ وعند الموافقة يُرسل النص وسياق قصير إلى مزود الذكاء الاصطناعي.</p>' : `<p class="muted-text">
           مساعد صوتي مستقل عن الدردشة النصية بسجل منفصل • يستخدم ميكروفون وسماعة الجهاز عبر المتصفح ولا يرفع الصوت الخام إلى Groq • إرشادات الفحص الحتمية محلية بالكامل.
         </p>`}
         <div id="slot-voice-assistant-alerts"></div>
@@ -2759,6 +2776,16 @@ export function mountApp(root, deps = {}) {
         if (Number.isFinite(progress.results[field]))
           results.push(`<div>${label}<strong>${escapeHtml(String(progress.results[field]))} ${unit}</strong></div>`);
       }
+    }
+    const guidance = root.querySelector('#product-guided-progress');
+    if (guidance) {
+      const current = active && progress?.sessionId === active.id;
+      guidance.hidden = !current;
+      if (current) {
+        const step = progress.step;
+        const heading = progress.offline ? 'الفحص متوقف مؤقتًا' : step >= 3 ? 'اكتملت القياسات التجريبية' : `الخطوة ${step + 1} من 3`;
+        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(progress.instruction)}</span><div class="product-guided-track" aria-hidden="true">${[0,1,2].map(i => `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('')}</div>`);
+      } else setHtmlIfChanged(guidance, '');
     }
     const result = root.querySelector('#product-result');
     if (result) {

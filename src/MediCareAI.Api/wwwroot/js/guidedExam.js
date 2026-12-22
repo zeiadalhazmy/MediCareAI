@@ -67,5 +67,6 @@ export function createGuidedExamController({ cooldownMs = 15000 } = {}) {
     }
     return null;
   }
-  return { reset, evaluate, progress: () => ({ sessionId, step, results: {...results} }) };
+  return { reset, evaluate, progress: () => ({ sessionId, step, results: {...results}, offline: disconnected,
+    instruction: disconnected ? 'انتظر عودة اتصال جهاز الفحص.' : step >= steps.length ? 'يمكنك الاطلاع على النتائج أو طلب إنهاء الفحص.' : steps[step].text }) };
 }

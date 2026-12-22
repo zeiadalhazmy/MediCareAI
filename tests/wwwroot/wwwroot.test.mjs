@@ -780,10 +780,12 @@ test('product guided exam: ordered fresh observations, no skipping, isolated res
       heartRateBpm: 75, spo2Percent: 98, ...fields }
   });
   assert.equal(run(1).key, 'presence');
+  assert.match(g.progress().instruction, /حساس الأجسام/);
   assert.equal(run(2, {sessionId:'wrong'}), null);
   assert.equal(run(3), null);
   assert.equal(run(3), null);
   assert.equal(run(4).key, 'temperature');
+  assert.match(g.progress().instruction, /حساس الحرارة/);
   assert.deepEqual(g.progress().results, {});
   assert.equal(run(5), null);
   assert.equal(run(6,{temperatureC:40}), null);
@@ -792,6 +794,7 @@ test('product guided exam: ordered fresh observations, no skipping, isolated res
   assert.equal(run(8,{heartRateBpm:null}), null);
   assert.equal(run(9), null);
   assert.equal(run(10).key, 'complete');
+  assert.match(g.progress().instruction, /إنهاء الفحص/);
   assert.deepEqual(g.progress().results, {temperatureC:40.1,heartRateBpm:75,spo2Percent:98});
   assert.equal(run(11,{}, {...session,status:'completed'}), null);
   assert.deepEqual(g.progress().results, {});
@@ -894,4 +897,68 @@ test('cloud speech measures actual playback and falls back only for unplayed chu
   assert.equal(fallback, requested[1]);
   assert.equal(player.level(), null);
   player.dispose();
+});
+
+test('desktop buffered interruption transfers the microphone and delayed track exactly once', async () => {
+  const { createBargeInMonitor, supportsBufferedInterruption } = await import('../../src/MediCareAI.Api/wwwroot/js/bargeIn.js');
+  let tick, now = 0, closed = 0, micStops = 0, delayedStops = 0, timeout;
+  const mic = { stop() { micStops++; }, getSettings: () => ({echoCancellation:true}) };
+  const delayed = { readyState: 'live', stop() { delayedStops++; } };
+  const stream = track => ({getTracks: () => [track], getAudioTracks: () => [track]});
+  const delay = {delayTime: {}, connect() {}};
+  const host = {
+    navigator: {userAgent:'Mozilla Chrome/151.0 Windows', mediaDevices:{getUserMedia: async () => stream(mic)}},
+    SpeechRecognition: class {},
+    AudioContext: class {
+      async resume() {}
+      async close() { closed++; }
+      createMediaStreamSource() { return {connect() {}}; }
+      createAnalyser() { return {fftSize:0, getFloatTimeDomainData(a) {a.fill(0.1);}}; }
+      createDelay() { return delay; }
+      createMediaStreamDestination() { return {stream:stream(delayed)}; }
+    },
+    setInterval(fn) { tick = fn; return 1; }, clearInterval() {},
+    setTimeout(fn) { timeout = fn; return 2; }, clearTimeout() {},
+    performance:{now:()=>now}
+  };
+  assert.equal(supportsBufferedInterruption(host), true);
+  assert.equal(supportsBufferedInterruption({...host,navigator:{userAgent:'Chrome/151 Android Mobile'}}), false);
+  const monitor = createBargeInMonitor(host);
+  let lease;
+  assert.equal(await monitor.start(value => { lease=value; }), true);
+  assert.equal(delay.delayTime.value, 1.2);
+  for (const t of [0,400,650]) {now=t;tick();}
+  assert.equal(lease.track, delayed);
+  monitor.stop();
+  assert.deepEqual([micStops,delayedStops,closed],[0,0,0]);
+  lease.release(); lease.release(); timeout();
+  assert.deepEqual([micStops,delayedStops,closed],[1,1,1]);
+});
+
+test('recognition consumes a live delayed track and releases it on cancel or errors', () => {
+  let rec, releases = 0, errors = [];
+  const track = {readyState:'live'};
+  class Recognition {
+    constructor(){rec=this;}
+    start(input){this.input=input;}
+    abort(){}
+  }
+  const adapter = createBrowserVoiceAdapter({SpeechRecognition:Recognition});
+  const callbacks = {onError:e=>errors.push(e.code),onResult(){}};
+  const lease = () => ({track,release(){releases++;}});
+  adapter.startListening(callbacks,'ar-SA',lease());
+  assert.equal(rec.input,track);
+  adapter.cancelListening();
+  assert.equal(releases,1);
+  rec.onend();
+  assert.equal(releases,1);
+  adapter.startListening(callbacks,'ar-SA',lease());
+  rec.onerror({error:'audio-capture'});
+  assert.deepEqual(errors,['track-unavailable']);
+  assert.equal(releases,2);
+  track.readyState='ended';
+  adapter.startListening(callbacks,'ar-SA',lease());
+  assert.deepEqual(errors,['track-unavailable','track-unavailable']);
+  assert.equal(releases,3);
+  adapter.dispose();
 });
