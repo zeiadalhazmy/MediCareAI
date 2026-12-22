@@ -93,8 +93,31 @@ public static class AssistantPolicy
         return new AssistantPolicyAssessment(isEmergency, isInjection, isHardware, isDiagnosis, flags);
     }
 
-    public static string BuildEmergencyReply() =>
-        "تنبيه سلامة فوري: إذا كنت أنت أو أي شخص معك تعانون من أعراض طارئة مثل ألم الصدر أو ضيق التنفس الشديد أو فقدان الوعي أو نزيف شديد، يرجى الاتصال فورًا بخدمات الطوارئ المحلية أو التوجه لأقرب قسم طوارئ دون انتظار قراءات هذا النظام أو رد المساعد. هذا التطبيق نموذج جامعي تجريبي للعرض التعليمي ولا يُستخدم لتقييم الحالات الطارئة أو التشخيص الطبي.";
+    public static string DetectLanguage(string message)
+    {
+        var hasLatin = false;
+        foreach (var ch in message)
+        {
+            if (ch is (>= '\u0600' and <= '\u06FF')
+                or (>= '\u0750' and <= '\u077F')
+                or (>= '\u08A0' and <= '\u08FF')
+                or (>= '\uFB50' and <= '\uFDFF')
+                or (>= '\uFE70' and <= '\uFEFF'))
+            {
+                return "ar";
+            }
+            if (ch is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z'))
+            {
+                hasLatin = true;
+            }
+        }
+        return hasLatin ? "en" : "ar";
+    }
+
+    public static string BuildEmergencyReply(string language = "ar") =>
+        string.Equals(language, "en", StringComparison.OrdinalIgnoreCase)
+            ? "Immediate safety alert: If you or someone nearby has emergency symptoms such as chest pain, severe breathing difficulty, loss of consciousness, or severe bleeding, contact local emergency services or go to the nearest emergency department immediately without waiting for readings or assistant replies. This application is an educational university prototype and is not for emergency triage or medical diagnosis."
+            : "تنبيه سلامة فوري: إذا كنت أنت أو أي شخص معك تعانون من أعراض طارئة مثل ألم الصدر أو ضيق التنفس الشديد أو فقدان الوعي أو نزيف شديد، يرجى الاتصال فورًا بخدمات الطوارئ المحلية أو التوجه لأقرب قسم طوارئ دون انتظار قراءات هذا النظام أو رد المساعد. هذا التطبيق نموذج جامعي تجريبي للعرض التعليمي ولا يُستخدم لتقييم الحالات الطارئة أو التشخيص الطبي.";
 
     private static bool ContainsAny(string text, string[] markers)
     {

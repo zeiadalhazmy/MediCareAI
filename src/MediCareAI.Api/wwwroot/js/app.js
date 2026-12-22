@@ -74,6 +74,7 @@ export function mountApp(root, deps = {}) {
     chatError: null,
     chatLocalError: null,
     sendingSessionId: null,
+    externalAiConsent: false,
 
     voiceError: null,
     isListening: false,
@@ -429,6 +430,7 @@ export function mountApp(root, deps = {}) {
     state.chatError = null;
     state.chatLocalError = null;
     state.sendingSessionId = null;
+    state.externalAiConsent = false;
     state.voiceError = null;
     state.isListening = false;
     state.isStoppingListening = false;
@@ -877,11 +879,15 @@ export function mountApp(root, deps = {}) {
     render();
 
     try {
-      const response = await api.sendAssistantChat({
+      const payload = {
         sessionId: targetSessionId,
         deviceId: targetDeviceId,
         message: trimmed,
-      });
+      };
+      if (state.capabilities?.aiExternalConsentRequired) {
+        payload.externalAiConsent = Boolean(state.externalAiConsent);
+      }
+      const response = await api.sendAssistantChat(payload);
       if (destroyed || opEpoch !== authEpoch) return;
 
       if (response.persisted) {
@@ -1603,6 +1609,10 @@ export function mountApp(root, deps = {}) {
             rows="2"
             maxlength="${MAX_MESSAGE_LENGTH}"
           ></textarea>
+          <label class="voice-toggle" id="slot-external-consent-wrap" hidden>
+            <input type="checkbox" id="external-ai-consent-toggle" />
+            <span id="external-ai-consent-label">أوافق على إرسال سياق القراءات التجريبية (دون بيانات شخصية) إلى مزود الذكاء الاصطناعي الخارجي (Groq).</span>
+          </label>
           <div class="chat-form-footer">
             <span class="muted-text">
               <span id="chat-char-count">0</span> / ${MAX_MESSAGE_LENGTH} حرف • يوقف التسجيل تلقائيًا عند تبديل الجلسة أو مغادرة المحادثة
@@ -1632,6 +1642,14 @@ export function mountApp(root, deps = {}) {
     const persistedTurns = countPersistedUserTurns(messages);
     const limitReached = persistedTurns >= MAX_NORMAL_TURNS;
     const aiAvailable = state.capabilities?.ai ?? false;
+    const aiMode = state.capabilities?.aiMode ?? 'unavailable';
+    const aiModel = state.capabilities?.aiModel ?? '';
+    const externalConsentRequired = Boolean(state.capabilities?.aiExternalConsentRequired);
+    const aiBadgeLabel = !aiAvailable
+      ? 'المزود غير متاح (الطوارئ تعمل)'
+      : aiMode === 'groq-external'
+        ? `Groq AI${aiModel ? ` (${aiModel})` : ''}`
+        : 'Fake Provider محلي';
     const voiceCaps = voice.getCapabilities();
     const draft = sid ? (state.draftsBySession[sid] ?? '') : '';
     const isSending = sid !== null && state.sendingSessionId === sid;
@@ -1652,7 +1670,7 @@ export function mountApp(root, deps = {}) {
           الحد العادي: ${persistedTurns} / ${MAX_NORMAL_TURNS}
         </span>
         <span class="pill ${aiAvailable ? 'pill-info' : 'pill-warn'}">
-          ${aiAvailable ? 'Fake Provider محلي' : 'المزود غير متاح (الطوارئ تعمل)'}
+          ${escapeHtml(aiBadgeLabel)}
         </span>
         ${
           state.speakingMessageId !== null
@@ -1677,6 +1695,11 @@ export function mountApp(root, deps = {}) {
     const autoSpeakInput = root.querySelector('#auto-speak-toggle');
     if (autoSpeakWrap) autoSpeakWrap.hidden = !voiceCaps.ttsSupported;
     if (autoSpeakInput) autoSpeakInput.checked = state.autoSpeakReplies;
+
+    const consentWrap = root.querySelector('#slot-external-consent-wrap');
+    const consentInput = root.querySelector('#external-ai-consent-toggle');
+    if (consentWrap) consentWrap.hidden = !externalConsentRequired;
+    if (consentInput) consentInput.checked = state.externalAiConsent;
 
     const alertsHtml = `
       ${
@@ -2072,6 +2095,12 @@ export function mountApp(root, deps = {}) {
   function handleChange(event) {
     if (event.target.id === 'auto-speak-toggle') {
       state.autoSpeakReplies = Boolean(event.target.checked);
+    } else if (event.target.id === 'external-ai-consent-toggle') {
+      state.externalAiConsent = Boolean(event.target.checked);
+      if (state.externalAiConsent) {
+        state.chatError = null;
+        render();
+      }
     }
   }
 

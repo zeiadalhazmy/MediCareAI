@@ -86,7 +86,7 @@ $settings = @{
     MEDICARE_USER_USERNAME = $null
     MEDICARE_USER_PASSWORD = $null
     MEDICARE_DB_PATH = (Join-Path $work 'demo.db')
-    MEDICARE_AI_PROVIDER = 'Fake'
+    MEDICARE_AI_PROVIDER = if ($env:MEDICARE_AI_PROVIDER) { $env:MEDICARE_AI_PROVIDER } else { 'Fake' }
 }
 $previous = @{}
 $scope = [System.EnvironmentVariableTarget]::Process

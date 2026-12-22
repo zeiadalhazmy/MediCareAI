@@ -9,7 +9,9 @@ public enum AssistantChatStatus
     NotFound,
     OwnershipConflict,
     LimitReached,
+    ConsentRequired,
     ProviderUnavailable,
+    ProviderRateLimited,
     ProviderTimeout,
     ProviderError
 }
@@ -48,10 +50,11 @@ public sealed class AssistantUseCases(
         var nowUtc = DateTimeOffset.UtcNow;
         var summary = SessionContextEvaluator.Evaluate(details, nowUtc, staleThreshold);
         var assessment = AssistantPolicy.Assess(message);
+        var language = AssistantPolicy.DetectLanguage(message);
 
         if (assessment.IsEmergency)
         {
-            var emergencyReply = AssistantPolicy.BuildEmergencyReply();
+            var emergencyReply = AssistantPolicy.BuildEmergencyReply(language);
             var emergencyReplyId = Guid.NewGuid();
             var emergencyTimestamp = DateTimeOffset.UtcNow;
             var emergencySaved = store.TryAppendAssistantTurn(
@@ -74,7 +77,7 @@ public sealed class AssistantUseCases(
                     emergencyReplyId,
                     sessionId,
                     details.Session.DeviceId,
-                    "ar",
+                    language,
                     emergencyReply,
                     "policy",
                     "emergency_override",
@@ -91,6 +94,18 @@ public sealed class AssistantUseCases(
             return new AssistantChatOutcome(
                 AssistantChatStatus.LimitReached,
                 ErrorMessage: $"Session conversation limit reached ({AssistantPolicy.MaxUserTurnsPerSession} messages).");
+        }
+
+        if (provider.RequiresExternalConsent && !input.ExternalAiConsent)
+        {
+            var consentMsg = string.Equals(language, "en", StringComparison.Ordinal)
+                ? "Explicit consent is required before sending anonymized session measurement context to the external AI provider. Local session data and emergency guidance remain available."
+                : "يلزم تأكيد الموافقة الصريحة قبل إرسال سياق القراءات التجريبية (دون بيانات شخصية) إلى مزود الذكاء الاصطناعي الخارجي. تبقى القراءات المحلية وإرشادات الطوارئ متاحة.";
+            return new AssistantChatOutcome(
+                AssistantChatStatus.ConsentRequired,
+                ErrorMessage: consentMsg,
+                ProviderName: provider.Name,
+                ProviderStatus: "consent_required");
         }
 
         var recentHistory = store.RecentAssistantMessages(sessionId, AssistantPolicy.RecentHistoryMessageLimit);
@@ -118,6 +133,10 @@ public sealed class AssistantUseCases(
                     ErrorMessage: "خدمة المساعد الذكي غير متاحة أو غير مهيأة حاليًا؛ يمكنك متابعة استعراض الجلسة والقراءات المحلية بشكل طبيعي.",
                     ProviderName: provider.Name,
                     ProviderStatus: "unavailable");
+            }
+            catch (AiProviderException ex)
+            {
+                return MapProviderException(ex, provider.Name);
             }
             catch (OperationCanceledException ex) when (!requestAborted.IsCancellationRequested)
             {
@@ -162,7 +181,7 @@ public sealed class AssistantUseCases(
                 replyId,
                 sessionId,
                 details.Session.DeviceId,
-                "ar",
+                language,
                 providerResult.Reply,
                 providerResult.Provider,
                 providerResult.ProviderStatus,
@@ -170,8 +189,55 @@ public sealed class AssistantUseCases(
                 replyTimestamp,
                 summary,
                 assessment.SafetyFlags,
-                true));
+                true,
+                providerResult.Model,
+                providerResult.Usage));
     }
+
+    private static AssistantChatOutcome MapProviderException(AiProviderException ex, string providerName) => ex.Kind switch
+    {
+        AiProviderFailureKind.Unavailable => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderUnavailable,
+            ErrorMessage: "خدمة المساعد الذكي غير متاحة أو غير مهيأة حاليًا؛ يمكنك متابعة استعراض الجلسة والقراءات المحلية بشكل طبيعي.",
+            ProviderName: providerName,
+            ProviderStatus: "unavailable"),
+        AiProviderFailureKind.AuthenticationFailed => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "تعذر التحقق من صلاحية مفتاح مزود الذكاء الاصطناعي على الخادم؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "auth_error",
+            FailureException: ex),
+        AiProviderFailureKind.RateLimited => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderRateLimited,
+            ErrorMessage: "تم تجاوز حد طلبات مزود الذكاء الاصطناعي مؤقتًا؛ يرجى المحاولة بعد قليل. تبقى القراءات المحلية متاحة.",
+            ProviderName: providerName,
+            ProviderStatus: "rate_limited",
+            FailureException: ex),
+        AiProviderFailureKind.UpstreamServerError => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "يواجه مزود الذكاء الاصطناعي عطلًا مؤقتًا؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "upstream_error",
+            FailureException: ex),
+        AiProviderFailureKind.NetworkError => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "تعذر الاتصال الشبكي بمزود الذكاء الاصطناعي؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "network_error",
+            FailureException: ex),
+        AiProviderFailureKind.InvalidResponse => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "أعاد مزود الذكاء الاصطناعي استجابة غير صالحة أو فارغة؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "invalid_response",
+            FailureException: ex),
+        _ => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "تعذر توليد رد المساعد الذكي مؤقتًا؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "error",
+            FailureException: ex)
+    };
 
     public AssistantHistoryResponse? GetHistory(Guid sessionId)
     {
