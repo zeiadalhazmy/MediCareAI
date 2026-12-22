@@ -21,6 +21,45 @@ jobs:
         run: dotnet build MediCareAI.slnx -c Release
       - name: Vanilla Web UI (wwwroot) unit and security tests
         run: node --test tests/wwwroot/wwwroot.test.mjs
+      - name: ESP32 firmware protocol and TLS IPv4 SAN verification tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          if grep -En "setInsecure[[:space:]]*\(" firmware/esp32/MediCareAI/*; then
+            echo "ERROR: setInsecure() is forbidden in ESP32 firmware"
+            exit 1
+          fi
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/mqtt5_packet_test.cpp -o "$temp/mqtt5_packet_test"
+          "$temp/mqtt5_packet_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/sensor_quality_test.cpp -o "$temp/sensor_quality_test"
+          "$temp/sensor_quality_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/indicators_test.cpp -o "$temp/indicators_test"
+          "$temp/indicators_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/tls_verify_test.cpp -o "$temp/tls_verify_test"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=MediCareAI LAN Demo CA" \
+            -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout "$temp/ca.key" -out "$temp/ca.pem" >/dev/null 2>&1
+          cat > "$temp/san.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          req_extensions = v3_req
+          prompt = no
+          [dn]
+          CN = 192.168.8.111
+          [v3_req]
+          subjectAltName = IP:192.168.8.111
+          basicConstraints = CA:FALSE
+          keyUsage = digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          EOF
+          openssl req -newkey rsa:2048 -nodes -keyout "$temp/server.key" -out "$temp/server.csr" -config "$temp/san.cnf" >/dev/null 2>&1
+          openssl x509 -req -in "$temp/server.csr" -CA "$temp/ca.pem" -CAkey "$temp/ca.key" -CAcreateserial \
+            -out "$temp/server.pem" -days 1 -extensions v3_req -extfile "$temp/san.cnf" >/dev/null 2>&1
+          openssl x509 -in "$temp/server.pem" -outform der -out "$temp/server.der"
+          "$temp/tls_verify_test" "$temp/server.der" 192.168.8.111 192.168.8.112
       - name: Install MQTT, SignalR and Playwright test clients
         run: |
           python3 -m venv /tmp/medicare-test-venv

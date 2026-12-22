@@ -13,3 +13,6 @@ appsettings.Local.json
 node_modules/
 src/MediCareAI.Web/dist/
 __pycache__/
+
+# Local ESP32 Wi-Fi credentials, device token and CA
+firmware/esp32/MediCareAI/DeviceSecrets.h

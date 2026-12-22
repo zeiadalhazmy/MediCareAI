@@ -1,0 +1,233 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_MLX90614.h>
+#include <MAX30100_PulseOximeter.h>
+#include <math.h>
+#include "SensorQuality.h"
+#include "Indicators.h"
+
+// P11: live experimental acquisition, local indicators, plus optional provisioned LAN transport.
+#if __has_include("DeviceSecrets.h")
+#include "LanTransport.h"
+#define MEDICARE_LAN_ENABLED 1
+#endif
+namespace Pins {
+constexpr uint8_t I2cSda = 21;
+constexpr uint8_t I2cScl = 22;
+constexpr uint8_t Object = 27;
+constexpr uint8_t Red = Indicators::DefaultRedPin;       // GPIO 18
+constexpr uint8_t Yellow = Indicators::DefaultYellowPin; // GPIO 19
+constexpr uint8_t Blue = Indicators::DefaultBluePin;     // GPIO 23
+constexpr uint8_t Buzzer = Indicators::DefaultBuzzerPin; // GPIO 25
+}
+
+// Indicator hardware configuration:
+// - LEDs are verified Active-HIGH.
+// - Buzzer on GPIO 25 is disabled by default until Active/Passive type and polarity are verified.
+constexpr bool LedActiveHigh = true;
+constexpr bool BuzzerEnabled = false;
+constexpr Indicators::BuzzerMode BuzzerType = Indicators::BuzzerMode::Active;
+constexpr bool BuzzerActiveHigh = true;
+
+constexpr uint32_t ReportMs = 1000;
+constexpr uint32_t DiagnosticMs = 2000;
+constexpr uint32_t MaxPulseServiceGapMs = 120;
+
+Adafruit_MLX90614 mlx;
+PulseOximeter pox;
+
+bool temperatureReady = false;
+bool pulseReady = false;
+bool objectDetected = false;
+uint32_t lastReportAt = 0;
+uint32_t lastDiagnosticAt = 0;
+uint32_t lastPulseServiceAt = 0;
+uint32_t maxPulseGap = 0;
+uint32_t sensorGeneration = 0;
+bool pulseServiced = false;
+bool beatPending = false;
+SensorQuality::DebouncedObject objectFilter;
+SensorQuality::Window<5> surfaceWindow;
+SensorQuality::PulseWindow pulseWindow;
+
+Indicators::HardwareConfig makeIndicatorConfig() {
+  Indicators::HardwareConfig cfg{};
+  cfg.bluePin = Pins::Blue;
+  cfg.yellowPin = Pins::Yellow;
+  cfg.redPin = Pins::Red;
+  cfg.buzzerPin = Pins::Buzzer;
+  cfg.ledActiveHigh = LedActiveHigh;
+  cfg.buzzerEnabled = BuzzerEnabled;
+  cfg.buzzerMode = BuzzerType;
+  cfg.buzzerActiveHigh = BuzzerActiveHigh;
+  return cfg;
+}
+
+Indicators::Controller indicatorController(makeIndicatorConfig());
+Indicators::HardwareDriver indicatorDriver;
+
+void updateIndicators(uint32_t now) {
+  Indicators::Input in{};
+  in.sensorInitFailed = !temperatureReady || !pulseReady;
+#ifdef MEDICARE_LAN_ENABLED
+  in.network = Lan::networkState();
+  in.examActive = Lan::examActive();
+  in.completedExamSeq = Lan::completedExamCount();
+#else
+  in.network = Indicators::NetworkState::LocalOnly;
+  in.examActive = false;
+  in.completedExamSeq = 0;
+#endif
+  indicatorDriver.apply(indicatorController.update(in, now));
+}
+
+bool elapsed(uint32_t now, uint32_t since, uint32_t interval) {
+  return SensorQuality::elapsed(now, since, interval);
+}
+
+void onBeatDetected() { beatPending = true; }
+
+void servicePulse() {
+  if (!pulseReady) return;
+  const uint32_t now = millis();
+  if (pulseServiced) {
+    const uint32_t gap = now - lastPulseServiceAt;
+    if (gap > maxPulseGap) maxPulseGap = gap;
+    if (gap > MaxPulseServiceGapMs) pulseWindow.clear();
+  }
+  pulseServiced = true;
+  lastPulseServiceAt = now;
+  beatPending = false;
+  pox.update();
+  // Read estimates AFTER update; do not count repeated report ticks as new beats.
+  if (beatPending) pulseWindow.onBeat(millis(), pox.getHeartRate(), pox.getSpO2());
+}
+
+void updateObject(uint32_t now) {
+  objectDetected = objectFilter.update(digitalRead(Pins::Object) == LOW, now);
+  // Never carry surface values from a previous target.
+  if (!objectDetected) surfaceWindow.clear();
+}
+
+void printNumberOrNull(double value, bool valid, uint8_t decimals) {
+  if (valid && isfinite(value)) {
+    Serial.print(value, decimals);
+  } else {
+    Serial.print("null");
+  }
+}
+
+void reportSensors(uint32_t now) {
+  const double ambient = temperatureReady ? mlx.readAmbientTempC() : NAN;
+  const double surface = temperatureReady ? mlx.readObjectTempC() : NAN;
+
+  // Keep servicing the optical sensor around the other I2C reads.
+  servicePulse();
+  const float rawBpm = pulseReady ? pox.getHeartRate() : NAN;
+  const uint8_t rawSpO2 = pulseReady ? pox.getSpO2() : 0;
+  float bpm = NAN;
+  uint8_t spo2 = 0;
+  const bool pulseCandidate = pulseReady && pulseWindow.estimate(millis(), bpm, spo2);
+  const bool surfaceRawValid = temperatureReady && isfinite(surface) &&
+                               surface >= 0.0 && surface <= 60.0;
+  float filteredSurface = NAN;
+  if (surfaceRawValid && objectDetected) surfaceWindow.push(static_cast<float>(surface));
+  else surfaceWindow.clear();
+  // Median from up to five reports, requiring three consistent recent values.
+  const bool surfaceCandidate = surfaceWindow.estimate(1.5f, filteredSurface);
+
+#ifdef MEDICARE_LAN_ENABLED
+  Lan::submit({millis(), sensorGeneration, filteredSurface, bpm, spo2, surfaceCandidate, pulseCandidate,
+               objectDetected});
+#endif
+
+  if (!elapsed(now, lastDiagnosticAt, DiagnosticMs)) return;
+  lastDiagnosticAt = now;
+
+  // Diagnostic-only JSON. Not an API payload or a clinical assessment.
+  Serial.print("{\"uptimeMs\":");
+  Serial.print(now);
+  Serial.print(",\"mlxReady\":");
+  Serial.print(temperatureReady ? "true" : "false");
+  Serial.print(",\"maxReady\":");
+  Serial.print(pulseReady ? "true" : "false");
+  Serial.print(",\"ambientC\":");
+  printNumberOrNull(ambient, temperatureReady, 2);
+  Serial.print(",\"surfaceC\":");
+  printNumberOrNull(surface, surfaceRawValid, 2);
+  Serial.print(",\"filteredSurfaceC\":");
+  printNumberOrNull(filteredSurface, surfaceCandidate, 2);
+  Serial.print(",\"rawBpm\":");
+  printNumberOrNull(rawBpm, pulseReady && rawBpm > 0, 1);
+  Serial.print(",\"rawSpO2\":");
+  printNumberOrNull(rawSpO2, pulseReady && rawSpO2 > 0, 0);
+  Serial.print(",\"heartRateBpm\":");
+  printNumberOrNull(bpm, pulseCandidate, 1);
+  Serial.print(",\"spo2Percent\":");
+  printNumberOrNull(spo2, pulseCandidate, 0);
+  Serial.print(",\"objectDetected\":");
+  Serial.print(objectDetected ? "true" : "false");
+  Serial.print(",\"pulseCandidate\":");
+  Serial.print(pulseCandidate ? "true" : "false");
+  Serial.print(",\"maxPulseGapMs\":");
+  Serial.print(maxPulseGap);
+  maxPulseGap = 0;
+  Serial.println("}");
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  // Initialize indicator outputs safely OFF before sensor or network startup.
+  // Buzzer GPIO 25 remains INPUT (disabled) unless BuzzerEnabled is explicitly true.
+  indicatorDriver.begin(makeIndicatorConfig());
+  indicatorController.reset(millis());
+  pinMode(Pins::Object, INPUT);
+
+  Wire.begin(Pins::I2cSda, Pins::I2cScl);
+  Wire.setClock(100000);
+  temperatureReady = mlx.begin();
+  pulseReady = pox.begin();
+  if (pulseReady) {
+    pox.setIRLedCurrent(MAX30100_LED_CURR_7_6MA);
+    pox.setOnBeatDetectedCallback(onBeatDetected);
+  }
+  // MAX30100 initialization may select a different bus clock.
+  Wire.setClock(100000);
+  objectFilter.reset(digitalRead(Pins::Object) == LOW, millis());
+  lastReportAt = millis();
+  updateIndicators(lastReportAt);
+
+#ifdef MEDICARE_LAN_ENABLED
+  Serial.println("MediCareAI P11 LIVE SENSOR & INDICATORS");
+  Lan::begin();
+#else
+  Serial.println("MediCareAI P11 LOCAL SENSOR & INDICATORS");
+#endif
+  Serial.printf("Indicators: Blue=%u Yellow=%u Red=%u Buzzer=%u (%s, %s, %s)\n",
+                Pins::Blue, Pins::Yellow, Pins::Red, Pins::Buzzer,
+                BuzzerEnabled ? "enabled" : "disabled-by-default",
+                BuzzerType == Indicators::BuzzerMode::Passive ? "passive" : "active",
+                BuzzerActiveHigh ? "active-high" : "active-low");
+  Serial.println("Educational prototype; no clinical interpretation.");
+}
+
+void loop() {
+#ifdef MEDICARE_LAN_ENABLED
+  const uint32_t currentGeneration = Lan::generation();
+  if (sensorGeneration != currentGeneration) {
+    sensorGeneration = currentGeneration;
+    surfaceWindow.clear();
+    pulseWindow.clear();
+    objectFilter.reset(digitalRead(Pins::Object) == LOW, millis());
+  }
+#endif
+  servicePulse();
+  const uint32_t now = millis();
+  updateIndicators(now);
+  updateObject(now);
+  if (elapsed(now, lastReportAt, ReportMs)) {
+    lastReportAt = now;
+    reportSensors(now);
+  }
+}
