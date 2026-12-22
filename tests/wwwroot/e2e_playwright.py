@@ -157,7 +157,7 @@ def main() -> int:
         shot_dir.mkdir(parents=True, exist_ok=True)
 
     exe = find_browser_executable()
-    launch_kwargs = {"headless": True}
+    launch_kwargs = {"headless": True, "args": ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]}
     if exe:
         launch_kwargs["executable_path"] = exe
 
@@ -814,6 +814,9 @@ def main() -> int:
         product = browser.new_context(viewport={"width": 1280, "height": 860},
                                       ignore_https_errors=args.ignore_https_errors)
         view = product.new_page()
+        view.on("pageerror", lambda err: page_errors.append(str(err)))
+        view.on("request", lambda req: external_requests.append(req.url)
+                if not req.url.startswith(base_url) and not req.url.startswith("data:") else None)
         view.goto(base_url, wait_until="networkidle")
         view.fill("#login-username", args.admin_user)
         view.fill("#login-password", args.admin_password)
@@ -823,9 +826,8 @@ def main() -> int:
         assert view.locator("#panel-slot-voice").is_visible()
         assert not view.locator("#panel-slot-exam").is_visible()
         renderer = view.locator("#product-avatar").get_attribute("data-renderer")
-        assert renderer in ("webgl", "unavailable")
-        if renderer == "webgl":
-            assert view.locator("#product-avatar canvas").count() == 1
+        assert renderer == "webgl", "Product must render the articulated WebGL robot in Chromium"
+        assert view.locator("#product-avatar canvas").count() == 1
         view.locator("[data-tab='home']").click()
         view.locator(".product-home").wait_for(state="visible")
         view.locator(".product-service[data-tab='exam']").click()

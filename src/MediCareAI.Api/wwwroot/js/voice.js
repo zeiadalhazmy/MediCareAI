@@ -51,7 +51,8 @@ export function selectPreferredVoice(voices, preferredLang = 'ar-SA') {
     let s = 0;
     if (lang === target) s += 40;
     if (name.includes('neural') || name.includes('natural') || name.includes('online')) s += 30;
-    if (name.includes('hamed') || name.includes('zariyah') || name.includes('maged') || name.includes('laila')) s += 15;
+    if (baseLang === 'ar' && /(?:zariyah|zariy?ah|laila|layla|salma|fatima|noura|reem|female|زهرة|ليلى|سلمى)/i.test(name)) s += 90;
+    if (name.includes('hamed') || name.includes('maged')) s += 10;
     if (voice.localService) s += 5;
     return s;
   };

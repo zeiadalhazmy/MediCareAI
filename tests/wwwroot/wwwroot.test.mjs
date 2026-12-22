@@ -35,6 +35,7 @@ import {
 } from '../../src/MediCareAI.Api/wwwroot/js/state.js';
 import { createBrowserVoiceAdapter, mapSttError, selectPreferredVoice } from '../../src/MediCareAI.Api/wwwroot/js/voice.js';
 import { detectSpokenLang, formatTextForSpeech, splitSpeechChunks } from '../../src/MediCareAI.Api/wwwroot/js/speechFormat.js';
+import { createGuidedExamController } from '../../src/MediCareAI.Api/wwwroot/js/guidedExam.js';
 import { createExamGuidanceController } from '../../src/MediCareAI.Api/wwwroot/js/examGuidance.js';
 import { createConfirmationGuard, parseVoiceCommand } from '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js';
 
@@ -766,4 +767,37 @@ test('voiceCommands: parses exam commands cleanly and enforces two-step confirma
   // Expiry clears pending confirmation
   guard.request('start_exam', 'dev-1', 10000);
   assert.equal(guard.getPending(25000), null);
+});
+
+test('product guided exam: ordered fresh observations, no skipping, isolated results and resets', () => {
+  const g = createGuidedExamController();
+  const device = { deviceId: 'd', active: true, connectionStatus: 'online' };
+  const session = { id: 's', deviceId: 'd', status: 'active' };
+  const run = (n, fields = {}, sessionOverride = session) => g.evaluate({
+    device, session: sessionOverride, nowMs: n * 1000,
+    latestReading: { id: String(n), receivedAtUtc: new Date(n * 1000).toISOString(),
+      deviceId: 'd', sessionId: 's', objectDetected: true, temperatureC: 35,
+      heartRateBpm: 75, spo2Percent: 98, ...fields }
+  });
+  assert.equal(run(1).key, 'presence');
+  assert.equal(run(2, {sessionId:'wrong'}), null);
+  assert.equal(run(3), null);
+  assert.equal(run(3), null);
+  assert.equal(run(4).key, 'temperature');
+  assert.deepEqual(g.progress().results, {});
+  assert.equal(run(5), null);
+  assert.equal(run(6,{temperatureC:40}), null);
+  assert.equal(run(7,{temperatureC:40.1}).key, 'pulse');
+  assert.deepEqual(g.progress().results, {temperatureC:40.1});
+  assert.equal(run(8,{heartRateBpm:null}), null);
+  assert.equal(run(9), null);
+  assert.equal(run(10).key, 'complete');
+  assert.deepEqual(g.progress().results, {temperatureC:40.1,heartRateBpm:75,spo2Percent:98});
+  assert.equal(run(11,{}, {...session,status:'completed'}), null);
+  assert.deepEqual(g.progress().results, {});
+});
+test('Arabic voice prefers a known female voice when available, without requiring it', () => {
+  const voices = [{lang:'ar-SA',name:'Microsoft Hamed Online (Natural)'},{lang:'ar-EG',name:'Microsoft Salma Online (Natural)'}];
+  assert.equal(selectPreferredVoice(voices).name, voices[1].name);
+  assert.equal(selectPreferredVoice(voices.slice(0,1)).name, voices[0].name);
 });

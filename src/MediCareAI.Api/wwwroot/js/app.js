@@ -12,6 +12,7 @@ import {
   formatUtcTimestamp,
   shortId,
 } from './format.js';
+import { createGuidedExamController } from './guidedExam.js';
 import { createExamGuidanceController } from './examGuidance.js';
 import { createSimulationHubClient } from './realtime.js';
 import { assessReading } from './reliability.js';
@@ -47,7 +48,7 @@ export function mountApp(root, deps = {}) {
   const realtime = deps.realtimeClient ?? createSimulationHubClient();
   const voice = deps.voiceAdapter ?? createBrowserVoiceAdapter();
   const voiceResumeDelayMs = deps.voiceResumeDelayMs ?? 400;
-  const examGuidance = createExamGuidanceController({ cooldownMs: deps.guidanceCooldownMs ?? 15000 });
+  const examGuidance = (productExperience ? createGuidedExamController : createExamGuidanceController)({ cooldownMs: deps.guidanceCooldownMs ?? 15000 });
   const voiceConfirm = createConfirmationGuard({ timeoutMs: deps.confirmTimeoutMs ?? 12000 });
 
   const state = {
@@ -192,7 +193,7 @@ export function mountApp(root, deps = {}) {
       if (mountedShellMode && mountedShellMode.startsWith('dashboard:')) {
         setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
         updateReadingAge();
-        if (productExperience) updateProductRobot();
+        if (productExperience) { updateProductRobot(); maybeTriggerExamGuidance(); }
       }
     }, 1000);
   }
@@ -322,7 +323,7 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantStatus === 'speaking' ||
       state.voiceAssistantStatus === 'processing' ||
       state.voiceAssistantStatus === 'confirming' ||
-      activeSttOp?.owner === 'voice-assistant'
+      (activeSttOp?.owner === 'voice-assistant' && (!productExperience || state.voiceInterimTranscript.trim()))
     ) {
       return;
     }
@@ -444,7 +445,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function startVoiceAssistantListening() {
-    if (!state.voiceAssistantActive || destroyed || !state.auth) return;
+    if (!state.voiceAssistantActive || destroyed || !state.auth || state.voiceAssistantMuted) return;
     if (state.voiceAssistantStatus === 'processing') return;
     const opEpoch = authEpoch;
     const modeSeq = ++voiceModeSeq;
@@ -519,6 +520,7 @@ export function mountApp(root, deps = {}) {
                 ? 'confirming'
                 : 'ready';
             render();
+            if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
           }
         },
         onError: (err) => {
@@ -528,10 +530,12 @@ export function mountApp(root, deps = {}) {
           if (err.code === 'no-speech' && state.voiceAssistantActive && !state.voiceAssistantMuted) {
             state.voiceAssistantStatus = 'ready';
             render();
+            if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
             return;
           }
           if (err.code !== 'aborted') {
             state.voiceAssistantError = err.message;
+            if (productExperience) state.voiceAssistantActive = false;
           }
           state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
           render();
@@ -552,7 +556,7 @@ export function mountApp(root, deps = {}) {
         if (destroyed || opEpoch !== authEpoch) return;
         const msg = state.sessionError
           ? `تعذر بدء الجلسة: ${state.sessionError}`
-          : 'تم بدء جلسة الفحص بنجاح. ضع الإصبع بثبات على حساس النبض والهدف أمام حساس الحرارة.';
+          : productExperience ? 'تم بدء جلسة الفحص. سأرشدك خطوة بخطوة.' : 'تم بدء جلسة الفحص بنجاح. ضع الإصبع بثبات على حساس النبض والهدف أمام حساس الحرارة.';
         speakVoiceAssistant(msg, { resumeAfter: true });
       } else if (action.actionType === 'finish_exam') {
         await handleEndSession('completed');
@@ -652,6 +656,10 @@ export function mountApp(root, deps = {}) {
     }
 
     // 3. Conversational health assistant over independent channel='voice'
+    if (productExperience && /^(?:من أنت|من انت|ما اسمك|ما إسمك|ايش اسمك|إيش اسمك|اسمك|ما هو اسمك)[؟?!.\s]*$/u.test(trimmed)) {
+      speakVoiceAssistant('أنا ميدي كير إيه آي، مساعدك الصحي التعليمي. أساعدك في الفحص التجريبي والتوعية الصحية.', { resumeAfter: true });
+      return;
+    }
     if (!sess) {
       speakVoiceAssistant('يرجى بدء أو اختيار جلسة فحص أولًا لأتمكن من مساعدتك صوتيًا حول القراءات.', {
         resumeAfter: true,
@@ -729,7 +737,8 @@ export function mountApp(root, deps = {}) {
     // Greet once per detected connection lifecycle; otherwise start listening directly.
     const greeted = maybeGreetConnectedDevice();
     if (!greeted) {
-      startVoiceAssistantListening();
+      if (productExperience && activeSession()) maybeTriggerExamGuidance();
+      if (state.voiceAssistantStatus !== 'speaking') startVoiceAssistantListening();
     }
   }
 
@@ -741,6 +750,7 @@ export function mountApp(root, deps = {}) {
     examGuidance.reset();
     state.voicePendingConfirmation = null;
     state.voiceLastGuidance = null;
+    state.voiceCaption = '';
     state.chatLocalError = null;
     state.voiceError = null;
     state.voiceAssistantError = null;
@@ -2644,15 +2654,12 @@ export function mountApp(root, deps = {}) {
     const device = selectedDevice();
     const online = Boolean(device?.active && device.connectionStatus === 'online');
     const active = activeSession();
-    const readings = state.selectedSessionDetails?.session.id === active?.id
-      ? state.selectedSessionDetails?.readings ?? [] : [];
-    const reading = readings[readings.length - 1];
-    const assessment = assessReading(reading ?? null, serverNowMs(), 12000);
     const results = [];
-    if (online && active && reading && !assessment.isStale && reading.deviceId === device.deviceId && reading.sessionId === active.id) {
+    const progress = examGuidance.progress?.();
+    if (active && progress?.sessionId === active.id) {
       for (const [field, label, unit] of [['temperatureC','حرارة السطح','°C'],['heartRateBpm','النبض','/د'],['spo2Percent','الأكسجين','%']]) {
-        if (Number.isFinite(reading[field]) && !assessment.unreliableFields.includes(field))
-          results.push(`<div>${label}<strong>${escapeHtml(String(reading[field]))} ${unit}</strong></div>`);
+        if (Number.isFinite(progress.results[field]))
+          results.push(`<div>${label}<strong>${escapeHtml(String(progress.results[field]))} ${unit}</strong></div>`);
       }
     }
     const result = root.querySelector('#product-result');
@@ -2803,6 +2810,7 @@ export function mountApp(root, deps = {}) {
             stopVoiceAssistantActivity('muted');
           } else {
             state.voiceAssistantStatus = 'ready';
+            if (productExperience) scheduleVoiceAutoResume(authEpoch, voiceModeSeq);
           }
           render();
         }
