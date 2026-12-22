@@ -61,7 +61,13 @@ export function mountRobotScene(container) {
   // Curved surface inset: real face geometry placed in front of visor.
   const eyes = [-1,1].map(s => ball(head,[s*.30,.64,.697],[.105,.15,.036],glow));
   const eyebrows = [-1,1].map(s=>ball(head,[s*.30,.86,.676],[.116,.025,.025],glow));
-  const mouth = ball(head,[0,.34,.716],[.145,.035,.024],glow);
+  const mouth = ball(head,[0,.34,.736],[.145,.035,.024],glow);
+  const smilePath = new THREE.CatmullRomCurve3([
+    new THREE.Vector3(-.14,.365,.721), new THREE.Vector3(-.07,.315,.735),
+    new THREE.Vector3(.07,.315,.735), new THREE.Vector3(.14,.365,.721)
+  ]);
+  const smile = mesh(head,new THREE.TubeGeometry(smilePath,24,.017,8,false),glow,[0,0,0]);
+  mouth.visible = false;
   const ears = [-1,1].map(s=>{
     ball(head,[s*.94,.56,0],[.13,.28,.23],chrome);
     return ball(head,[s*1.00,.56,.025],[.074,.18,.19],teal);
@@ -109,6 +115,8 @@ export function mountRobotScene(container) {
     const blink=motion&&Math.sin(t*.83)>.996?.08:1;
     eyes.forEach(e=>{e.scale.y=THREE.MathUtils.lerp(e.scale.y,(state==='muted'?.083:.15)*blink,k)});
     eyebrows.forEach((b,i)=>{b.rotation.z=state==='processing'?(i===0?-.18:.18):0});
+    mouth.visible = ['speaking','processing','confirming'].includes(state);
+    smile.visible = !mouth.visible;
     mouth.scale.y=state==='speaking'&&motion?.035+.046*Math.abs(Math.sin(t*11)):state==='processing'?.018:.035;
     mouth.scale.x=state==='speaking'?.12+.033*Math.sin(t*5):.145;
     for(let i=0;i<2;i++){
