@@ -71,6 +71,12 @@ else
 {
     aiProvider = new UnavailableAiProvider(aiProviderName);
 }
+// Off by default: a separate opt-in for external synthesis, even when Groq chat is enabled.
+var speechKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+var speechProvider = builder.Configuration.GetValue<bool>("MEDICARE_GROQ_SPEECH_ENABLED") &&
+    !string.IsNullOrWhiteSpace(speechKey)
+    ? new GroqSpeechProvider(speechKey, builder.Configuration["MEDICARE_GROQ_SPEECH_ENDPOINT"])
+    : null;
 var defaultAiTimeoutSeconds = aiProvider is GroqAiProvider ? 20 : 10;
 var aiTimeoutSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_AI_TIMEOUT_SECONDS") ?? defaultAiTimeoutSeconds, 1, 60);
 var staleReadingSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_READING_STALE_SECONDS") ?? 300, 1, 86400);
@@ -98,7 +104,7 @@ if (security.MqttEnabled)
 }
 
 var app = builder.Build();
-app.Lifetime.ApplicationStopping.Register(() => (aiProvider as IDisposable)?.Dispose());
+app.Lifetime.ApplicationStopping.Register(() => { (aiProvider as IDisposable)?.Dispose(); speechProvider?.Dispose(); });
 app.Use(async (context, next) =>
 {
     if (!security.IsIpAllowed(context.Connection.RemoteIpAddress))
@@ -196,6 +202,7 @@ api.MapGet("/capabilities", () => Results.Ok(new
     assistantChannels = new[] { AssistantPolicy.TextChannel, AssistantPolicy.VoiceChannel },
     voice = false,
     voiceMode = "browser-client-optional",
+    cloudSpeechAvailable = speechProvider is not null,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
 }));
 
@@ -355,6 +362,14 @@ operatorGroup.MapPost("/assistant/voice", async (
     return MapAssistantOutcome(outcome, logger);
 });
 
+operatorGroup.MapPost("/assistant/speech", async (SpeechRequest input, CancellationToken cancellationToken) =>
+{
+    if (!input.ExternalSpeechConsent) return Results.StatusCode(428);
+    if (speechProvider is null) return Results.StatusCode(503);
+    var (status, bytes) = await speechProvider.SynthesizeAsync(input.Text ?? "", cancellationToken);
+    return bytes is not null ? Results.File(bytes, "audio/wav") : Results.StatusCode(status);
+});
+
 operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, string? channel, AssistantUseCases assistant) =>
 {
     var normalized = AssistantPolicy.NormalizeChannel(channel);
@@ -443,3 +458,5 @@ static IResult SessionResponse((SessionChange Status, ExamSession? Session) resu
 static byte[] KeyHash(string key) => SHA256.HashData(Encoding.UTF8.GetBytes(key));
 static string? Header(HttpContext context, string name) =>
     context.Request.Headers.TryGetValue(name, out var value) && value.Count == 1 && value[0] is { Length: > 0 and <= 256 } key ? key : null;
+
+internal sealed record SpeechRequest(string? Text, bool ExternalSpeechConsent = false);

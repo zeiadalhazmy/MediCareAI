@@ -7,7 +7,7 @@ export function mountRobotScene(container) {
     renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'low-power' });
   } catch {
     container.dataset.renderer = 'unavailable';
-    return { setState() {}, setVisible() {}, dispose() {} };
+    return { setState() {}, setSpeechLevelSource() {}, setVisible() {}, dispose() {} };
   }
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.6));
   renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -93,6 +93,7 @@ export function mountRobotScene(container) {
   for(let i=0;i<6;i++){
     const sh=mesh(scene,new THREE.CircleGeometry(1,56),shadowMat,[0,-.06+i*.0005,0],[1.05+i*.13,.51+i*.06,1]);sh.rotation.x=-Math.PI/2;
   }
+  let readSpeechLevel=()=>0;
   let state='inactive', presented=false, visible=true, raf=0, disposed=false, last=0;
   const reduced = window.matchMedia('(prefers-reduced-motion: reduce)');
   const pose = { inactive:[0,0,0], ready:[0,0,0], listening:[-.08,.10,0], processing:[.09,-.15,0], speaking:[0,.03,0], confirming:[.07,0,0], muted:[0,0,0] };
@@ -117,8 +118,9 @@ export function mountRobotScene(container) {
     eyebrows.forEach((b,i)=>{b.rotation.z=state==='processing'?(i===0?-.18:.18):0});
     mouth.visible = ['speaking','processing','confirming'].includes(state);
     smile.visible = !mouth.visible;
-    mouth.scale.y=state==='speaking'&&motion?.035+.046*Math.abs(Math.sin(t*11)):state==='processing'?.018:.035;
-    mouth.scale.x=state==='speaking'?.12+.033*Math.sin(t*5):.145;
+    const level=state==='speaking'&&motion?THREE.MathUtils.clamp(readSpeechLevel(),0,1):0;
+    mouth.scale.y=THREE.MathUtils.lerp(mouth.scale.y,state==='speaking'?.012+.11*level:state==='processing'?.018:.035,k);
+    mouth.scale.x=THREE.MathUtils.lerp(mouth.scale.x,state==='speaking'?.145-.055*level:.145,k);
     for(let i=0;i<2;i++){
       const s=i===0?-1:1, a=arms[i], display=presented&&i===1;
       const target=s*(display?1.12:state==='speaking'?.28+motion*.12*Math.sin(t*3+i):.20);
@@ -133,6 +135,7 @@ export function mountRobotScene(container) {
   resume();
   return {
     setState(next,showResult=false){state=next;presented=showResult},
+    setSpeechLevelSource(read){readSpeechLevel=read},
     setVisible(next){if(visible===next)return;visible=next;if(!visible){cancelAnimationFrame(raf);raf=0}else resume()},
     dispose(){disposed=true;cancelAnimationFrame(raf);observer.disconnect();document.removeEventListener('visibilitychange',visibility);geometries.forEach(g=>g.dispose());materials.forEach(m=>m.dispose());renderer.dispose();renderer.domElement.remove()}
   };

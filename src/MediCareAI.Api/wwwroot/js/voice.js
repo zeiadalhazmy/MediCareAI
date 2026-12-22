@@ -75,6 +75,10 @@ export function createBrowserVoiceAdapter(
   let sttGeneration = 0;
   let ttsGeneration = 0;
   let speaking = false;
+  let wordPulseAt = 0;
+  let watchdog = null;
+  function clearWatchdog() { if (watchdog !== null) clearTimeout(watchdog); watchdog = null; }
+  const now = () => host.performance?.now?.() ?? Date.now();
   let cachedVoices = [];
 
   function refreshVoices() {
@@ -114,8 +118,10 @@ export function createBrowserVoiceAdapter(
   }
 
   function stopSpeaking() {
+    clearWatchdog();
     ttsGeneration += 1;
     speaking = false;
+    wordPulseAt = 0;
     if (host.speechSynthesis) {
       try {
         host.speechSynthesis.cancel();
@@ -250,6 +256,14 @@ export function createBrowserVoiceAdapter(
 
     let chunkIndex = 0;
     let startedNotified = false;
+    function armWatchdog(ms) {
+      clearWatchdog();
+      watchdog = setTimeout(() => {
+        if (gen !== ttsGeneration) return;
+        stopSpeaking();
+        callbacks.onError({code: 'tts-timeout', message: 'توقف النطق؛ يمكنك متابعة المحادثة.'});
+      }, ms);
+    }
 
     function speakNextChunk() {
       if (gen !== ttsGeneration) return;
@@ -261,26 +275,32 @@ export function createBrowserVoiceAdapter(
 
       const utterance = new UtteranceCtor(chunks[chunkIndex]);
       utterance.lang = resolvedLang;
-      utterance.rate = 1;
+      utterance.rate = resolvedLang.startsWith("ar") ? 0.95 : 1;
       if (preferredVoice) utterance.voice = preferredVoice;
 
       utterance.onstart = () => {
         if (gen !== ttsGeneration) return;
         speaking = true;
+        wordPulseAt = now();
+        armWatchdog(30000);
         if (!startedNotified) {
           startedNotified = true;
           callbacks.onStart?.();
         }
       };
 
+      utterance.onboundary = () => { if (gen === ttsGeneration) wordPulseAt = now(); };
+
       utterance.onend = () => {
         if (gen !== ttsGeneration) return;
+        clearWatchdog();
         chunkIndex += 1;
         speakNextChunk();
       };
 
       utterance.onerror = (event) => {
         if (gen !== ttsGeneration) return;
+        clearWatchdog();
         speaking = false;
         if (event.error === 'canceled' || event.error === 'interrupted') {
           callbacks.onEnd?.();
@@ -294,9 +314,11 @@ export function createBrowserVoiceAdapter(
 
       speaking = true;
       try {
+        armWatchdog(7000);
         synth.speak(utterance);
       } catch {
         if (gen === ttsGeneration) {
+          clearWatchdog();
           speaking = false;
           callbacks.onError({
             code: 'tts-failed',
@@ -323,6 +345,7 @@ export function createBrowserVoiceAdapter(
 
   return {
     getCapabilities,
+    getSpeechLevel: () => speaking && wordPulseAt ? Math.max(0, 0.7 * (1 - (now() - wordPulseAt) / 260)) : 0,
     startListening,
     stopListening,
     cancelListening,

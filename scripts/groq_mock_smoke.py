@@ -88,6 +88,26 @@ def start_mock_groq(expected_api_key: str):
                 self._send(401, {"error": {"message": "Invalid API Key"}})
                 return
 
+            if self.path == "/openai/v1/audio/speech":
+                if mode == "http_429":
+                    self._send(429, {"error": "rate limited"})
+                    return
+                import io
+                import wave
+                output = io.BytesIO()
+                with wave.open(output, "wb") as wav:
+                    wav.setnchannels(1)
+                    wav.setsampwidth(2)
+                    wav.setframerate(16000)
+                    wav.writeframes(b"\x00\x00" * 160)
+                audio = output.getvalue() if mode == "ok_ar" else b"not a wav"
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/wav")
+                self.send_header("Content-Length", str(len(audio)))
+                self.end_headers()
+                self.wfile.write(audio)
+                return
+
             if mode == "ok_ar":
                 reply = (
                     "<think>internal reasoning that must be stripped</think>"
@@ -290,6 +310,8 @@ def main() -> int:
                 "GROQ_API_KEY": groq_key,
                 "MEDICARE_GROQ_MODEL": "openai/gpt-oss-20b",
                 "MEDICARE_GROQ_ENDPOINT": mock_endpoint,
+                "MEDICARE_GROQ_SPEECH_ENABLED": "true",
+                "MEDICARE_GROQ_SPEECH_ENDPOINT": mock_endpoint.replace("/chat/completions", "/audio/speech"),
                 "MEDICARE_GROQ_MAX_TOKENS": "512",
                 "MEDICARE_GROQ_MAX_HISTORY_MESSAGES": "4",
                 "MEDICARE_AI_TIMEOUT_SECONDS": "2",
@@ -444,6 +466,31 @@ def main() -> int:
             assert any(m["role"] == "user" and m["content"] == turns[0]["content"] for m in messages)
             assert http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages", headers=admin_hdr) == text_before
             assert http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages?channel=voice", headers=admin_hdr) == voice_before
+
+            # Optional external TTS: no calls without auth/consent, fixed model and voice.
+            speech_path = "/api/v1/assistant/speech"
+            count = len(mock_state.calls)
+            assert caps["cloudSpeechAvailable"] is True
+            http_req(base, "POST", speech_path, {"text": "مرحبًا", "externalSpeechConsent": True}, {}, 401)
+            http_req(base, "POST", speech_path, {"text": "مرحبًا"}, admin_hdr, 428)
+            http_req(base, "POST", speech_path, {"text": "أ" * 201, "externalSpeechConsent": True}, admin_hdr, 400)
+            assert len(mock_state.calls) == count
+            speech_request = urllib.request.Request(base + speech_path, method="POST",
+                data=json.dumps({"text": "مرحبًا بك", "externalSpeechConsent": True}).encode("utf-8"),
+                headers={**admin_hdr, "Content-Type": "application/json"})
+            with urllib.request.urlopen(speech_request, timeout=10) as response:
+                assert response.status == 200 and response.headers["Content-Type"] == "audio/wav"
+                audio = response.read()
+                assert audio.startswith(b"RIFF") and audio[8:12] == b"WAVE"
+                assert response.headers["Cache-Control"] == "no-store"
+            assert mock_state.calls[-1]["payload"] == {
+                "model": "canopylabs/orpheus-arabic-saudi", "voice": "noura",
+                "input": "مرحبًا بك", "response_format": "wav"}
+            mock_state.set_mode("http_429")
+            http_req(base, "POST", speech_path, {"text": "مرحبًا", "externalSpeechConsent": True}, admin_hdr, 429)
+            mock_state.set_mode("malformed_json")
+            http_req(base, "POST", speech_path, {"text": "مرحبًا", "externalSpeechConsent": True}, admin_hdr, 502)
+            mock_state.set_mode("ok_ar")
 
             # Record message count before testing error paths (failed calls must NOT persist turns)
             hist_before_errors = http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages", headers=admin_hdr, expected=200)

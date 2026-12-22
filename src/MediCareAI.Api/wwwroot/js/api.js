@@ -134,6 +134,15 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       const query = channel && channel !== 'text' ? `?channel=${encodeURIComponent(channel)}` : '';
       return request(`/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}/messages${query}`);
     },
+    synthesizeSpeech: async (text, signal) => {
+      const response = await fetchImpl(`${baseUrl}/api/v1/assistant/speech`, {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, externalSpeechConsent: true }),
+      });
+      if (!response.ok) throw new ApiError(response.status, 'تعذر تشغيل الصوت السحابي.');
+      return response.arrayBuffer();
+    },
     sendVoiceConversation: (payload, signal) =>
       request('/api/v1/assistant/voice', {
         method: 'POST',

@@ -215,7 +215,7 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
     private static string BuildSystemPrompt(bool isVoice)
     {
         var styleRule = isVoice
-            ? "1. Spoken Voice Style: Reply in warm, natural, conversational Modern Standard Arabic (or clear English if the user speaks English). Keep the reply concise (2 to 4 short sentences). NEVER use Markdown symbols (**, #, *, -, |, backticks), tables, bullet lists, or raw URLs. Spell measurement units naturally for speech (e.g. 'درجة مئوية', 'نبضة في الدقيقة', 'بالمئة')."
+            ? "1. Spoken Voice Style: Reply in warm, natural, conversational Modern Standard Arabic (or clear English if the user speaks English). Lead with the direct answer; normally use one or two short sentences (around 120–180 characters when sufficient), but never omit necessary safety instructions to meet a length target. NEVER use Markdown symbols (**, #, *, -, |, backticks), tables, bullet lists, or raw URLs. Spell measurement units naturally for speech (e.g. 'درجة مئوية', 'نبضة في الدقيقة', 'بالمئة')."
             : "1. Language & Style: Respond naturally and clearly in the user's language (natural Modern Standard Arabic for Arabic messages; clear English for English messages). Keep answers concise, calm, and well-structured without raw tables or unnecessary clutter.";
 
         return $"""

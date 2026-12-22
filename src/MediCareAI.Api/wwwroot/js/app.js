@@ -31,6 +31,7 @@ import {
   upsertDevice,
   upsertSession,
 } from './state.js';
+import { createCloudSpeechPlayer } from './cloudSpeech.js';
 import { createBargeInMonitor } from './bargeIn.js';
 import { createBrowserVoiceAdapter } from './voice.js';
 import { createConfirmationGuard, parseVoiceCommand } from './voiceCommands.js';
@@ -49,6 +50,7 @@ export function mountApp(root, deps = {}) {
   const realtime = deps.realtimeClient ?? createSimulationHubClient();
   const voice = deps.voiceAdapter ?? createBrowserVoiceAdapter();
   const bargeIn = deps.bargeInMonitor ?? createBargeInMonitor();
+  const cloudSpeech = deps.cloudSpeechPlayer ?? createCloudSpeechPlayer((text, signal) => api.synthesizeSpeech(text, signal));
   let ephemeralVoiceHistory = [];
   let voiceRequest = null;
   const voiceResumeDelayMs = deps.voiceResumeDelayMs ?? 400;
@@ -93,6 +95,7 @@ export function mountApp(root, deps = {}) {
     sendingSessionId: null,
     externalAiConsent: false,
     voiceExternalAiConsent: false,
+    cloudSpeechConsent: false,
 
     voiceError: null,
     isListening: false,
@@ -243,6 +246,7 @@ export function mountApp(root, deps = {}) {
 
   function stopTtsOps() {
     bargeIn.stop();
+    cloudSpeech.stop();
     ttsSeq += 1;
     activeTtsOp = null;
     voice.stopSpeaking();
@@ -358,7 +362,7 @@ export function mountApp(root, deps = {}) {
     speakVoiceAssistant(cue.text, { resumeAfter: true });
   }
 
-  function scheduleVoiceAutoResume(opEpoch, expectedModeSeq) {
+  function scheduleVoiceAutoResume(opEpoch, expectedModeSeq, delay = voiceResumeDelayMs) {
     clearVoiceResumeTimer();
     if (
       !state.voiceAssistantActive ||
@@ -390,10 +394,10 @@ export function mountApp(root, deps = {}) {
         return;
       }
       startVoiceAssistantListening();
-    }, voiceResumeDelayMs);
+    }, delay);
   }
 
-  function speakVoiceAssistant(text, { resumeAfter = true } = {}) {
+  function speakVoiceAssistant(text, { resumeAfter = true, allowCloud = false } = {}) {
     if (!state.voiceAssistantActive || destroyed) return;
     state.voiceCaption = text;
     const opEpoch = authEpoch;
@@ -409,7 +413,9 @@ export function mountApp(root, deps = {}) {
     }
 
     const voiceCaps = voice.getCapabilities();
-    if (!voiceCaps.ttsSupported) {
+    const useCloud = productExperience && allowCloud && state.cloudSpeechConsent &&
+      state.capabilities?.cloudSpeechAvailable && detectSpokenLang(text) === 'ar-SA';
+    if (!voiceCaps.ttsSupported && !useCloud) {
       state.voiceAssistantStatus = 'ready';
       state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا.';
       render();
@@ -423,9 +429,7 @@ export function mountApp(root, deps = {}) {
     state.voiceAssistantError = null;
     render();
 
-    voice.speak(
-      text,
-      {
+    const callbacks = {
         onStart: () => {
           if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
           state.voiceAssistantStatus = 'speaking';
@@ -460,17 +464,30 @@ export function mountApp(root, deps = {}) {
           render();
           if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
         },
-      },
-      detectSpokenLang(text),
-    );
+      };
+    if (useCloud) {
+      state.voiceAssistantStatus = 'processing';
+      render();
+      void bargeIn.start(() => {
+        if (!destroyed && opEpoch === authEpoch && activeTtsOp?.opId === opId) interruptVoiceReply();
+      });
+      void cloudSpeech.speak(text, {
+        ...callbacks,
+        onFallback: (remaining) => {
+          if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+          bargeIn.stop();
+          voice.speak(remaining, callbacks, detectSpokenLang(remaining));
+        },
+      });
+    } else voice.speak(text, callbacks, detectSpokenLang(text));
   }
 
   function interruptVoiceReply() {
     if (!state.voiceAssistantActive || state.voiceAssistantMuted) return;
     stopVoiceAssistantActivity('ready');
-    state.voiceCaption = 'تفضل، أستمع إليك. أعد سؤالك إن لزم.';
+    state.voiceCaption = 'تفضل، أستمع إليك.';
     render();
-    scheduleVoiceAutoResume(authEpoch, voiceModeSeq);
+    scheduleVoiceAutoResume(authEpoch, voiceModeSeq, 150);
   }
 
   function startVoiceAssistantListening() {
@@ -730,6 +747,9 @@ export function mountApp(root, deps = {}) {
       if (productExperience) {
         const controller = new AbortController();
         voiceRequest = controller;
+        void bargeIn.start(() => {
+          if (!destroyed && opEpoch === authEpoch && modeSeq === voiceModeSeq && voiceRequest === controller) interruptVoiceReply();
+        });
         try {
           response = await api.sendVoiceConversation({
             sessionId: activeSession()?.id ?? null,
@@ -738,7 +758,7 @@ export function mountApp(root, deps = {}) {
             history: ephemeralVoiceHistory.slice(-6),
           }, controller.signal);
         } finally {
-          if (voiceRequest === controller) voiceRequest = null;
+          if (voiceRequest === controller) { voiceRequest = null; bargeIn.stop(); }
         }
       } else {
         response = await api.sendAssistantChat(payload);
@@ -763,7 +783,7 @@ export function mountApp(root, deps = {}) {
       }
 
       const spokenText = response.spokenReply || response.reply;
-      speakVoiceAssistant(spokenText, { resumeAfter: true });
+      speakVoiceAssistant(spokenText, { resumeAfter: true, allowCloud: response.provider === 'groq' });
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
@@ -784,6 +804,8 @@ export function mountApp(root, deps = {}) {
       render();
       return;
     }
+    // Unlock Web Audio in the explicit activation gesture, only when opted in.
+    if (productExperience && state.cloudSpeechConsent && state.capabilities?.cloudSpeechAvailable) cloudSpeech.prepare();
     // Stop Text Chat STT/TTS before activating independent Voice Assistant.
     cancelListeningOps(false);
     stopTtsOps();
@@ -1050,6 +1072,8 @@ export function mountApp(root, deps = {}) {
     state.sendingSessionId = null;
     state.externalAiConsent = false;
     state.voiceExternalAiConsent = false;
+    state.cloudSpeechConsent = false;
+    cloudSpeech.dispose();
     state.voiceError = null;
     state.isListening = false;
     state.isStoppingListening = false;
@@ -2244,6 +2268,7 @@ export function mountApp(root, deps = {}) {
           <input type="checkbox" id="voice-external-ai-consent-toggle" />
           <span>أوافق على إرسال نص كلامي وسياق القياسات التجريبية إلى مزود الذكاء الاصطناعي الخارجي (Groq). لا أذكر معلومات تعريفية أو صحية شخصية.</span>
         </label>
+        ${productExperience ? '<label class="voice-toggle" id="slot-cloud-speech-wrap" hidden><input type="checkbox" id="cloud-speech-consent-toggle" /> <span>استخدام صوت نورة العربي من Groq (يُرسل نص الرد للنطق وقد تُحتسب تكلفة؛ صوت المتصفح بديل).</span></label>' : ''}
         ${productExperience ? '<div class="product-exam-links" id="product-exam-links"></div><p class="product-disclosure">الحوار هنا مؤقت ولا يُحفظ في قاعدة بيانات التطبيق. قد يعالج المتصفح الكلام عبر خدماته الصوتية؛ وعند الموافقة يُرسل النص وسياق قصير إلى مزود الذكاء الاصطناعي.</p>' : `<p class="muted-text">
           مساعد صوتي مستقل عن الدردشة النصية بسجل منفصل • يستخدم ميكروفون وسماعة الجهاز عبر المتصفح ولا يرفع الصوت الخام إلى Groq • إرشادات الفحص الحتمية محلية بالكامل.
         </p>`}
@@ -2337,6 +2362,11 @@ export function mountApp(root, deps = {}) {
     const consentInput = root.querySelector('#voice-external-ai-consent-toggle');
     if (consentWrap) consentWrap.hidden = !externalConsentRequired;
     if (consentInput) consentInput.checked = productExperience ? state.voiceExternalAiConsent : state.externalAiConsent;
+
+    const cloudWrap = root.querySelector('#slot-cloud-speech-wrap');
+    const cloudInput = root.querySelector('#cloud-speech-consent-toggle');
+    if (cloudWrap) cloudWrap.hidden = !state.capabilities?.cloudSpeechAvailable;
+    if (cloudInput) cloudInput.checked = state.cloudSpeechConsent;
 
     const pendingConf = state.voicePendingConfirmation;
     const alertsHtml = `
@@ -2736,6 +2766,7 @@ export function mountApp(root, deps = {}) {
       setHtmlIfChanged(result, results.join('') + '<small>قياسات تجريبية</small>');
     }
     avatarScene?.setState(state.voiceAssistantStatus, results.length > 0);
+    avatarScene?.setSpeechLevelSource(() => cloudSpeech.level() ?? voice.getSpeechLevel?.() ?? 0);
     avatarScene?.setVisible(visible);
     setHtmlIfChanged(root.querySelector('#product-device-state'), `<span class="product-status ${online?'on':''}"><i></i>${online?'الجهاز متصل':'الجهاز غير متصل'}</span>`);
     const statuses = {inactive:'جاهز للتفعيل',ready:'جاهز',listening:'أستمع إليك',processing:'أفكر',speaking:'أتحدث إليك',confirming:'بانتظار التأكيد',muted:'مكتوم'};
@@ -3027,7 +3058,15 @@ export function mountApp(root, deps = {}) {
   }
 
   function handleChange(event) {
-    if (event.target.id === 'auto-speak-toggle') {
+    if (event.target.id === 'cloud-speech-consent-toggle') {
+      state.cloudSpeechConsent = Boolean(event.target.checked);
+      if (state.cloudSpeechConsent) cloudSpeech.prepare();
+      else {
+        if (state.voiceAssistantActive) { stopVoiceAssistantActivity('ready'); scheduleVoiceAutoResume(authEpoch, voiceModeSeq); }
+        cloudSpeech.dispose();
+      }
+      render();
+    } else if (event.target.id === 'auto-speak-toggle') {
       state.autoSpeakReplies = Boolean(event.target.checked);
     } else if (
       event.target.id === 'external-ai-consent-toggle' ||
@@ -3084,6 +3123,7 @@ export function mountApp(root, deps = {}) {
       clearVoiceResumeTimer();
       stopVoiceAssistantActivity('inactive');
       voice.dispose();
+      cloudSpeech.dispose();
       void realtime.stop();
       root.removeEventListener('click', handleClick);
       root.removeEventListener('submit', handleSubmit);

@@ -834,3 +834,64 @@ test('interruption monitor releases delayed microphone grant and rejects missing
   assert.equal(await rejected, false);
   assert.equal(stops, 2);
 });
+
+test('cloud speech falls back without AudioContext and ignores aborted synthesis', async () => {
+  const { createCloudSpeechPlayer } = await import('../../src/MediCareAI.Api/wwwroot/js/cloudSpeech.js');
+  let fallback = '', calls = 0;
+  const noAudio = createCloudSpeechPlayer(async () => { calls++; }, {});
+  await noAudio.speak('مرحبًا', { onFallback: t => fallback = t });
+  assert.equal(fallback, 'مرحبًا'); assert.equal(calls, 0);
+  let resolve, passedSignal;
+  class Context {
+    state = 'running';
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    decodeAudioData() { return Promise.resolve({}); }
+  }
+  const player = createCloudSpeechPlayer((text, signal) => {
+    passedSignal = signal; return new Promise(r => { resolve = r; });
+  }, { AudioContext: Context });
+  player.prepare();
+  const task = player.speak('مرحبًا', { onFallback: () => assert.fail('cancelled speech must not fall back') });
+  player.stop();
+  assert.equal(passedSignal.aborted, true);
+  resolve(new ArrayBuffer(1));
+  await task;
+  assert.equal(player.level(), null);
+  player.dispose();
+});
+
+test('cloud speech measures actual playback and falls back only for unplayed chunks', async () => {
+  const { createCloudSpeechPlayer } = await import('../../src/MediCareAI.Api/wwwroot/js/cloudSpeech.js');
+  const sources = [], requested = [];
+  class Context {
+    state = 'running'; destination = {};
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    decodeAudioData(data) { return Promise.resolve(data); }
+    createAnalyser() { return { fftSize: 512, connect() {}, disconnect() {}, getFloatTimeDomainData(a) { a.fill(0.1); } }; }
+    createBufferSource() {
+      const source = { connect() {}, disconnect() {}, start() {}, stop() { source.onended?.(); } };
+      sources.push(source); return source;
+    }
+  }
+  const player = createCloudSpeechPlayer(async text => {
+    requested.push(text);
+    if (requested.length > 1) throw Error('rate limit');
+    return new ArrayBuffer(8);
+  }, { AudioContext: Context });
+  player.prepare();
+  const long = 'هذه جملة توضيحية قصيرة. '.repeat(12);
+  let fallback, started = 0;
+  const done = player.speak(long, { onStart: () => started++, onFallback: t => fallback = t });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(started, 1);
+  assert.ok(player.level() > 0.4);
+  assert.equal(requested.length, 2);
+  assert.ok(requested.every(t => t.length <= 190));
+  sources[0].onended();
+  await done;
+  assert.equal(fallback, requested[1]);
+  assert.equal(player.level(), null);
+  player.dispose();
+});
