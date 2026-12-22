@@ -90,7 +90,8 @@ public sealed record AssistantMessageRecord(
     string Role,
     string Content,
     string Provider,
-    DateTimeOffset CreatedAtUtc);
+    DateTimeOffset CreatedAtUtc,
+    string Channel = "text");
 
 public sealed record SessionContextSummary(
     string SessionStatus,

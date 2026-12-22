@@ -130,8 +130,10 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}/cancel`, {
         method: 'POST',
       }),
-    getAssistantMessages: (sessionId) =>
-      request(`/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}/messages`),
+    getAssistantMessages: (sessionId, channel = 'text') => {
+      const query = channel && channel !== 'text' ? `?channel=${encodeURIComponent(channel)}` : '';
+      return request(`/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}/messages${query}`);
+    },
     sendAssistantChat: (payload) =>
       request('/api/v1/assistant/chat', {
         method: 'POST',

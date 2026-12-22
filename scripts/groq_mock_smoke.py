@@ -91,9 +91,11 @@ def start_mock_groq(expected_api_key: str):
             if mode == "ok_ar":
                 reply = (
                     "<think>internal reasoning that must be stripped</think>"
-                    "ملاحظة توعوية: القراءات المسجلة من نموذج تجريبي غير معاير ولا تمثل تشخيصًا طبيًا. "
-                    "تظهر القراءة المتاحة حرارة سطح 36.9°C ونبض 78 نبضة/دقيقة، بينما تشبع الأكسجين غير متاح (ناقص) "
-                    "ولا يُفترض أنه طبيعي دون قياس فعلي."
+                    "### **ملاحظة توعوية**\n"
+                    "| المؤشر | القيمة |\n|---|---|\n| الحرارة | 36.9°C |\n"
+                    "القراءات المسجلة من نموذج تجريبي غير معاير ولا تمثل تشخيصًا طبيًا. "
+                    "تظهر القراءة المتاحة حرارة سطح 36.9°C ونبض 78 bpm، بينما تشبع الأكسجين غير متاح (ناقص) "
+                    "ولا يُفترض أنه طبيعي دون قياس فعلي. https://example.test/ignored"
                 )
                 self._send(200, {
                     "id": "chatcmpl-mock-ar",
@@ -368,10 +370,29 @@ def main() -> int:
             assert ar["language"] == "ar" and ar["model"] == "openai/gpt-oss-20b", ar
             assert ar["usage"] == {"promptTokens": 180, "completionTokens": 64, "totalTokens": 244}, ar
             assert "<think>" not in ar["reply"] and "36.9" in ar["reply"], ar
+            assert ar["spokenReply"] and "**" not in ar["spokenReply"] and "|" not in ar["spokenReply"], ar
+            assert "https://" not in ar["spokenReply"] and "36 فاصلة 9 درجة مئوية" in ar["spokenReply"], ar
+            assert "78 نبضة في الدقيقة" in ar["spokenReply"], ar
             assert_no_secrets(ar, secrets)
 
-            assert mock_state.call_count() == 1
-            sent = mock_state.calls[-1]
+            # Voice channel uses isolated history, concise spoken style prompt, and speech-clean reply
+            ar_voice = http_req(
+                base,
+                "POST",
+                "/api/v1/assistant/chat",
+                {"sessionId": sa["id"], "deviceId": dev_a, "message": "كيف القراءات الآن؟", "channel": "voice", "externalAiConsent": True},
+                admin_hdr,
+                200,
+            )
+            assert ar_voice["channel"] == "voice" and "**" not in ar_voice["reply"] and "|" not in ar_voice["reply"], ar_voice
+            voice_req_str = json.dumps(mock_state.calls[-1]["payload"], ensure_ascii=False)
+            assert "channel: voice" in voice_req_str and "Spoken Voice Style" in voice_req_str
+            assert "NOT core body temperature" in voice_req_str and "binary IR presence ONLY" in voice_req_str
+            voice_hist = http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages?channel=voice", headers=admin_hdr, expected=200)
+            text_hist = http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages?channel=text", headers=admin_hdr, expected=200)
+            assert len(voice_hist["messages"]) == 2 and len(text_hist["messages"]) == 4  # 2 emergency + 2 text ar
+
+            sent = mock_state.calls[0]
             assert sent["auth"] == f"Bearer {groq_key}"
             req_payload = sent["payload"]
             assert req_payload["model"] == "openai/gpt-oss-20b"

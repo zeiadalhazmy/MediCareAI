@@ -39,6 +39,7 @@ public sealed class AssistantUseCases(
 
         var sessionId = input.SessionId!.Value;
         var message = input.Message!.Trim();
+        var channel = AssistantPolicy.NormalizeChannel(input.Channel) ?? AssistantPolicy.TextChannel;
 
         var details = store.SessionDetails(sessionId);
         if (details is null)
@@ -55,13 +56,15 @@ public sealed class AssistantUseCases(
         if (assessment.IsEmergency)
         {
             var emergencyReply = AssistantPolicy.BuildEmergencyReply(language);
+            var emergencySpoken = SpeechTextFormatter.FormatForSpeech(emergencyReply, language);
             var emergencyReplyId = Guid.NewGuid();
             var emergencyTimestamp = DateTimeOffset.UtcNow;
             var emergencySaved = store.TryAppendAssistantTurn(
                 sessionId,
-                new AssistantMessageRecord(Guid.NewGuid(), "user", message, "policy", nowUtc),
-                new AssistantMessageRecord(emergencyReplyId, "assistant", emergencyReply, "policy", emergencyTimestamp),
-                AssistantPolicy.MaxUserTurnsPerSession);
+                new AssistantMessageRecord(Guid.NewGuid(), "user", message, "policy", nowUtc, channel),
+                new AssistantMessageRecord(emergencyReplyId, "assistant", emergencyReply, "policy", emergencyTimestamp, channel),
+                AssistantPolicy.MaxUserTurnsPerSession,
+                channel);
 
             if (emergencySaved == AssistantStoreResult.NotFound)
                 return new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found.");
@@ -85,10 +88,12 @@ public sealed class AssistantUseCases(
                     emergencyTimestamp,
                     summary,
                     safetyFlags,
-                    persisted));
+                    persisted,
+                    SpokenReply: emergencySpoken,
+                    Channel: channel));
         }
 
-        var currentTurns = store.CountAssistantUserTurns(sessionId);
+        var currentTurns = store.CountAssistantUserTurns(sessionId, channel);
         if (currentTurns >= AssistantPolicy.MaxUserTurnsPerSession)
         {
             return new AssistantChatOutcome(
@@ -108,7 +113,7 @@ public sealed class AssistantUseCases(
                 ProviderStatus: "consent_required");
         }
 
-        var recentHistory = store.RecentAssistantMessages(sessionId, AssistantPolicy.RecentHistoryMessageLimit);
+        var recentHistory = store.RecentAssistantMessages(sessionId, AssistantPolicy.RecentHistoryMessageLimit, channel);
         var latestReading = details.Readings.Count > 0 ? details.Readings[^1] : null;
         var promptContext = new AiPromptContext(
             details.Session,
@@ -116,7 +121,8 @@ public sealed class AssistantUseCases(
             summary,
             recentHistory,
             message,
-            assessment.SafetyFlags);
+            assessment.SafetyFlags,
+            channel);
 
         AiProviderResult providerResult;
         using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted))
@@ -158,13 +164,18 @@ public sealed class AssistantUseCases(
             }
         }
 
+        var spokenReply = string.IsNullOrWhiteSpace(providerResult.SpokenReply)
+            ? SpeechTextFormatter.FormatForSpeech(providerResult.Reply, language)
+            : SpeechTextFormatter.FormatForSpeech(providerResult.SpokenReply, language);
+
         var replyId = Guid.NewGuid();
         var replyTimestamp = DateTimeOffset.UtcNow;
         var saved = store.TryAppendAssistantTurn(
             sessionId,
-            new AssistantMessageRecord(Guid.NewGuid(), "user", message, providerResult.Provider, nowUtc),
-            new AssistantMessageRecord(replyId, "assistant", providerResult.Reply, providerResult.Provider, replyTimestamp),
-            AssistantPolicy.MaxUserTurnsPerSession);
+            new AssistantMessageRecord(Guid.NewGuid(), "user", message, providerResult.Provider, nowUtc, channel),
+            new AssistantMessageRecord(replyId, "assistant", providerResult.Reply, providerResult.Provider, replyTimestamp, channel),
+            AssistantPolicy.MaxUserTurnsPerSession,
+            channel);
 
         if (saved == AssistantStoreResult.NotFound)
             return new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found.");
@@ -191,7 +202,9 @@ public sealed class AssistantUseCases(
                 assessment.SafetyFlags,
                 true,
                 providerResult.Model,
-                providerResult.Usage));
+                providerResult.Usage,
+                spokenReply,
+                channel));
     }
 
     private static AssistantChatOutcome MapProviderException(AiProviderException ex, string providerName) => ex.Kind switch
@@ -239,11 +252,12 @@ public sealed class AssistantUseCases(
             FailureException: ex)
     };
 
-    public AssistantHistoryResponse? GetHistory(Guid sessionId)
+    public AssistantHistoryResponse? GetHistory(Guid sessionId, string channel = AssistantPolicy.TextChannel)
     {
+        var normalized = AssistantPolicy.NormalizeChannel(channel) ?? AssistantPolicy.TextChannel;
         var details = store.SessionDetails(sessionId);
         if (details is null) return null;
-        var messages = store.AllAssistantMessages(sessionId);
-        return new AssistantHistoryResponse(sessionId, details.Session.DeviceId, messages);
+        var messages = store.AllAssistantMessages(sessionId, normalized);
+        return new AssistantHistoryResponse(sessionId, details.Session.DeviceId, messages, normalized);
     }
 }

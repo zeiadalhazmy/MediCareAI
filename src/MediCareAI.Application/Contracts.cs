@@ -22,7 +22,8 @@ public sealed record AssistantChatRequest(
     Guid? SessionId,
     string? Message,
     string? DeviceId = null,
-    bool ExternalAiConsent = false);
+    bool ExternalAiConsent = false,
+    string? Channel = null);
 
 public sealed record AiTokenUsage(
     int PromptTokens,
@@ -32,7 +33,8 @@ public sealed record AiTokenUsage(
 public sealed record AssistantHistoryResponse(
     Guid SessionId,
     string DeviceId,
-    IReadOnlyList<AssistantMessageRecord> Messages);
+    IReadOnlyList<AssistantMessageRecord> Messages,
+    string Channel = "text");
 
 public sealed record AssistantChatResponse(
     Guid ReplyId,
@@ -48,7 +50,9 @@ public sealed record AssistantChatResponse(
     IReadOnlyList<string> SafetyFlags,
     bool Persisted = true,
     string? Model = null,
-    AiTokenUsage? Usage = null);
+    AiTokenUsage? Usage = null,
+    string? SpokenReply = null,
+    string Channel = "text");
 
 public sealed record AiPromptContext(
     ExamSession Session,
@@ -56,7 +60,8 @@ public sealed record AiPromptContext(
     SessionContextSummary Summary,
     IReadOnlyList<AssistantMessageRecord> RecentHistory,
     string UserMessage,
-    IReadOnlyList<string> SafetyFlags);
+    IReadOnlyList<string> SafetyFlags,
+    string Channel = "text");
 
 public sealed record AiProviderResult(
     string Reply,
@@ -64,7 +69,8 @@ public sealed record AiProviderResult(
     string ProviderStatus,
     bool IsSimulated,
     string? Model = null,
-    AiTokenUsage? Usage = null);
+    AiTokenUsage? Usage = null,
+    string? SpokenReply = null);
 
 public enum AiProviderFailureKind
 {
@@ -123,12 +129,13 @@ public interface ISimulationStore
     IReadOnlyList<ExamSession> Sessions(string? deviceId);
     ExamDetails? SessionDetails(Guid id);
 
-    int CountAssistantUserTurns(Guid sessionId);
+    int CountAssistantUserTurns(Guid sessionId, string channel = "text");
     AssistantStoreResult TryAppendAssistantTurn(
         Guid sessionId,
         AssistantMessageRecord userMessage,
         AssistantMessageRecord assistantMessage,
-        int maxUserTurns);
-    IReadOnlyList<AssistantMessageRecord> RecentAssistantMessages(Guid sessionId, int limit);
-    IReadOnlyList<AssistantMessageRecord> AllAssistantMessages(Guid sessionId);
+        int maxUserTurns,
+        string channel = "text");
+    IReadOnlyList<AssistantMessageRecord> RecentAssistantMessages(Guid sessionId, int limit, string channel = "text");
+    IReadOnlyList<AssistantMessageRecord> AllAssistantMessages(Guid sessionId, string channel = "text");
 }

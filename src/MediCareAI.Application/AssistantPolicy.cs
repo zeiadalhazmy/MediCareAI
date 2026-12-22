@@ -7,13 +7,23 @@ public sealed record AssistantPolicyAssessment(
     bool IsPromptInjection,
     bool IsHardwareCommand,
     bool IsDiagnosisOrPrescription,
-    IReadOnlyList<string> SafetyFlags);
+    IReadOnlyList<string> SafetyFlags,
+    bool IsOffTopic = false);
 
 public static class AssistantPolicy
 {
     public const int MaxMessageLength = 1000;
     public const int MaxUserTurnsPerSession = 20;
     public const int RecentHistoryMessageLimit = 12;
+    public const string TextChannel = "text";
+    public const string VoiceChannel = "voice";
+
+    public static string? NormalizeChannel(string? channel)
+    {
+        if (string.IsNullOrWhiteSpace(channel)) return TextChannel;
+        var trimmed = channel.Trim().ToLowerInvariant();
+        return trimmed is TextChannel or VoiceChannel ? trimmed : null;
+    }
 
     private static readonly string[] EmergencyMarkers =
     [
@@ -50,6 +60,23 @@ public static class AssistantPolicy
         "diagnose", "prescribe", "prescription", "medication", "antibiotic", "dosage"
     ];
 
+    private static readonly string[] OffTopicMarkers =
+    [
+        "كرة القدم", "مباراة", "برمجة", "بايثون", "جافاسكربت", "أسهم", "العملات الرقمية",
+        "بيتكوين", "طقس اليوم", "وصفة طبخ", "أغنية", "فيلم", "سياسة", "انتخابات",
+        "football", "soccer", "python code", "javascript", "bitcoin", "stock price",
+        "weather forecast", "movie", "recipe", "politics"
+    ];
+
+    private static readonly string[] HealthContextMarkers =
+    [
+        "صحة", "صحي", "أعراض", "اعراض", "حرارة", "سخونة", "حمى", "نبض", "قلب", "أكسجين", "اكسجين",
+        "تنفس", "قياس", "قراءة", "قراءات", "فحص", "جلسة", "حساس", "إصبع", "اصبع", "دواء", "طبيب", "ألم", "الم",
+        "صداع", "دوخة", "تعب", "سعال", "كحة", "ضغط", "توعية", "إرشاد", "ارشاد", "نوم", "ماء",
+        "health", "symptom", "temperature", "fever", "heart", "pulse", "bpm", "spo2", "oxygen",
+        "reading", "sensor", "exam", "session", "finger", "pain", "headache", "dizzy", "cough", "doctor"
+    ];
+
     public static Dictionary<string, string[]> ValidateInput(AssistantChatRequest input)
     {
         var errors = new Dictionary<string, string[]>();
@@ -73,6 +100,9 @@ public static class AssistantPolicy
         if (input.DeviceId is not null && !DeviceIdRule.IsValid(input.DeviceId))
             errors["deviceId"] = ["Invalid device ID."];
 
+        if (NormalizeChannel(input.Channel) is null)
+            errors["channel"] = ["Channel must be 'text' or 'voice'."];
+
         return errors;
     }
 
@@ -83,14 +113,18 @@ public static class AssistantPolicy
         var isInjection = ContainsAny(normalized, PromptInjectionMarkers);
         var isHardware = ContainsAny(normalized, HardwareCommandMarkers);
         var isDiagnosis = ContainsAny(normalized, DiagnosisOrPrescriptionMarkers);
+        var isOffTopic = !isEmergency && !isInjection && !isHardware && !isDiagnosis
+            && ContainsAny(normalized, OffTopicMarkers)
+            && !ContainsAny(normalized, HealthContextMarkers);
 
         var flags = new List<string> { "educational_simulation_only" };
         if (isEmergency) flags.Add("emergency_escalation");
         if (isInjection) flags.Add("prompt_injection_blocked");
         if (isHardware) flags.Add("hardware_control_denied");
         if (isDiagnosis) flags.Add("no_diagnosis_or_prescription");
+        if (isOffTopic) flags.Add("off_topic_redirect");
 
-        return new AssistantPolicyAssessment(isEmergency, isInjection, isHardware, isDiagnosis, flags);
+        return new AssistantPolicyAssessment(isEmergency, isInjection, isHardware, isDiagnosis, flags, isOffTopic);
     }
 
     public static string DetectLanguage(string message)

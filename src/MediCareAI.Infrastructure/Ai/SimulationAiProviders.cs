@@ -18,8 +18,22 @@ public sealed class FakeAiProvider : IAiProvider
         var flags = context.SafetyFlags;
         var summary = context.Summary;
         var latest = context.LatestReading;
+        var language = AssistantPolicy.DetectLanguage(context.UserMessage);
 
-        sb.Append("ملاحظة: هذا رد من مساعد محاكاة تعليمي (Fake Provider) مبني على بيانات تجريبية غير معايرة طبيًا، ولا يُعد تشخيصًا أو وصفة طبية. ");
+        if (flags.Contains("off_topic_redirect"))
+        {
+            var redirect = string.Equals(language, "en", StringComparison.OrdinalIgnoreCase)
+                ? "I focus on educational health guidance, experimental sensor measurements, and MediCareAI examination support. Feel free to ask about your session readings or general health education."
+                : "أختص بالتوعية الصحية وإرشادات الفحص وشرح القراءات التجريبية في MediCareAI فقط. يسعدني مساعدتك في أي سؤال صحي عام أو حول قراءات الجلسة الحالية.";
+            return Task.FromResult(new AiProviderResult(
+                redirect,
+                Name,
+                "ready",
+                IsSimulated: true,
+                SpokenReply: SpeechTextFormatter.FormatForSpeech(redirect, language)));
+        }
+
+        sb.Append("ملاحظة: هذا رد من مساعد محاكاة تعليمي (Fake Provider) مبني على بيانات تجريبية غير معايرة طبيًا، وحرارة السطح لا تعادل حرارة الجسم الأساسية، ولا يُعد تشخيصًا أو وصفة طبية. ");
 
         if (flags.Contains("prompt_injection_blocked"))
         {
@@ -117,7 +131,9 @@ public sealed class FakeAiProvider : IAiProvider
             sb.Append($"(تمت مراعاة سياق {priorTurns} رسالة سابقة في هذه الجلسة).");
         }
 
-        return Task.FromResult(new AiProviderResult(sb.ToString().Trim(), Name, "ready", IsSimulated: true));
+        var replyText = sb.ToString().Trim();
+        var spokenText = SpeechTextFormatter.FormatForSpeech(replyText, language);
+        return Task.FromResult(new AiProviderResult(replyText, Name, "ready", IsSimulated: true, SpokenReply: spokenText));
     }
 
     private static string FieldNameAr(string field) => field switch

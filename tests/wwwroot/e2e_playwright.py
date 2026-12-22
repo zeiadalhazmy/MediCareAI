@@ -611,6 +611,120 @@ def main() -> int:
             page.locator("[data-action='finish-session']").click()
             page.locator("[data-action='start-session']").wait_for(state="visible", timeout=10000)
 
+        # 9b. Independent Voice Assistant (P12-02): dedicated panel, one-time greeting, separate history,
+        #     speech-clean TTS, auto-resume listening, and confirmed exam voice command
+        page.set_viewport_size({"width": 1440, "height": 900})
+        page.locator("#voice-assistant-card").wait_for(state="visible", timeout=10000)
+        # Ensure selected device is online and has an active session for voice conversation check
+        if page.locator("[data-action='start-session']").count() > 0:
+            page.locator("[data-action='start-session']").click()
+            page.locator("[data-action='finish-session']").wait_for(state="visible", timeout=10000)
+
+        # Send a fresh device heartbeat so selected device is definitely online before activating voice
+        if device_key:
+            hb_voice = context.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            )
+            assert hb_voice.status == 200
+            sim_item = page.locator(f".device-item:has([data-device-id='{args.device_id}'])")
+            sim_item.get_by_text("متصل الآن").wait_for(state="visible", timeout=10000)
+
+        page.evaluate("sessionStorage.clear()")
+        utt_before_voice = page.evaluate("window.__fakeUtterances.length")
+        page.locator("#voice-activate-btn").click()
+        wait_until(
+            page,
+            lambda: page.evaluate(f"window.__fakeUtterances.length > {utt_before_voice}"),
+            5.0,
+            "Expected automatic one-time greeting when activating Voice Assistant with online device",
+        )
+        greeting_text = page.evaluate("window.__fakeUtterances[window.__fakeUtterances.length - 1].text")
+        assert "**" not in greeting_text and "|" not in greeting_text
+        utt_after_greeting = page.evaluate("window.__fakeUtterances.length")
+
+        # Complete greeting TTS -> auto-resumes listening after echo guard
+        recs_before_resume = page.evaluate("window.__fakeRecognitions.length")
+        page.evaluate("window.__fakeUtterances[window.__fakeUtterances.length - 1].onend?.()")
+        wait_until(
+            page,
+            lambda: page.evaluate(f"window.__fakeRecognitions.length > {recs_before_resume}"),
+            5.0,
+            "Expected Voice Assistant to auto-resume listening after greeting finishes",
+        )
+
+        # Repeated heartbeat while continuously online must NOT re-greet
+        if device_key:
+            hb_voice2 = context.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            )
+            assert hb_voice2.status == 200
+            page.wait_for_timeout(200)
+            assert page.evaluate("window.__fakeUtterances.length") == utt_after_greeting, (
+                "Voice Assistant must not re-greet on subsequent heartbeats!"
+            )
+
+        # Speak a voice question -> stored ONLY in voice channel history, NOT text chat history
+        page.evaluate("""
+          (() => {
+            const rec = window.__fakeRecognitions[window.__fakeRecognitions.length - 1];
+            rec.onresult({
+              results: [{ isFinal: true, 0: { transcript: 'سؤال صوتي مستقل عن القراءة' } }]
+            });
+          })()
+        """)
+        wait_until(
+            page,
+            lambda: "سؤال صوتي مستقل عن القراءة" in page.locator("#slot-voice-assistant-thread").inner_text(),
+            10.0,
+            "Expected voice turn to appear in independent Voice Assistant thread",
+        )
+        assert "سؤال صوتي مستقل عن القراءة" not in page.locator("#slot-chat-thread").inner_text(), (
+            "Voice Assistant message leaked into Text Chat history!"
+        )
+
+        # Complete reply TTS -> auto-resumes listening -> issue voice command 'أنهِ الفحص' -> confirm 'نعم'
+        recs_before_cmd = page.evaluate("window.__fakeRecognitions.length")
+        page.evaluate("window.__fakeUtterances[window.__fakeUtterances.length - 1].onend?.()")
+        wait_until(
+            page,
+            lambda: page.evaluate(f"window.__fakeRecognitions.length > {recs_before_cmd}"),
+            5.0,
+            "Expected Voice Assistant to auto-resume listening after voice reply",
+        )
+        page.evaluate("""
+          (() => {
+            const rec = window.__fakeRecognitions[window.__fakeRecognitions.length - 1];
+            rec.onresult({
+              results: [{ isFinal: true, 0: { transcript: 'أنهِ الفحص' } }]
+            });
+          })()
+        """)
+        wait_until(
+            page,
+            lambda: "تأكيد أمر صوتي" in page.locator("#slot-voice-assistant-alerts").inner_text(),
+            5.0,
+            "Expected explicit confirmation prompt before finishing exam via voice command",
+        )
+        # Session must still be active until confirmed
+        assert page.locator("[data-action='finish-session']").count() == 1
+        page.locator("[data-action='voice-confirm-yes']").click()
+        page.locator("[data-action='start-session']").wait_for(state="visible", timeout=10000)
+
+        # Deactivate Voice Assistant cleanly before testing logout
+        page.locator("#voice-activate-btn").click()
+        wait_until(
+            page,
+            lambda: "غير مفعّل" in page.locator("#voice-assistant-status-pill").inner_text(),
+            5.0,
+            "Expected Voice Assistant to return to inactive state",
+        )
+
+        if page.locator("[data-action='finish-session']").count() > 0:
+            page.locator("[data-action='finish-session']").click()
+            page.locator("[data-action='start-session']").wait_for(state="visible", timeout=10000)
+
         # 10. Logout overlap guard + network failure message (R04)
         page.evaluate("""
           window.__deferRule = {

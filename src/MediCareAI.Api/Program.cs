@@ -193,6 +193,7 @@ api.MapGet("/capabilities", () => Results.Ok(new
     aiProvider = aiProvider.Name,
     aiModel = aiProvider.Model,
     aiExternalConsentRequired = aiProvider.RequiresExternalConsent,
+    assistantChannels = new[] { AssistantPolicy.TextChannel, AssistantPolicy.VoiceChannel },
     voice = false,
     voiceMode = "browser-client-optional",
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
@@ -344,9 +345,12 @@ operatorGroup.MapPost("/assistant/chat", async (
     return MapAssistantOutcome(outcome, logger);
 });
 
-operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, AssistantUseCases assistant) =>
+operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, string? channel, AssistantUseCases assistant) =>
 {
-    var history = assistant.GetHistory(sessionId);
+    var normalized = AssistantPolicy.NormalizeChannel(channel);
+    if (normalized is null)
+        return Results.BadRequest(new { error = "channel must be 'text' or 'voice'." });
+    var history = assistant.GetHistory(sessionId, normalized);
     return history is null ? Results.NotFound(new { error = "Exam session not found." }) : Results.Ok(history);
 });
 
