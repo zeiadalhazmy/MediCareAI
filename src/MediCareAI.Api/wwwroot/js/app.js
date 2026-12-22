@@ -311,6 +311,7 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantMuted ||
       destroyed ||
       !state.auth ||
+      voiceResumeTimerId !== null ||
       state.voiceAssistantStatus === 'speaking' ||
       state.voiceAssistantStatus === 'processing' ||
       state.voiceAssistantStatus === 'confirming' ||
@@ -821,7 +822,7 @@ export function mountApp(root, deps = {}) {
       const currentStillExists = deviceSessions.some((s) => s.id === state.selectedSessionId);
       const nextSessionId =
         active?.id ?? (currentStillExists ? state.selectedSessionId : deviceSessions[0]?.id ?? null);
-      if (nextSessionId !== state.selectedSessionId) {
+      if (state.selectedSessionId && nextSessionId !== state.selectedSessionId) {
         resetSessionVoiceAndErrors();
       }
       state.selectedSessionId = nextSessionId;
@@ -888,7 +889,7 @@ export function mountApp(root, deps = {}) {
           state.selectedSessionDetails = { ...state.selectedSessionDetails, session };
         }
         if (session.status === 'active') {
-          if (state.selectedSessionId !== session.id) {
+          if (state.selectedSessionId && state.selectedSessionId !== session.id) {
             resetSessionVoiceAndErrors();
           }
           state.selectedSessionId = session.id;

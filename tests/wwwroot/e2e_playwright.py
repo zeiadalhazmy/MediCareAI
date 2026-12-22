@@ -616,18 +616,21 @@ def main() -> int:
         page.set_viewport_size({"width": 1440, "height": 900})
         page.locator("#voice-assistant-card").wait_for(state="visible", timeout=10000)
 
-        # Explicitly wait for args.device_id to load, select it, and ensure an active session + online heartbeat
+        # Explicitly wait for args.device_id to load, select it, and wait for its context to hydrate
         dev_btn = page.locator(f"[data-action='select-device'][data-device-id='{args.device_id}']")
         dev_btn.wait_for(state="visible", timeout=10000)
         dev_btn.first.click()
         wait_until(
             page,
             lambda: (
-                page.locator("[data-action='finish-session']").count() > 0
-                or page.locator("[data-action='start-session']:not([disabled])").count() > 0
+                args.device_id in page.locator("#slot-voice-assistant-header").inner_text()
+                and (
+                    page.locator("[data-action='finish-session']").count() > 0
+                    or page.locator("[data-action='start-session']:not([disabled])").count() > 0
+                )
             ),
             10.0,
-            "Expected active session controls to become ready for selected device",
+            f"Expected device {args.device_id} context and session controls to become ready",
         )
         if page.locator("[data-action='start-session']:not([disabled])").count() > 0:
             page.locator("[data-action='start-session']").click()
@@ -670,12 +673,18 @@ def main() -> int:
         # Complete greeting TTS -> auto-resumes listening after echo guard
         recs_before_resume = page.evaluate("window.__fakeRecognitions.length")
         finish_all_fake_tts_chunks()
-        wait_until(
-            page,
-            lambda: page.evaluate(f"window.__fakeRecognitions.length > {recs_before_resume}"),
-            5.0,
-            "Expected Voice Assistant to auto-resume listening after greeting finishes",
-        )
+        try:
+            wait_until(
+                page,
+                lambda: page.evaluate(f"window.__fakeRecognitions.length > {recs_before_resume}"),
+                5.0,
+                "Expected Voice Assistant to auto-resume listening after greeting finishes",
+            )
+        except AssertionError as exc:
+            diag = page.evaluate(
+                "() => ({ status: document.getElementById('voice-assistant-status-pill')?.innerText, uttCount: window.__fakeUtterances.length, recCount: window.__fakeRecognitions.length, log: window.__fakeVoiceLog.slice(-10) })"
+            )
+            raise AssertionError(f"{exc}; diag={diag}") from exc
 
         # Repeated heartbeat while continuously online must NOT re-greet
         if device_key:
