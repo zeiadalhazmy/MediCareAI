@@ -284,6 +284,32 @@ def main():
     assert history["messages"][0]["role"] == "user" and history["messages"][-1]["id"] == last_reply["replyId"]
     assert_no_secret_leak(history, secrets)
 
+    # 12. Independent voice channel history + spokenReply sanitization + off-topic redirect (P12-02)
+    req(f"{API}/assistant/chat", {"sessionId": s_a, "message": "اختبار", "channel": "invalid"}, ADMIN, expected=400)
+    req(f"{API}/assistant/sessions/{s_a}/messages?channel=invalid", headers=ADMIN, expected=400)
+
+    # Voice channel has its own independent 20-turn quota & separate history even when text channel is at 20 turns
+    v1 = req(
+        f"{API}/assistant/chat",
+        {"sessionId": s_a, "message": "اشرح القراءات الحالية باختصار", "channel": "voice"},
+        ADMIN,
+        expected=200,
+    )
+    assert v1["channel"] == "voice" and v1["spokenReply"] and "**" not in v1["spokenReply"], v1
+    v_offtopic = req(
+        f"{API}/assistant/chat",
+        {"sessionId": s_a, "message": "من فاز في مباراة كرة القدم اليوم؟", "channel": "voice"},
+        ADMIN,
+        expected=200,
+    )
+    assert "off_topic_redirect" in v_offtopic["safetyFlags"], v_offtopic
+    assert "التوعية الصحية" in v_offtopic["reply"]
+
+    voice_history = req(f"{API}/assistant/sessions/{s_a}/messages?channel=voice", headers=ADMIN, expected=200)
+    text_history = req(f"{API}/assistant/sessions/{s_a}/messages?channel=text", headers=ADMIN, expected=200)
+    assert voice_history["channel"] == "voice" and len(voice_history["messages"]) == 4
+    assert text_history["channel"] == "text" and len(text_history["messages"]) == 40
+
     statefile.write_text(
         json.dumps({
             "sessionId": s_a,

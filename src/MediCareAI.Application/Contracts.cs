@@ -18,12 +18,23 @@ public sealed record AuthenticatedActor(
     public string RoleName => Role == AppRole.Admin ? "admin" : "user";
 }
 
-public sealed record AssistantChatRequest(Guid? SessionId, string? Message, string? DeviceId = null);
+public sealed record AssistantChatRequest(
+    Guid? SessionId,
+    string? Message,
+    string? DeviceId = null,
+    bool ExternalAiConsent = false,
+    string? Channel = null);
+
+public sealed record AiTokenUsage(
+    int PromptTokens,
+    int CompletionTokens,
+    int TotalTokens);
 
 public sealed record AssistantHistoryResponse(
     Guid SessionId,
     string DeviceId,
-    IReadOnlyList<AssistantMessageRecord> Messages);
+    IReadOnlyList<AssistantMessageRecord> Messages,
+    string Channel = "text");
 
 public sealed record AssistantChatResponse(
     Guid ReplyId,
@@ -37,7 +48,11 @@ public sealed record AssistantChatResponse(
     DateTimeOffset CreatedAtUtc,
     SessionContextSummary ContextSummary,
     IReadOnlyList<string> SafetyFlags,
-    bool Persisted = true);
+    bool Persisted = true,
+    string? Model = null,
+    AiTokenUsage? Usage = null,
+    string? SpokenReply = null,
+    string Channel = "text");
 
 public sealed record AiPromptContext(
     ExamSession Session,
@@ -45,13 +60,36 @@ public sealed record AiPromptContext(
     SessionContextSummary Summary,
     IReadOnlyList<AssistantMessageRecord> RecentHistory,
     string UserMessage,
-    IReadOnlyList<string> SafetyFlags);
+    IReadOnlyList<string> SafetyFlags,
+    string Channel = "text");
 
 public sealed record AiProviderResult(
     string Reply,
     string Provider,
     string ProviderStatus,
-    bool IsSimulated);
+    bool IsSimulated,
+    string? Model = null,
+    AiTokenUsage? Usage = null,
+    string? SpokenReply = null);
+
+public enum AiProviderFailureKind
+{
+    Unavailable,
+    AuthenticationFailed,
+    RateLimited,
+    UpstreamServerError,
+    NetworkError,
+    InvalidResponse,
+    BadRequest
+}
+
+public sealed class AiProviderException(
+    AiProviderFailureKind kind,
+    string message,
+    Exception? innerException = null) : Exception(message, innerException)
+{
+    public AiProviderFailureKind Kind { get; } = kind;
+}
 
 public sealed class AiProviderUnavailableException(string message) : Exception(message);
 
@@ -60,6 +98,8 @@ public interface IAiProvider
     string Name { get; }
     bool IsAvailable { get; }
     string Mode { get; }
+    string? Model => null;
+    bool RequiresExternalConsent => false;
     Task<AiProviderResult> GenerateReplyAsync(AiPromptContext context, CancellationToken cancellationToken);
 }
 
@@ -89,12 +129,13 @@ public interface ISimulationStore
     IReadOnlyList<ExamSession> Sessions(string? deviceId);
     ExamDetails? SessionDetails(Guid id);
 
-    int CountAssistantUserTurns(Guid sessionId);
+    int CountAssistantUserTurns(Guid sessionId, string channel = "text");
     AssistantStoreResult TryAppendAssistantTurn(
         Guid sessionId,
         AssistantMessageRecord userMessage,
         AssistantMessageRecord assistantMessage,
-        int maxUserTurns);
-    IReadOnlyList<AssistantMessageRecord> RecentAssistantMessages(Guid sessionId, int limit);
-    IReadOnlyList<AssistantMessageRecord> AllAssistantMessages(Guid sessionId);
+        int maxUserTurns,
+        string channel = "text");
+    IReadOnlyList<AssistantMessageRecord> RecentAssistantMessages(Guid sessionId, int limit, string channel = "text");
+    IReadOnlyList<AssistantMessageRecord> AllAssistantMessages(Guid sessionId, string channel = "text");
 }

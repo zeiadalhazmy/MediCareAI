@@ -39,11 +39,40 @@ var deviceOnlineWindow = TimeSpan.FromSeconds(deviceOnlineSeconds);
 
 var realtime = new RealtimeEventBus();
 ISimulationStore store = new SqliteSimulationStore(dbPath, realtime, deviceOnlineWindow);
-var aiProviderName = builder.Configuration["MEDICARE_AI_PROVIDER"];
-IAiProvider aiProvider = string.IsNullOrWhiteSpace(aiProviderName) || string.Equals(aiProviderName.Trim(), "Fake", StringComparison.OrdinalIgnoreCase)
-    ? new FakeAiProvider()
-    : new UnavailableAiProvider(aiProviderName);
-var aiTimeoutSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_AI_TIMEOUT_SECONDS") ?? 10, 1, 60);
+var aiProviderName = builder.Configuration["MEDICARE_AI_PROVIDER"]?.Trim();
+IAiProvider aiProvider;
+if (string.IsNullOrWhiteSpace(aiProviderName) || string.Equals(aiProviderName, "Fake", StringComparison.OrdinalIgnoreCase))
+{
+    aiProvider = new FakeAiProvider();
+}
+else if (string.Equals(aiProviderName, "Groq", StringComparison.OrdinalIgnoreCase))
+{
+    // Read GROQ_API_KEY exclusively from the server environment variable; never silently fall back to Fake.
+    var groqApiKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
+    if (string.IsNullOrWhiteSpace(groqApiKey))
+    {
+        aiProvider = new UnavailableAiProvider("groq");
+    }
+    else
+    {
+        var groqOptions = new GroqAiOptions(
+            apiKey: groqApiKey,
+            model: builder.Configuration["MEDICARE_GROQ_MODEL"],
+            endpoint: builder.Configuration["MEDICARE_GROQ_ENDPOINT"],
+            maxCompletionTokens: builder.Configuration.GetValue<int?>("MEDICARE_GROQ_MAX_TOKENS"),
+            maxHistoryMessages: builder.Configuration.GetValue<int?>("MEDICARE_GROQ_MAX_HISTORY_MESSAGES"),
+            reasoningEffort: builder.Configuration["MEDICARE_GROQ_REASONING_EFFORT"],
+            temperature: builder.Configuration.GetValue<double?>("MEDICARE_GROQ_TEMPERATURE"),
+            requireExternalConsent: builder.Configuration.GetValue<bool?>("MEDICARE_AI_REQUIRE_EXTERNAL_CONSENT") ?? true);
+        aiProvider = new GroqAiProvider(groqOptions);
+    }
+}
+else
+{
+    aiProvider = new UnavailableAiProvider(aiProviderName);
+}
+var defaultAiTimeoutSeconds = aiProvider is GroqAiProvider ? 20 : 10;
+var aiTimeoutSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_AI_TIMEOUT_SECONDS") ?? defaultAiTimeoutSeconds, 1, 60);
 var staleReadingSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_READING_STALE_SECONDS") ?? 300, 1, 86400);
 
 builder.Services.AddSingleton(security);
@@ -69,6 +98,7 @@ if (security.MqttEnabled)
 }
 
 var app = builder.Build();
+app.Lifetime.ApplicationStopping.Register(() => (aiProvider as IDisposable)?.Dispose());
 app.Use(async (context, next) =>
 {
     if (!security.IsIpAllowed(context.Connection.RemoteIpAddress))
@@ -160,6 +190,10 @@ api.MapGet("/capabilities", () => Results.Ok(new
     realtime = true,
     ai = aiProvider.IsAvailable,
     aiMode = aiProvider.Mode,
+    aiProvider = aiProvider.Name,
+    aiModel = aiProvider.Model,
+    aiExternalConsentRequired = aiProvider.RequiresExternalConsent,
+    assistantChannels = new[] { AssistantPolicy.TextChannel, AssistantPolicy.VoiceChannel },
     voice = false,
     voiceMode = "browser-client-optional",
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
@@ -311,9 +345,12 @@ operatorGroup.MapPost("/assistant/chat", async (
     return MapAssistantOutcome(outcome, logger);
 });
 
-operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, AssistantUseCases assistant) =>
+operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, string? channel, AssistantUseCases assistant) =>
 {
-    var history = assistant.GetHistory(sessionId);
+    var normalized = AssistantPolicy.NormalizeChannel(channel);
+    if (normalized is null)
+        return Results.BadRequest(new { error = "channel must be 'text' or 'voice'." });
+    var history = assistant.GetHistory(sessionId, normalized);
     return history is null ? Results.NotFound(new { error = "Exam session not found." }) : Results.Ok(history);
 });
 
@@ -333,6 +370,26 @@ static IResult MapAssistantOutcome(AssistantChatOutcome outcome, ILogger logger)
             return Results.Conflict(new { error = outcome.ErrorMessage });
         case AssistantChatStatus.LimitReached:
             return Results.Json(new { error = outcome.ErrorMessage }, statusCode: StatusCodes.Status429TooManyRequests);
+        case AssistantChatStatus.ConsentRequired:
+            return Results.Json(new
+            {
+                error = outcome.ErrorMessage,
+                code = "external_ai_consent_required",
+                requiresExternalConsent = true,
+                provider = outcome.ProviderName,
+                providerStatus = outcome.ProviderStatus,
+                localDataAvailable = true
+            }, statusCode: StatusCodes.Status428PreconditionRequired);
+        case AssistantChatStatus.ProviderRateLimited:
+            logger.LogWarning("AI provider {Provider} rate-limited request.", outcome.ProviderName);
+            return Results.Json(new
+            {
+                error = outcome.ErrorMessage,
+                provider = outcome.ProviderName,
+                providerStatus = outcome.ProviderStatus,
+                simulation = true,
+                localDataAvailable = true
+            }, statusCode: StatusCodes.Status429TooManyRequests);
         case AssistantChatStatus.ProviderTimeout:
             logger.LogWarning("AI provider {Provider} timed out.", outcome.ProviderName);
             return Results.Json(new
@@ -344,7 +401,8 @@ static IResult MapAssistantOutcome(AssistantChatOutcome outcome, ILogger logger)
                 localDataAvailable = true
             }, statusCode: StatusCodes.Status504GatewayTimeout);
         case AssistantChatStatus.ProviderError:
-            logger.LogWarning(outcome.FailureException, "AI provider {Provider} failed during chat generation.", outcome.ProviderName);
+            logger.LogWarning("AI provider {Provider} failed ({Status}): {Message}",
+                outcome.ProviderName, outcome.ProviderStatus, outcome.FailureException?.Message ?? "unknown error");
             return Results.Json(new
             {
                 error = outcome.ErrorMessage,

@@ -9,7 +9,9 @@ public enum AssistantChatStatus
     NotFound,
     OwnershipConflict,
     LimitReached,
+    ConsentRequired,
     ProviderUnavailable,
+    ProviderRateLimited,
     ProviderTimeout,
     ProviderError
 }
@@ -37,6 +39,7 @@ public sealed class AssistantUseCases(
 
         var sessionId = input.SessionId!.Value;
         var message = input.Message!.Trim();
+        var channel = AssistantPolicy.NormalizeChannel(input.Channel) ?? AssistantPolicy.TextChannel;
 
         var details = store.SessionDetails(sessionId);
         if (details is null)
@@ -48,17 +51,20 @@ public sealed class AssistantUseCases(
         var nowUtc = DateTimeOffset.UtcNow;
         var summary = SessionContextEvaluator.Evaluate(details, nowUtc, staleThreshold);
         var assessment = AssistantPolicy.Assess(message);
+        var language = AssistantPolicy.DetectLanguage(message);
 
         if (assessment.IsEmergency)
         {
-            var emergencyReply = AssistantPolicy.BuildEmergencyReply();
+            var emergencyReply = AssistantPolicy.BuildEmergencyReply(language);
+            var emergencySpoken = SpeechTextFormatter.FormatForSpeech(emergencyReply, language);
             var emergencyReplyId = Guid.NewGuid();
             var emergencyTimestamp = DateTimeOffset.UtcNow;
             var emergencySaved = store.TryAppendAssistantTurn(
                 sessionId,
                 new AssistantMessageRecord(Guid.NewGuid(), "user", message, "policy", nowUtc),
                 new AssistantMessageRecord(emergencyReplyId, "assistant", emergencyReply, "policy", emergencyTimestamp),
-                AssistantPolicy.MaxUserTurnsPerSession);
+                AssistantPolicy.MaxUserTurnsPerSession,
+                channel);
 
             if (emergencySaved == AssistantStoreResult.NotFound)
                 return new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found.");
@@ -74,7 +80,7 @@ public sealed class AssistantUseCases(
                     emergencyReplyId,
                     sessionId,
                     details.Session.DeviceId,
-                    "ar",
+                    language,
                     emergencyReply,
                     "policy",
                     "emergency_override",
@@ -82,10 +88,12 @@ public sealed class AssistantUseCases(
                     emergencyTimestamp,
                     summary,
                     safetyFlags,
-                    persisted));
+                    persisted,
+                    SpokenReply: emergencySpoken,
+                    Channel: channel));
         }
 
-        var currentTurns = store.CountAssistantUserTurns(sessionId);
+        var currentTurns = store.CountAssistantUserTurns(sessionId, channel);
         if (currentTurns >= AssistantPolicy.MaxUserTurnsPerSession)
         {
             return new AssistantChatOutcome(
@@ -93,7 +101,19 @@ public sealed class AssistantUseCases(
                 ErrorMessage: $"Session conversation limit reached ({AssistantPolicy.MaxUserTurnsPerSession} messages).");
         }
 
-        var recentHistory = store.RecentAssistantMessages(sessionId, AssistantPolicy.RecentHistoryMessageLimit);
+        if (provider.RequiresExternalConsent && !input.ExternalAiConsent)
+        {
+            var consentMsg = string.Equals(language, "en", StringComparison.Ordinal)
+                ? "Explicit consent is required before sending anonymized session measurement context to the external AI provider. Local session data and emergency guidance remain available."
+                : "يلزم تأكيد الموافقة الصريحة قبل إرسال سياق القراءات التجريبية (دون بيانات شخصية) إلى مزود الذكاء الاصطناعي الخارجي. تبقى القراءات المحلية وإرشادات الطوارئ متاحة.";
+            return new AssistantChatOutcome(
+                AssistantChatStatus.ConsentRequired,
+                ErrorMessage: consentMsg,
+                ProviderName: provider.Name,
+                ProviderStatus: "consent_required");
+        }
+
+        var recentHistory = store.RecentAssistantMessages(sessionId, AssistantPolicy.RecentHistoryMessageLimit, channel);
         var latestReading = details.Readings.Count > 0 ? details.Readings[^1] : null;
         var promptContext = new AiPromptContext(
             details.Session,
@@ -101,7 +121,8 @@ public sealed class AssistantUseCases(
             summary,
             recentHistory,
             message,
-            assessment.SafetyFlags);
+            assessment.SafetyFlags,
+            channel);
 
         AiProviderResult providerResult;
         using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted))
@@ -118,6 +139,10 @@ public sealed class AssistantUseCases(
                     ErrorMessage: "خدمة المساعد الذكي غير متاحة أو غير مهيأة حاليًا؛ يمكنك متابعة استعراض الجلسة والقراءات المحلية بشكل طبيعي.",
                     ProviderName: provider.Name,
                     ProviderStatus: "unavailable");
+            }
+            catch (AiProviderException ex)
+            {
+                return MapProviderException(ex, provider.Name);
             }
             catch (OperationCanceledException ex) when (!requestAborted.IsCancellationRequested)
             {
@@ -139,13 +164,18 @@ public sealed class AssistantUseCases(
             }
         }
 
+        var spokenReply = string.IsNullOrWhiteSpace(providerResult.SpokenReply)
+            ? SpeechTextFormatter.FormatForSpeech(providerResult.Reply, language)
+            : SpeechTextFormatter.FormatForSpeech(providerResult.SpokenReply, language);
+
         var replyId = Guid.NewGuid();
         var replyTimestamp = DateTimeOffset.UtcNow;
         var saved = store.TryAppendAssistantTurn(
             sessionId,
             new AssistantMessageRecord(Guid.NewGuid(), "user", message, providerResult.Provider, nowUtc),
             new AssistantMessageRecord(replyId, "assistant", providerResult.Reply, providerResult.Provider, replyTimestamp),
-            AssistantPolicy.MaxUserTurnsPerSession);
+            AssistantPolicy.MaxUserTurnsPerSession,
+            channel);
 
         if (saved == AssistantStoreResult.NotFound)
             return new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found.");
@@ -162,7 +192,7 @@ public sealed class AssistantUseCases(
                 replyId,
                 sessionId,
                 details.Session.DeviceId,
-                "ar",
+                language,
                 providerResult.Reply,
                 providerResult.Provider,
                 providerResult.ProviderStatus,
@@ -170,14 +200,64 @@ public sealed class AssistantUseCases(
                 replyTimestamp,
                 summary,
                 assessment.SafetyFlags,
-                true));
+                true,
+                providerResult.Model,
+                providerResult.Usage,
+                spokenReply,
+                channel));
     }
 
-    public AssistantHistoryResponse? GetHistory(Guid sessionId)
+    private static AssistantChatOutcome MapProviderException(AiProviderException ex, string providerName) => ex.Kind switch
     {
+        AiProviderFailureKind.Unavailable => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderUnavailable,
+            ErrorMessage: "خدمة المساعد الذكي غير متاحة أو غير مهيأة حاليًا؛ يمكنك متابعة استعراض الجلسة والقراءات المحلية بشكل طبيعي.",
+            ProviderName: providerName,
+            ProviderStatus: "unavailable"),
+        AiProviderFailureKind.AuthenticationFailed => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "تعذر التحقق من صلاحية مفتاح مزود الذكاء الاصطناعي على الخادم؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "auth_error",
+            FailureException: ex),
+        AiProviderFailureKind.RateLimited => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderRateLimited,
+            ErrorMessage: "تم تجاوز حد طلبات مزود الذكاء الاصطناعي مؤقتًا؛ يرجى المحاولة بعد قليل. تبقى القراءات المحلية متاحة.",
+            ProviderName: providerName,
+            ProviderStatus: "rate_limited",
+            FailureException: ex),
+        AiProviderFailureKind.UpstreamServerError => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "يواجه مزود الذكاء الاصطناعي عطلًا مؤقتًا؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "upstream_error",
+            FailureException: ex),
+        AiProviderFailureKind.NetworkError => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "تعذر الاتصال الشبكي بمزود الذكاء الاصطناعي؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "network_error",
+            FailureException: ex),
+        AiProviderFailureKind.InvalidResponse => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "أعاد مزود الذكاء الاصطناعي استجابة غير صالحة أو فارغة؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "invalid_response",
+            FailureException: ex),
+        _ => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "تعذر توليد رد المساعد الذكي مؤقتًا؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: providerName,
+            ProviderStatus: "error",
+            FailureException: ex)
+    };
+
+    public AssistantHistoryResponse? GetHistory(Guid sessionId, string channel = AssistantPolicy.TextChannel)
+    {
+        var normalized = AssistantPolicy.NormalizeChannel(channel) ?? AssistantPolicy.TextChannel;
         var details = store.SessionDetails(sessionId);
         if (details is null) return null;
-        var messages = store.AllAssistantMessages(sessionId);
-        return new AssistantHistoryResponse(sessionId, details.Session.DeviceId, messages);
+        var messages = store.AllAssistantMessages(sessionId, normalized);
+        return new AssistantHistoryResponse(sessionId, details.Session.DeviceId, messages, normalized);
     }
 }

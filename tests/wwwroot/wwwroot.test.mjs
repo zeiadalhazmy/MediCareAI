@@ -33,7 +33,10 @@ import {
   upsertDevice,
   upsertSession,
 } from '../../src/MediCareAI.Api/wwwroot/js/state.js';
-import { createBrowserVoiceAdapter, mapSttError } from '../../src/MediCareAI.Api/wwwroot/js/voice.js';
+import { createBrowserVoiceAdapter, mapSttError, selectPreferredVoice } from '../../src/MediCareAI.Api/wwwroot/js/voice.js';
+import { detectSpokenLang, formatTextForSpeech, splitSpeechChunks } from '../../src/MediCareAI.Api/wwwroot/js/speechFormat.js';
+import { createExamGuidanceController } from '../../src/MediCareAI.Api/wwwroot/js/examGuidance.js';
+import { createConfirmationGuard, parseVoiceCommand } from '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WWWROOT = path.resolve(__dirname, '../../src/MediCareAI.Api/wwwroot');
@@ -641,4 +644,126 @@ test('late reading and REST snapshots cannot roll live metrics back or mix sessi
   assert.deepEqual(applyDeviceReading('a', [latest], old), [latest, old]);
   const details = { session: { id: 's' }, readings: [latest] };
   assert.deepEqual(applySessionReading('a', 's', details, old).readings, [old, latest]);
+});
+
+test('speechFormat: strips Markdown, tables, URLs and normalizes Arabic/English units and chunks', () => {
+  const mdArabic = [
+    '<think>hidden thought</think>',
+    '### **ملخص القراءة**',
+    '| المؤشر | القيمة |',
+    '|---|---|',
+    '| الحرارة | 36.8°C |',
+    '| النبض | 78 bpm |',
+    '| الأكسجين | 98% |',
+    '- راجع [الدليل](https://example.com/guide) أو https://example.org/raw',
+  ].join('\n');
+
+  const spokenAr = formatTextForSpeech(mdArabic, 'ar-SA');
+  assert.doesNotMatch(spokenAr, /[*#|`~<>]|https?:\/\/|---/);
+  assert.match(spokenAr, /36 فاصلة 8 درجة مئوية/);
+  assert.match(spokenAr, /78 نبضة في الدقيقة/);
+  assert.match(spokenAr, /98 بالمئة/);
+  assert.match(spokenAr, /الدليل/);
+
+  const spokenEn = formatTextForSpeech('**Temp:** 36.9°C, HR 72 bpm, SpO2 99% https://a.test', 'en-US');
+  assert.doesNotMatch(spokenEn, /\*\*|https?:\/\//);
+  assert.match(spokenEn, /36\.9 degrees Celsius/);
+  assert.match(spokenEn, /72 beats per minute/);
+  assert.match(spokenEn, /99 percent/);
+
+  assert.equal(detectSpokenLang('مرحبا بك'), 'ar-SA');
+  assert.equal(detectSpokenLang('Hello there'), 'en-US');
+
+  const chunks = splitSpeechChunks('الجملة الأولى قصيرة. الجملة الثانية أطول قليلًا وتشرح القياس التجريبي. الجملة الثالثة للتأكد من التجزئة.', 45);
+  assert.ok(chunks.length >= 2);
+  assert.ok(chunks.every((c) => c.length <= 45));
+
+  // Preferred Arabic voice ranking prefers Neural/exact ar-SA
+  const chosen = selectPreferredVoice(
+    [
+      { lang: 'en-US', name: 'English' },
+      { lang: 'ar-EG', name: 'Basic Arabic' },
+      { lang: 'ar-SA', name: 'Microsoft Hamed Online (Natural) - Arabic (Saudi Arabia)' },
+    ],
+    'ar-SA',
+  );
+  assert.equal(chosen?.lang, 'ar-SA');
+});
+
+test('examGuidance: deterministic guidance, cooldown/dedup suppression, and no distance claims', () => {
+  const guidance = createExamGuidanceController({ cooldownMs: 15000 });
+  const devOnline = { deviceId: 'esp32-1', connectionStatus: 'online' };
+  const devOffline = { deviceId: 'esp32-1', connectionStatus: 'offline' };
+  const activeSess = { id: 's-1', status: 'active' };
+  const closedSess = { id: 's-1', status: 'completed' };
+
+  // Silent when no active session
+  assert.equal(guidance.evaluate({ device: devOnline, session: closedSess, latestReading: null, nowMs: 1000 }), null);
+
+  // First cue on active session with no readings
+  const c1 = guidance.evaluate({ device: devOnline, session: activeSess, latestReading: null, nowMs: 1000 });
+  assert.equal(c1?.key, 'awaiting_first_reading');
+  // Immediate repeat suppressed
+  assert.equal(guidance.evaluate({ device: devOnline, session: activeSess, latestReading: null, nowMs: 2000 }), null);
+
+  // objectDetected=false within cooldown suppressed first, then fires after cooldown without claiming distance/movement
+  const noObjReading = { receivedAtUtc: new Date(5000).toISOString(), temperatureC: 36.5, objectDetected: false };
+  assert.equal(guidance.evaluate({ device: devOnline, session: activeSess, latestReading: noObjReading, nowMs: 5000 }), null);
+  const c2 = guidance.evaluate({ device: devOnline, session: activeSess, latestReading: noObjReading, nowMs: 17000 });
+  assert.equal(c2?.key, 'position_target');
+  assert.doesNotMatch(c2.text, /سم|سنتيمتر|مسافة|حركة/);
+
+  // Missing pulse/SpO2 cue after cooldown
+  const partialReading = { receivedAtUtc: new Date(33000).toISOString(), temperatureC: 36.7, objectDetected: true };
+  const c3 = guidance.evaluate({ device: devOnline, session: activeSess, latestReading: partialReading, nowMs: 34000 });
+  assert.equal(c3?.key, 'missing_pulse');
+
+  // Stable reading announced ONCE per session
+  const stableReading = {
+    receivedAtUtc: new Date(50000).toISOString(),
+    temperatureC: 36.8,
+    heartRateBpm: 76,
+    spo2Percent: 98,
+    objectDetected: true,
+  };
+  const c4 = guidance.evaluate({ device: devOnline, session: activeSess, latestReading: stableReading, nowMs: 51000 });
+  assert.equal(c4?.key, 'readings_stable');
+  assert.equal(guidance.evaluate({ device: devOnline, session: activeSess, latestReading: stableReading, nowMs: 90000 }), null);
+
+  // Device offline cue after cooldown
+  const c5 = guidance.evaluate({ device: devOffline, session: activeSess, latestReading: stableReading, nowMs: 70000 });
+  assert.equal(c5?.key, 'device_offline');
+});
+
+test('voiceCommands: parses exam commands cleanly and enforces two-step confirmation with timeout', () => {
+  assert.equal(parseVoiceCommand('ابدأ الفحص')?.type, 'start_exam');
+  assert.equal(parseVoiceCommand('أنهِ الفحص')?.type, 'finish_exam');
+  assert.equal(parseVoiceCommand('ألغِ الفحص')?.type, 'cancel_exam');
+  assert.equal(parseVoiceCommand('finish exam')?.type, 'finish_exam');
+  assert.equal(parseVoiceCommand('نعم')?.type, 'confirm_yes');
+  assert.equal(parseVoiceCommand('لا')?.type, 'confirm_no');
+  assert.equal(parseVoiceCommand('توقف')?.type, 'stop_speaking');
+  assert.equal(parseVoiceCommand('اكتم الصوت')?.type, 'mute');
+  // Normal health questions must NOT be misclassified as exam commands
+  assert.equal(parseVoiceCommand('ما هي القراءات الطبيعية لمعدل النبض أثناء الفحص في هذه الجلسة التعليمية؟'), null);
+
+  const guard = createConfirmationGuard({ timeoutMs: 10000 });
+  const req = guard.request('finish_exam', 'sess-1', 1000);
+  assert.equal(req.actionType, 'finish_exam');
+  assert.match(req.prompt, /تأكيد إنهاء/);
+
+  // Confirm within timeout
+  const confirmed = guard.resolve('confirm_yes', 5000);
+  assert.equal(confirmed.status, 'confirmed');
+  assert.equal(confirmed.action.targetId, 'sess-1');
+  assert.equal(guard.getPending(5000), null);
+
+  // Cancel confirmation
+  guard.request('cancel_exam', 'sess-2', 6000);
+  assert.equal(guard.resolve('confirm_no', 7000).status, 'cancelled');
+  assert.equal(guard.getPending(7000), null);
+
+  // Expiry clears pending confirmation
+  guard.request('start_exam', 'dev-1', 10000);
+  assert.equal(guard.getPending(25000), null);
 });

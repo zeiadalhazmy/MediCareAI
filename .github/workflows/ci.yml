@@ -135,6 +135,8 @@ jobs:
           kill "$pid"
           wait "$pid" || true
           pid=
+          python3 scripts/groq_mock_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          python3 scripts/groq_benchmark.py --mode mock --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
       - name: Verify dotnet publish and standalone ASP.NET Core hosting of wwwroot
         shell: bash
         run: |

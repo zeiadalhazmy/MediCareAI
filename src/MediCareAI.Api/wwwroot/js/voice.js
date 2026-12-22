@@ -1,3 +1,5 @@
+import { detectSpokenLang, formatTextForSpeech, splitSpeechChunks } from './speechFormat.js';
+
 export function mapSttError(rawCode) {
   switch (rawCode) {
     case 'not-allowed':
@@ -35,17 +37,35 @@ export function mapSttError(rawCode) {
   }
 }
 
-function selectArabicVoice(voices, preferredLang) {
-  const exact = voices.find((v) => v.lang?.toLowerCase() === preferredLang.toLowerCase());
-  if (exact) return exact;
-  return voices.find((v) => v.lang?.toLowerCase().startsWith('ar')) ?? null;
+export function selectPreferredVoice(voices, preferredLang = 'ar-SA') {
+  if (!Array.isArray(voices) || voices.length === 0) return null;
+  const target = String(preferredLang ?? 'ar-SA').toLowerCase();
+  const baseLang = target.split('-')[0];
+
+  const matching = voices.filter((v) => v?.lang?.toLowerCase().startsWith(baseLang));
+  if (matching.length === 0) return null;
+
+  const score = (voice) => {
+    const lang = (voice.lang ?? '').toLowerCase();
+    const name = (voice.name ?? '').toLowerCase();
+    let s = 0;
+    if (lang === target) s += 40;
+    if (name.includes('neural') || name.includes('natural') || name.includes('online')) s += 30;
+    if (name.includes('hamed') || name.includes('zariyah') || name.includes('maged') || name.includes('laila')) s += 15;
+    if (voice.localService) s += 5;
+    return s;
+  };
+
+  return [...matching].sort((a, b) => score(b) - score(a))[0] ?? null;
 }
 
 /**
- * Browser Web Speech API VoiceAdapter (Push-to-talk Arabic STT + TTS).
- * - Uses device microphone/speaker via browser APIs only; never stores audio.
- * - Enforces half-duplex isolation (STT stops TTS; TTS cancels STT).
- * - Uses monotonic generation counters to drop late callbacks from cancelled ops.
+ * Browser Web Speech API VoiceAdapter (Arabic/English STT + speech-normalized chunked TTS).
+ * - Uses device microphone/speaker via browser APIs only; never stores or uploads raw audio.
+ * - Enforces strict half-duplex isolation (STT stops TTS; TTS cancels STT).
+ * - Formats and chunks spoken output so Markdown/URLs/symbols are never read aloud and
+ *   desktop Chrome long-utterance stalls are avoided.
+ * - Uses monotonic generation counters to drop late callbacks from cancelled operations.
  */
 export function createBrowserVoiceAdapter(
   host = typeof window !== 'undefined' ? window : {},
@@ -54,6 +74,28 @@ export function createBrowserVoiceAdapter(
   let sttGeneration = 0;
   let ttsGeneration = 0;
   let speaking = false;
+  let cachedVoices = [];
+
+  function refreshVoices() {
+    if (!host.speechSynthesis?.getVoices) return [];
+    try {
+      const list = host.speechSynthesis.getVoices();
+      if (Array.isArray(list) && list.length > 0) {
+        cachedVoices = list;
+      }
+      return cachedVoices;
+    } catch {
+      return cachedVoices;
+    }
+  }
+
+  if (host.speechSynthesis && typeof host.speechSynthesis.addEventListener === 'function') {
+    try {
+      host.speechSynthesis.addEventListener('voiceschanged', refreshVoices);
+    } catch {
+      // Ignore environments with non-standard speechSynthesis event targets.
+    }
+  }
 
   function getRecognitionCtor() {
     return host.SpeechRecognition ?? host.webkitSpeechRecognition ?? null;
@@ -63,12 +105,9 @@ export function createBrowserVoiceAdapter(
     const sttSupported = getRecognitionCtor() !== null;
     const ttsSupported = Boolean(host.speechSynthesis && host.SpeechSynthesisUtterance);
     let hasArabicVoice = false;
-    if (ttsSupported && host.speechSynthesis) {
-      try {
-        hasArabicVoice = selectArabicVoice(host.speechSynthesis.getVoices(), 'ar-SA') !== null;
-      } catch {
-        hasArabicVoice = false;
-      }
+    if (ttsSupported) {
+      const voices = refreshVoices();
+      hasArabicVoice = selectPreferredVoice(voices, 'ar-SA') !== null;
     }
     return { sttSupported, ttsSupported, hasArabicVoice };
   }
@@ -181,7 +220,7 @@ export function createBrowserVoiceAdapter(
     }
   }
 
-  function speak(text, callbacks, lang = 'ar-SA') {
+  function speak(text, callbacks, lang = null) {
     if (activeRecognition) {
       cancelListening();
     }
@@ -196,67 +235,89 @@ export function createBrowserVoiceAdapter(
       return;
     }
 
-    const trimmed = String(text ?? '').trim();
-    if (!trimmed) {
+    const resolvedLang = lang ?? detectSpokenLang(text);
+    const cleaned = formatTextForSpeech(text, resolvedLang);
+    const chunks = splitSpeechChunks(cleaned, 220);
+    if (chunks.length === 0) {
       callbacks.onEnd?.();
       return;
     }
 
     stopSpeaking();
     const gen = ++ttsGeneration;
+    const preferredVoice = selectPreferredVoice(refreshVoices(), resolvedLang);
 
-    const utterance = new UtteranceCtor(trimmed);
-    utterance.lang = lang;
-    utterance.rate = 1;
-    try {
-      const voice = selectArabicVoice(synth.getVoices(), lang);
-      if (voice) utterance.voice = voice;
-    } catch {
-      // Fall back to default browser voice selection by lang tag.
-    }
+    let chunkIndex = 0;
+    let startedNotified = false;
 
-    utterance.onstart = () => {
+    function speakNextChunk() {
       if (gen !== ttsGeneration) return;
-      speaking = true;
-      callbacks.onStart?.();
-    };
-
-    utterance.onend = () => {
-      if (gen !== ttsGeneration) return;
-      speaking = false;
-      callbacks.onEnd?.();
-    };
-
-    utterance.onerror = (event) => {
-      if (gen !== ttsGeneration) return;
-      speaking = false;
-      if (event.error === 'canceled' || event.error === 'interrupted') {
+      if (chunkIndex >= chunks.length) {
+        speaking = false;
         callbacks.onEnd?.();
         return;
       }
-      callbacks.onError({
-        code: 'tts-failed',
-        message: 'تعذر تشغيل النطق الصوتي في المتصفح. يبقى الرد النصي متاحًا بالكامل.',
-      });
-    };
 
-    speaking = true;
-    try {
-      synth.speak(utterance);
-    } catch {
-      if (gen === ttsGeneration) {
+      const utterance = new UtteranceCtor(chunks[chunkIndex]);
+      utterance.lang = resolvedLang;
+      utterance.rate = 1;
+      if (preferredVoice) utterance.voice = preferredVoice;
+
+      utterance.onstart = () => {
+        if (gen !== ttsGeneration) return;
+        speaking = true;
+        if (!startedNotified) {
+          startedNotified = true;
+          callbacks.onStart?.();
+        }
+      };
+
+      utterance.onend = () => {
+        if (gen !== ttsGeneration) return;
+        chunkIndex += 1;
+        speakNextChunk();
+      };
+
+      utterance.onerror = (event) => {
+        if (gen !== ttsGeneration) return;
         speaking = false;
+        if (event.error === 'canceled' || event.error === 'interrupted') {
+          callbacks.onEnd?.();
+          return;
+        }
         callbacks.onError({
           code: 'tts-failed',
           message: 'تعذر تشغيل النطق الصوتي في المتصفح. يبقى الرد النصي متاحًا بالكامل.',
         });
+      };
+
+      speaking = true;
+      try {
+        synth.speak(utterance);
+      } catch {
+        if (gen === ttsGeneration) {
+          speaking = false;
+          callbacks.onError({
+            code: 'tts-failed',
+            message: 'تعذر تشغيل النطق الصوتي في المتصفح. يبقى الرد النصي متاحًا بالكامل.',
+          });
+        }
       }
     }
+
+    speakNextChunk();
   }
 
   function dispose() {
     cancelListening();
     stopSpeaking();
+    if (host.speechSynthesis && typeof host.speechSynthesis.removeEventListener === 'function') {
+      try {
+        host.speechSynthesis.removeEventListener('voiceschanged', refreshVoices);
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
   }
 
   return {
