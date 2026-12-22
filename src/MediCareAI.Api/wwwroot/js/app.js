@@ -31,6 +31,7 @@ import {
   upsertDevice,
   upsertSession,
 } from './state.js';
+import { createBargeInMonitor } from './bargeIn.js';
 import { createBrowserVoiceAdapter } from './voice.js';
 import { createConfirmationGuard, parseVoiceCommand } from './voiceCommands.js';
 
@@ -47,6 +48,9 @@ export function mountApp(root, deps = {}) {
   const api = deps.apiClient ?? createApiClient();
   const realtime = deps.realtimeClient ?? createSimulationHubClient();
   const voice = deps.voiceAdapter ?? createBrowserVoiceAdapter();
+  const bargeIn = deps.bargeInMonitor ?? createBargeInMonitor();
+  let ephemeralVoiceHistory = [];
+  let voiceRequest = null;
   const voiceResumeDelayMs = deps.voiceResumeDelayMs ?? 400;
   const examGuidance = (productExperience ? createGuidedExamController : createExamGuidanceController)({ cooldownMs: deps.guidanceCooldownMs ?? 15000 });
   const voiceConfirm = createConfirmationGuard({ timeoutMs: deps.confirmTimeoutMs ?? 12000 });
@@ -88,6 +92,7 @@ export function mountApp(root, deps = {}) {
     chatLocalError: null,
     sendingSessionId: null,
     externalAiConsent: false,
+    voiceExternalAiConsent: false,
 
     voiceError: null,
     isListening: false,
@@ -237,6 +242,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function stopTtsOps() {
+    bargeIn.stop();
     ttsSeq += 1;
     activeTtsOp = null;
     voice.stopSpeaking();
@@ -269,6 +275,14 @@ export function mountApp(root, deps = {}) {
   }
 
   function stopVoiceAssistantActivity(nextStatus = null) {
+    bargeIn.stop();
+    voiceRequest?.abort();
+    voiceRequest = null;
+    if (nextStatus === 'inactive' || nextStatus === 'muted') {
+      ephemeralVoiceHistory = [];
+      lastVoiceSubmission = { key: '', atMs: 0 };
+      state.voiceCaption = '';
+    }
     clearVoiceResumeTimer();
     voiceModeSeq += 1;
     if (activeSttOp?.owner === 'voice-assistant') {
@@ -397,7 +411,7 @@ export function mountApp(root, deps = {}) {
     const voiceCaps = voice.getCapabilities();
     if (!voiceCaps.ttsSupported) {
       state.voiceAssistantStatus = 'ready';
-      state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا في سجل المساعد الصوتي.';
+      state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا.';
       render();
       if (resumeAfter) scheduleVoiceAutoResume(opEpoch, modeSeq);
       return;
@@ -416,9 +430,14 @@ export function mountApp(root, deps = {}) {
           if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
           state.voiceAssistantStatus = 'speaking';
           render();
+          if (productExperience) void bargeIn.start(() => {
+            if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || !state.voiceAssistantActive) return;
+            interruptVoiceReply();
+          });
         },
         onEnd: () => {
           if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+          bargeIn.stop();
           activeTtsOp = null;
           const pending = voiceConfirm.getPending(serverNowMs());
           state.voicePendingConfirmation = pending;
@@ -434,14 +453,24 @@ export function mountApp(root, deps = {}) {
         },
         onError: (err) => {
           if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+          bargeIn.stop();
           activeTtsOp = null;
           state.voiceAssistantError = err.message;
           state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
           render();
+          if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
         },
       },
       detectSpokenLang(text),
     );
+  }
+
+  function interruptVoiceReply() {
+    if (!state.voiceAssistantActive || state.voiceAssistantMuted) return;
+    stopVoiceAssistantActivity('ready');
+    state.voiceCaption = 'تفضل، أستمع إليك. أعد سؤالك إن لزم.';
+    render();
+    scheduleVoiceAutoResume(authEpoch, voiceModeSeq);
   }
 
   function startVoiceAssistantListening() {
@@ -506,7 +535,7 @@ export function mountApp(root, deps = {}) {
         onEnd: () => {
           if (destroyed || opEpoch !== authEpoch || activeSttOp?.opId !== opId) return;
           activeSttOp = null;
-          if (!submitted && latestTranscript.trim()) {
+          if (!productExperience && !submitted && latestTranscript.trim()) {
             submitIfReady(latestTranscript);
             return;
           }
@@ -535,7 +564,12 @@ export function mountApp(root, deps = {}) {
           }
           if (err.code !== 'aborted') {
             state.voiceAssistantError = err.message;
-            if (productExperience) state.voiceAssistantActive = false;
+            if (productExperience) {
+              state.voiceAssistantActive = false;
+              voiceConfirm.clear();
+              state.voicePendingConfirmation = null;
+              stopVoiceAssistantActivity('inactive');
+            }
           }
           state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
           render();
@@ -582,7 +616,7 @@ export function mountApp(root, deps = {}) {
   }
 
   async function handleVoiceAssistantTranscript(transcript, opEpoch, modeSeq) {
-    if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+    if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
     const trimmed = String(transcript ?? '').trim();
     if (!trimmed) return;
 
@@ -596,6 +630,7 @@ export function mountApp(root, deps = {}) {
     ) {
       state.voiceAssistantStatus = 'ready';
       render();
+      if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
       return;
     }
     lastVoiceSubmission = { key: dedupKey, atMs: nowMs };
@@ -619,6 +654,7 @@ export function mountApp(root, deps = {}) {
     if (cmd?.type === 'stop_speaking') {
       stopVoiceAssistantActivity('ready');
       render();
+      if (productExperience) scheduleVoiceAutoResume(authEpoch, voiceModeSeq);
       return;
     }
     if (cmd?.type === 'mute') {
@@ -660,7 +696,7 @@ export function mountApp(root, deps = {}) {
       speakVoiceAssistant('أنا ميدي كير إيه آي، مساعدك الصحي التعليمي. أساعدك في الفحص التجريبي والتوعية الصحية.', { resumeAfter: true });
       return;
     }
-    if (!sess) {
+    if (!sess && !productExperience) {
       speakVoiceAssistant('يرجى بدء أو اختيار جلسة فحص أولًا لأتمكن من مساعدتك صوتيًا حول القراءات.', {
         resumeAfter: true,
       });
@@ -670,11 +706,12 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantError = `الرسالة يجب ألا تتجاوز ${MAX_MESSAGE_LENGTH} حرفًا.`;
       state.voiceAssistantStatus = 'ready';
       render();
+      if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
       return;
     }
 
-    const targetSessionId = sess.id;
-    const targetDeviceId = sess.deviceId;
+    const targetSessionId = sess?.id ?? null;
+    const targetDeviceId = sess?.deviceId ?? null;
     state.voiceAssistantError = null;
     state.voiceAssistantStatus = 'processing';
     render();
@@ -689,10 +726,31 @@ export function mountApp(root, deps = {}) {
       if (state.capabilities?.aiExternalConsentRequired) {
         payload.externalAiConsent = Boolean(state.externalAiConsent);
       }
-      const response = await api.sendAssistantChat(payload);
-      if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq) return;
+      let response;
+      if (productExperience) {
+        const controller = new AbortController();
+        voiceRequest = controller;
+        try {
+          response = await api.sendVoiceConversation({
+            sessionId: activeSession()?.id ?? null,
+            message: trimmed,
+            externalAiConsent: Boolean(state.voiceExternalAiConsent),
+            history: ephemeralVoiceHistory.slice(-6),
+          }, controller.signal);
+        } finally {
+          if (voiceRequest === controller) voiceRequest = null;
+        }
+      } else {
+        response = await api.sendAssistantChat(payload);
+      }
+      if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
 
-      if (response.persisted) {
+      if (productExperience) {
+        ephemeralVoiceHistory = [...ephemeralVoiceHistory,
+          { role: 'user', content: trimmed },
+          { role: 'assistant', content: String(response.reply ?? '').slice(0, MAX_MESSAGE_LENGTH) }
+        ].slice(-6);
+      } else if (response.persisted) {
         const refreshed = await api.getAssistantMessages(targetSessionId, 'voice');
         if (destroyed || opEpoch !== authEpoch) return;
         state.voicePersistedBySession[targetSessionId] = refreshed.messages.map(toPersistedChatMessage);
@@ -707,11 +765,12 @@ export function mountApp(root, deps = {}) {
       const spokenText = response.spokenReply || response.reply;
       speakVoiceAssistant(spokenText, { resumeAfter: true });
     } catch (err) {
-      if (destroyed || opEpoch !== authEpoch) return;
+      if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
       state.voiceAssistantError = err instanceof Error ? err.message : 'تعذر الحصول على رد المساعد الصوتي.';
       state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
       render();
+      if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
     }
   }
 
@@ -737,6 +796,10 @@ export function mountApp(root, deps = {}) {
     // Greet once per detected connection lifecycle; otherwise start listening directly.
     const greeted = maybeGreetConnectedDevice();
     if (!greeted) {
+      if (productExperience && !activeSession()) {
+        speakVoiceAssistant('مرحبًا، أنا ميدي كير. تفضل بالسؤال عن صحتك، أو اطلب بدء الفحص.', { resumeAfter: true });
+        return;
+      }
       if (productExperience && activeSession()) maybeTriggerExamGuidance();
       if (state.voiceAssistantStatus !== 'speaking') startVoiceAssistantListening();
     }
@@ -747,6 +810,8 @@ export function mountApp(root, deps = {}) {
     stopTtsOps();
     stopVoiceAssistantActivity();
     voiceConfirm.clear();
+    ephemeralVoiceHistory = [];
+    lastVoiceSubmission = { key: '', atMs: 0 };
     examGuidance.reset();
     state.voicePendingConfirmation = null;
     state.voiceLastGuidance = null;
@@ -786,7 +851,7 @@ export function mountApp(root, deps = {}) {
       const [details, textHistory, voiceHistory] = await Promise.all([
         api.getSessionDetails(sessionId),
         api.getAssistantMessages(sessionId, 'text'),
-        api.getAssistantMessages(sessionId, 'voice'),
+        productExperience ? Promise.resolve({ messages: [] }) : api.getAssistantMessages(sessionId, 'voice'),
       ]);
       if (destroyed || opEpoch !== authEpoch) return;
       state.persistedBySession[sessionId] = textHistory.messages.map(toPersistedChatMessage);
@@ -984,10 +1049,13 @@ export function mountApp(root, deps = {}) {
     state.chatLocalError = null;
     state.sendingSessionId = null;
     state.externalAiConsent = false;
+    state.voiceExternalAiConsent = false;
     state.voiceError = null;
     state.isListening = false;
     state.isStoppingListening = false;
     state.speakingMessageId = null;
+    ephemeralVoiceHistory = [];
+    lastVoiceSubmission = { key: '', atMs: 0 };
     state.voicePersistedBySession = {};
     state.voiceTransientBySession = {};
     state.voiceAssistantActive = false;
@@ -2174,9 +2242,9 @@ export function mountApp(root, deps = {}) {
         <div class="voice-controls-row" id="slot-voice-assistant-controls"></div>
         <label class="voice-toggle" id="slot-voice-consent-wrap" hidden>
           <input type="checkbox" id="voice-external-ai-consent-toggle" />
-          <span>أوافق على إرسال سياق القراءات التجريبية (دون بيانات شخصية) إلى مزود الذكاء الاصطناعي الخارجي (Groq).</span>
+          <span>أوافق على إرسال نص كلامي وسياق القياسات التجريبية إلى مزود الذكاء الاصطناعي الخارجي (Groq). لا أذكر معلومات تعريفية أو صحية شخصية.</span>
         </label>
-        ${productExperience ? '<div class="product-exam-links" id="product-exam-links"></div><p class="product-disclosure">يُطلب إذن الميكروفون مرة واحدة عند التفعيل. يُحفظ نص الحوار الصوتي حاليًا في سجل منفصل عن الدردشة.</p>' : `<p class="muted-text">
+        ${productExperience ? '<div class="product-exam-links" id="product-exam-links"></div><p class="product-disclosure">الحوار هنا مؤقت ولا يُحفظ في قاعدة بيانات التطبيق. قد يعالج المتصفح الكلام عبر خدماته الصوتية؛ وعند الموافقة يُرسل النص وسياق قصير إلى مزود الذكاء الاصطناعي.</p>' : `<p class="muted-text">
           مساعد صوتي مستقل عن الدردشة النصية بسجل منفصل • يستخدم ميكروفون وسماعة الجهاز عبر المتصفح ولا يرفع الصوت الخام إلى Groq • إرشادات الفحص الحتمية محلية بالكامل.
         </p>`}
         <div id="slot-voice-assistant-alerts"></div>
@@ -2257,9 +2325,9 @@ export function mountApp(root, deps = {}) {
           ${state.voiceAssistantMuted ? 'إلغاء الكتم' : 'كتم الصوت'}
         </button>
         <button type="button" class="btn btn-outline-danger" id="voice-stop-btn" data-action="voice-stop-all" ${
-          !state.voiceAssistantActive || (!isSpeaking && !isListening) ? 'disabled' : ''
+          !state.voiceAssistantActive || (productExperience ? (!isSpeaking && !isProcessing) : (!isSpeaking && !isListening)) ? 'disabled' : ''
         }>
-          إيقاف النطق/الاستماع
+          ${productExperience ? 'قاطع وتحدث' : 'إيقاف النطق/الاستماع'}
         </button>
       </div>
     `;
@@ -2268,7 +2336,7 @@ export function mountApp(root, deps = {}) {
     const consentWrap = root.querySelector('#slot-voice-consent-wrap');
     const consentInput = root.querySelector('#voice-external-ai-consent-toggle');
     if (consentWrap) consentWrap.hidden = !externalConsentRequired;
-    if (consentInput) consentInput.checked = state.externalAiConsent;
+    if (consentInput) consentInput.checked = productExperience ? state.voiceExternalAiConsent : state.externalAiConsent;
 
     const pendingConf = state.voicePendingConfirmation;
     const alertsHtml = `
@@ -2816,6 +2884,7 @@ export function mountApp(root, deps = {}) {
         }
         break;
       case 'voice-stop-all':
+        if (productExperience) { interruptVoiceReply(); break; }
         if (state.voiceAssistantActive) {
           stopVoiceAssistantActivity(state.voiceAssistantMuted ? 'muted' : 'ready');
           render();
@@ -2964,8 +3033,14 @@ export function mountApp(root, deps = {}) {
       event.target.id === 'external-ai-consent-toggle' ||
       event.target.id === 'voice-external-ai-consent-toggle'
     ) {
-      state.externalAiConsent = Boolean(event.target.checked);
-      if (state.externalAiConsent) {
+      const voiceConsent = productExperience && event.target.id === 'voice-external-ai-consent-toggle';
+      if (voiceConsent) state.voiceExternalAiConsent = Boolean(event.target.checked);
+      else state.externalAiConsent = Boolean(event.target.checked);
+      if (voiceConsent && !state.voiceExternalAiConsent) {
+        ephemeralVoiceHistory = [];
+        if (state.voiceAssistantActive) { stopVoiceAssistantActivity('ready'); scheduleVoiceAutoResume(authEpoch, voiceModeSeq); }
+      }
+      if (event.target.checked) {
         state.chatError = null;
         state.voiceAssistantError = null;
       }
@@ -2979,7 +3054,12 @@ export function mountApp(root, deps = {}) {
         cancelListeningOps(false);
       }
       if (state.voiceAssistantActive) {
-        stopVoiceAssistantActivity(state.voiceAssistantMuted ? 'muted' : 'ready');
+        if (productExperience) {
+          state.voiceAssistantActive = false;
+          voiceConfirm.clear();
+          state.voicePendingConfirmation = null;
+          stopVoiceAssistantActivity('inactive');
+        } else stopVoiceAssistantActivity(state.voiceAssistantMuted ? 'muted' : 'ready');
       }
       render();
     }
@@ -3002,6 +3082,7 @@ export function mountApp(root, deps = {}) {
       disposeProductRobot();
       stopConnectivityTimer();
       clearVoiceResumeTimer();
+      stopVoiceAssistantActivity('inactive');
       voice.dispose();
       void realtime.stop();
       root.removeEventListener('click', handleClick);

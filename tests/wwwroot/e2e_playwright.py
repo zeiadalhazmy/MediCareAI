@@ -813,6 +813,8 @@ def main() -> int:
         # Default patient product is the actual authenticated app, not the design prototype.
         product = browser.new_context(viewport={"width": 1280, "height": 860},
                                       ignore_https_errors=args.ignore_https_errors)
+        product.add_init_script(FAKE_SPEECH_INIT_SCRIPT)
+        product.add_init_script("Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {value: () => Promise.reject(new Error('test microphone'))})")
         view = product.new_page()
         view.on("pageerror", lambda err: page_errors.append(str(err)))
         view.on("request", lambda req: external_requests.append(req.url)
@@ -834,6 +836,20 @@ def main() -> int:
         view.locator("#panel-slot-exam").wait_for(state="visible")
         view.locator(".product-nav-voice").click()
         view.locator("#product-avatar").wait_for(state="visible")
+        # Actual product voice sends to the authenticated transient endpoint, not text chat.
+        view.locator("#voice-activate-btn").click()
+        wait_until(view, lambda: view.evaluate("window.__fakeUtterances.length + window.__fakeRecognitions.length > 0"))
+        if view.locator("#voice-stop-btn").is_enabled():
+            view.locator("#voice-stop-btn").click()
+        wait_until(view, lambda: view.evaluate("window.__fakeRecognitions.length > 0"))
+        with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST") as voice_response:
+            view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+              results: [{0: {transcript: 'ألم شديد في الصدر'}, isFinal: true}]
+            })""")
+        assert voice_response.value.status == 200
+        assert voice_response.value.json()["persisted"] is False
+        assert voice_response.value.json()["provider"] == "policy"
+        view.locator("#voice-activate-btn").click()
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-robot-product-desktop.png"))
         view.set_viewport_size({"width": 390, "height": 844})

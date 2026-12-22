@@ -345,6 +345,16 @@ operatorGroup.MapPost("/assistant/chat", async (
     return MapAssistantOutcome(outcome, logger);
 });
 
+operatorGroup.MapPost("/assistant/voice", async (
+    VoiceConversationRequest input,
+    AssistantUseCases assistant,
+    ILogger<AssistantUseCases> logger,
+    CancellationToken cancellationToken) =>
+{
+    var outcome = await assistant.VoiceAsync(input, cancellationToken);
+    return MapAssistantOutcome(outcome, logger);
+});
+
 operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, string? channel, AssistantUseCases assistant) =>
 {
     var normalized = AssistantPolicy.NormalizeChannel(channel);

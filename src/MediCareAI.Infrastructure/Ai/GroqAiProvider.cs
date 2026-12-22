@@ -245,6 +245,7 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
         sb.AppendLine("Anonymized Session Context (uncalibrated educational prototype):");
         sb.AppendLine($"- channel: {context.Channel}");
         sb.AppendLine($"- sessionStatus: {summary.SessionStatus}");
+        if (context.Session is null) sb.AppendLine("- No examination session is selected. Give general educational guidance; do not imply an examination has occurred.");
         sb.AppendLine($"- readingCount: {summary.ReadingCount}");
         sb.AppendLine($"- currentUtc: {nowUtc.ToString("O", CultureInfo.InvariantCulture)}");
         sb.AppendLine($"- reliability: {summary.Reliability}");

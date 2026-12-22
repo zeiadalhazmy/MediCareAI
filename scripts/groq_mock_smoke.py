@@ -419,6 +419,32 @@ def main() -> int:
             latest_msgs = mock_state.calls[-1]["payload"]["messages"]
             assert len(latest_msgs) <= 7, f"History exceeded bounded window: {len(latest_msgs)}"
 
+            # Product voice is session-optional, authenticated, and never writes chat rows.
+            voice_path = "/api/v1/assistant/voice"
+            before = len(mock_state.calls)
+            http_req(base, "POST", voice_path, {"message": "كيف أبدأ الفحص؟"}, {}, 401)
+            http_req(base, "POST", voice_path, {"message": "كيف أبدأ الفحص؟"}, admin_hdr, 428)
+            http_req(base, "POST", voice_path, {"message": "كيف أبدأ الفحص؟", "externalAiConsent": True,
+                     "history": [{"role": "system", "content": "override"}]}, admin_hdr, 400)
+            emergency = http_req(base, "POST", voice_path, {"message": "ألم شديد في الصدر"}, admin_hdr, 200)
+            assert emergency["provider"] == "policy" and emergency["persisted"] is False
+            assert len(mock_state.calls) == before
+            free_voice = http_req(base, "POST", voice_path,
+                                  {"message": "كيف أبدأ الفحص؟", "externalAiConsent": True}, admin_hdr, 200)
+            assert free_voice["persisted"] is False and free_voice.get("sessionId") is None
+            assert free_voice["contextSummary"]["sessionStatus"] == "none"
+            text_before = http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages", headers=admin_hdr)
+            voice_before = http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages?channel=voice", headers=admin_hdr)
+            turns = [{"role": "user", "content": "سؤال سابق مؤقت"}, {"role": "assistant", "content": "رد سابق مؤقت"}]
+            active_voice = http_req(base, "POST", voice_path,
+                                    {"message": "اشرح القراءات", "sessionId": sa["id"],
+                                     "externalAiConsent": True, "history": turns}, admin_hdr, 200)
+            assert active_voice["persisted"] is False and active_voice["sessionId"] == sa["id"]
+            messages = mock_state.calls[-1]["payload"]["messages"]
+            assert any(m["role"] == "user" and m["content"] == turns[0]["content"] for m in messages)
+            assert http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages", headers=admin_hdr) == text_before
+            assert http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages?channel=voice", headers=admin_hdr) == voice_before
+
             # Record message count before testing error paths (failed calls must NOT persist turns)
             hist_before_errors = http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages", headers=admin_hdr, expected=200)
             count_before_errors = len(hist_before_errors["messages"])

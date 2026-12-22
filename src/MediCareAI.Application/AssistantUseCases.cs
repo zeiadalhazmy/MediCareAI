@@ -31,25 +31,64 @@ public sealed class AssistantUseCases(
     TimeSpan providerTimeout,
     TimeSpan staleThreshold)
 {
-    public async Task<AssistantChatOutcome> ChatAsync(AssistantChatRequest input, CancellationToken requestAborted)
+    // Bounded global local-demo budget; no conversation text or user identifier retained.
+    private readonly object voiceBudgetLock = new();
+    private DateTimeOffset voiceBudgetStart = DateTimeOffset.MinValue;
+    private int voiceRequests;
+    private readonly SemaphoreSlim voiceConcurrency = new(2, 2);
+
+    public Task<AssistantChatOutcome> ChatAsync(AssistantChatRequest input, CancellationToken requestAborted) =>
+        ChatCoreAsync(input, null, false, requestAborted);
+
+    public Task<AssistantChatOutcome> VoiceAsync(VoiceConversationRequest input, CancellationToken requestAborted) =>
+        ChatCoreAsync(new AssistantChatRequest(input.SessionId, input.Message, ExternalAiConsent: input.ExternalAiConsent,
+            Channel: AssistantPolicy.VoiceChannel), input.History, true, requestAborted);
+
+    private bool TryReserveVoiceRequest()
+    {
+        lock (voiceBudgetLock)
+        {
+            var now = DateTimeOffset.UtcNow;
+            if (now - voiceBudgetStart >= TimeSpan.FromMinutes(1))
+            {
+                voiceBudgetStart = now;
+                voiceRequests = 0;
+            }
+            if (voiceRequests >= 30) return false;
+            voiceRequests++;
+            return true;
+        }
+    }
+
+    private async Task<AssistantChatOutcome> ChatCoreAsync(
+        AssistantChatRequest input, IReadOnlyList<VoiceConversationTurn?>? history,
+        bool transient, CancellationToken requestAborted)
     {
         var errors = AssistantPolicy.ValidateInput(input);
+        if (transient && input.SessionId is null) errors.Remove("sessionId");
+        if (transient && history is not null &&
+            (history.Count > 6 || history.Count % 2 != 0 ||
+             history.Select((turn, i) => turn is null || turn.Role != (i % 2 == 0 ? "user" : "assistant")
+                || string.IsNullOrWhiteSpace(turn.Content) || turn.Content.Length > AssistantPolicy.MaxMessageLength
+                || turn.Content.Any(ch => char.IsControl(ch) && ch is not ('\n' or '\r' or '\t'))).Any(invalid => invalid)))
+            errors["history"] = ["Provide up to three complete user/assistant turns, each at most 1000 characters."];
         if (errors.Count > 0)
             return new AssistantChatOutcome(AssistantChatStatus.ValidationFailed, ValidationErrors: errors);
 
-        var sessionId = input.SessionId!.Value;
+        var sessionId = input.SessionId;
         var message = input.Message!.Trim();
         var channel = AssistantPolicy.NormalizeChannel(input.Channel) ?? AssistantPolicy.TextChannel;
-
-        var details = store.SessionDetails(sessionId);
-        if (details is null)
+        var details = sessionId.HasValue ? store.SessionDetails(sessionId.Value) : null;
+        if (sessionId.HasValue && details is null)
             return new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found.");
-
-        if (input.DeviceId is not null && !string.Equals(details.Session.DeviceId, input.DeviceId, StringComparison.Ordinal))
+        if (input.DeviceId is not null && !string.Equals(details?.Session.DeviceId, input.DeviceId, StringComparison.Ordinal))
             return new AssistantChatOutcome(AssistantChatStatus.OwnershipConflict, ErrorMessage: "Session does not belong to the specified device.");
 
         var nowUtc = DateTimeOffset.UtcNow;
-        var summary = SessionContextEvaluator.Evaluate(details, nowUtc, staleThreshold);
+        var summary = details is null
+            ? new SessionContextSummary("none", 0, null, null, "unavailable", false,
+                ["temperatureC", "heartRateBpm", "spo2Percent", "objectDetected"], [])
+            : SessionContextEvaluator.Evaluate(details, nowUtc, staleThreshold);
         var assessment = AssistantPolicy.Assess(message);
         var language = AssistantPolicy.DetectLanguage(message);
 
@@ -59,8 +98,8 @@ public sealed class AssistantUseCases(
             var emergencySpoken = SpeechTextFormatter.FormatForSpeech(emergencyReply, language);
             var emergencyReplyId = Guid.NewGuid();
             var emergencyTimestamp = DateTimeOffset.UtcNow;
-            var emergencySaved = store.TryAppendAssistantTurn(
-                sessionId,
+            var emergencySaved = transient ? AssistantStoreResult.LimitReached : store.TryAppendAssistantTurn(
+                sessionId!.Value,
                 new AssistantMessageRecord(Guid.NewGuid(), "user", message, "policy", nowUtc),
                 new AssistantMessageRecord(emergencyReplyId, "assistant", emergencyReply, "policy", emergencyTimestamp),
                 AssistantPolicy.MaxUserTurnsPerSession,
@@ -72,14 +111,14 @@ public sealed class AssistantUseCases(
             var persisted = emergencySaved == AssistantStoreResult.Saved;
             IReadOnlyList<string> safetyFlags = persisted
                 ? assessment.SafetyFlags
-                : [.. assessment.SafetyFlags, "not_persisted_storage_limit"];
+                : [.. assessment.SafetyFlags, transient ? "transient_voice" : "not_persisted_storage_limit"];
 
             return new AssistantChatOutcome(
                 AssistantChatStatus.Ok,
                 Response: new AssistantChatResponse(
                     emergencyReplyId,
                     sessionId,
-                    details.Session.DeviceId,
+                    details?.Session.DeviceId,
                     language,
                     emergencyReply,
                     "policy",
@@ -93,7 +132,7 @@ public sealed class AssistantUseCases(
                     Channel: channel));
         }
 
-        var currentTurns = store.CountAssistantUserTurns(sessionId, channel);
+        var currentTurns = transient ? 0 : store.CountAssistantUserTurns(sessionId!.Value, channel);
         if (currentTurns >= AssistantPolicy.MaxUserTurnsPerSession)
         {
             return new AssistantChatOutcome(
@@ -113,10 +152,12 @@ public sealed class AssistantUseCases(
                 ProviderStatus: "consent_required");
         }
 
-        var recentHistory = store.RecentAssistantMessages(sessionId, AssistantPolicy.RecentHistoryMessageLimit, channel);
-        var latestReading = details.Readings.Count > 0 ? details.Readings[^1] : null;
+        IReadOnlyList<AssistantMessageRecord> recentHistory = transient
+            ? (history ?? []).Select(turn => new AssistantMessageRecord(Guid.Empty, turn!.Role!, turn.Content!, "transient", nowUtc)).ToArray()
+            : store.RecentAssistantMessages(sessionId!.Value, AssistantPolicy.RecentHistoryMessageLimit, channel);
+        var latestReading = details is not null && details.Readings.Count > 0 ? details.Readings[^1] : null;
         var promptContext = new AiPromptContext(
-            details.Session,
+            details?.Session,
             latestReading,
             summary,
             recentHistory,
@@ -124,54 +165,67 @@ public sealed class AssistantUseCases(
             assessment.SafetyFlags,
             channel);
 
+        if (transient && (!TryReserveVoiceRequest() || !voiceConcurrency.Wait(0)))
+            return new AssistantChatOutcome(AssistantChatStatus.LimitReached, ErrorMessage: "المساعد مشغول مؤقتًا. حاول بعد قليل.");
+
         AiProviderResult providerResult;
-        using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted))
+        try
         {
-            timeoutCts.CancelAfter(providerTimeout);
-            try
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(requestAborted))
             {
-                providerResult = await provider.GenerateReplyAsync(promptContext, timeoutCts.Token);
+                timeoutCts.CancelAfter(providerTimeout);
+                try
+                {
+                    providerResult = await provider.GenerateReplyAsync(promptContext, timeoutCts.Token);
+                }
+                catch (AiProviderUnavailableException)
+                {
+                    return new AssistantChatOutcome(
+                        AssistantChatStatus.ProviderUnavailable,
+                        ErrorMessage: "خدمة المساعد الذكي غير متاحة أو غير مهيأة حاليًا؛ يمكنك متابعة استعراض الجلسة والقراءات المحلية بشكل طبيعي.",
+                        ProviderName: provider.Name,
+                        ProviderStatus: "unavailable");
+                }
+                catch (AiProviderException ex)
+                {
+                    return MapProviderException(ex, provider.Name);
+                }
+                catch (OperationCanceledException ex) when (!requestAborted.IsCancellationRequested)
+                {
+                    return new AssistantChatOutcome(
+                        AssistantChatStatus.ProviderTimeout,
+                        ErrorMessage: "انتهت مهلة انتظار رد المساعد الذكي؛ تبقى القياسات والجلسة المحلية متاحة ويمكنك المحاولة لاحقًا.",
+                        ProviderName: provider.Name,
+                        ProviderStatus: "timeout",
+                        FailureException: ex);
+                }
+                catch (OperationCanceledException) when (requestAborted.IsCancellationRequested) { throw; }
+                catch (Exception ex)
+                {
+                    return new AssistantChatOutcome(
+                        AssistantChatStatus.ProviderError,
+                        ErrorMessage: "تعذر توليد رد المساعد الذكي مؤقتًا؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+                        ProviderName: provider.Name,
+                        ProviderStatus: "error",
+                        FailureException: ex);
+                }
             }
-            catch (AiProviderUnavailableException)
-            {
-                return new AssistantChatOutcome(
-                    AssistantChatStatus.ProviderUnavailable,
-                    ErrorMessage: "خدمة المساعد الذكي غير متاحة أو غير مهيأة حاليًا؛ يمكنك متابعة استعراض الجلسة والقراءات المحلية بشكل طبيعي.",
-                    ProviderName: provider.Name,
-                    ProviderStatus: "unavailable");
-            }
-            catch (AiProviderException ex)
-            {
-                return MapProviderException(ex, provider.Name);
-            }
-            catch (OperationCanceledException ex) when (!requestAborted.IsCancellationRequested)
-            {
-                return new AssistantChatOutcome(
-                    AssistantChatStatus.ProviderTimeout,
-                    ErrorMessage: "انتهت مهلة انتظار رد المساعد الذكي؛ تبقى القياسات والجلسة المحلية متاحة ويمكنك المحاولة لاحقًا.",
-                    ProviderName: provider.Name,
-                    ProviderStatus: "timeout",
-                    FailureException: ex);
-            }
-            catch (Exception ex)
-            {
-                return new AssistantChatOutcome(
-                    AssistantChatStatus.ProviderError,
-                    ErrorMessage: "تعذر توليد رد المساعد الذكي مؤقتًا؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
-                    ProviderName: provider.Name,
-                    ProviderStatus: "error",
-                    FailureException: ex);
-            }
+
+        }
+        finally
+        {
+            if (transient) voiceConcurrency.Release();
         }
 
+        requestAborted.ThrowIfCancellationRequested();
         var spokenReply = string.IsNullOrWhiteSpace(providerResult.SpokenReply)
             ? SpeechTextFormatter.FormatForSpeech(providerResult.Reply, language)
             : SpeechTextFormatter.FormatForSpeech(providerResult.SpokenReply, language);
 
         var replyId = Guid.NewGuid();
         var replyTimestamp = DateTimeOffset.UtcNow;
-        var saved = store.TryAppendAssistantTurn(
-            sessionId,
+        var saved = transient ? AssistantStoreResult.Saved : store.TryAppendAssistantTurn(
+            sessionId!.Value,
             new AssistantMessageRecord(Guid.NewGuid(), "user", message, providerResult.Provider, nowUtc),
             new AssistantMessageRecord(replyId, "assistant", providerResult.Reply, providerResult.Provider, replyTimestamp),
             AssistantPolicy.MaxUserTurnsPerSession,
@@ -191,7 +245,7 @@ public sealed class AssistantUseCases(
             Response: new AssistantChatResponse(
                 replyId,
                 sessionId,
-                details.Session.DeviceId,
+                details?.Session.DeviceId,
                 language,
                 providerResult.Reply,
                 providerResult.Provider,
@@ -199,8 +253,8 @@ public sealed class AssistantUseCases(
                 providerResult.IsSimulated,
                 replyTimestamp,
                 summary,
-                assessment.SafetyFlags,
-                true,
+                transient ? [.. assessment.SafetyFlags, "transient_voice"] : assessment.SafetyFlags,
+                !transient,
                 providerResult.Model,
                 providerResult.Usage,
                 spokenReply,

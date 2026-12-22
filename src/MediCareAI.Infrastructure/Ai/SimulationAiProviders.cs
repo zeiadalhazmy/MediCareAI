@@ -50,6 +50,13 @@ public sealed class FakeAiProvider : IAiProvider
             sb.Append("لا أستطيع تقديم تشخيص طبي مؤكد أو وصف أدوية أو تحديد جرعات علاجية. يُرجى استشارة طبيب أو صيدلي مختص لأي قرار علاجي. ");
         }
 
+        if (context.Session is null)
+        {
+            var text = sb.ToString() + "لا توجد جلسة فحص أو قراءات مرفقة بهذه المحادثة. وضع المحاكاة لا يفسّر الأعراض بشكل شخصي.";
+            return Task.FromResult(new AiProviderResult(text, Name, "ready", IsSimulated: true,
+                SpokenReply: SpeechTextFormatter.FormatForSpeech(text, language)));
+        }
+
         var statusAr = summary.SessionStatus switch
         {
             "active" => "نشطة",

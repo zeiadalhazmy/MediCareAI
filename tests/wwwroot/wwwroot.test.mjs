@@ -801,3 +801,36 @@ test('Arabic voice prefers a known female voice when available, without requirin
   assert.equal(selectPreferredVoice(voices).name, voices[1].name);
   assert.equal(selectPreferredVoice(voices.slice(0,1)).name, voices[0].name);
 });
+
+
+test('acoustic interruption ignores warmup and short noises; requires sustained activity', async () => {
+  const { createSpeechActivityGate } = await import('../../src/MediCareAI.Api/wwwroot/js/bargeIn.js');
+  const gate = createSpeechActivityGate();
+  assert.equal(gate.update(0.9, 0), false);
+  assert.equal(gate.update(0.9, 300), false);
+  assert.equal(gate.update(0.1, 400), false);
+  assert.equal(gate.update(0.01, 500), false);
+  assert.equal(gate.update(0.1, 600), false);
+  assert.equal(gate.update(0.1, 800), false);
+  assert.equal(gate.update(0.1, 840), true);
+});
+
+test('interruption monitor releases delayed microphone grant and rejects missing echo cancellation', async () => {
+  const { createBargeInMonitor } = await import('../../src/MediCareAI.Api/wwwroot/js/bargeIn.js');
+  let resolveGrant, stops = 0;
+  const track = { stop: () => stops++, getSettings: () => ({ echoCancellation: false }) };
+  const media = { getTracks: () => [track], getAudioTracks: () => [track] };
+  const host = { AudioContext: class {}, navigator: { mediaDevices: {
+    getUserMedia: () => new Promise(resolve => { resolveGrant = resolve; })
+  }}};
+  const monitor = createBargeInMonitor(host);
+  const pending = monitor.start(() => assert.fail('unexpected interruption'));
+  monitor.stop();
+  resolveGrant(media);
+  assert.equal(await pending, false);
+  assert.equal(stops, 1);
+  const rejected = monitor.start(() => assert.fail('unexpected interruption'));
+  resolveGrant(media);
+  assert.equal(await rejected, false);
+  assert.equal(stops, 2);
+});

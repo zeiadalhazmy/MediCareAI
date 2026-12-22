@@ -25,6 +25,14 @@ public sealed record AssistantChatRequest(
     bool ExternalAiConsent = false,
     string? Channel = null);
 
+// Voice conversation context is request-scoped, never persisted by this endpoint.
+public sealed record VoiceConversationTurn(string? Role, string? Content);
+public sealed record VoiceConversationRequest(
+    string? Message,
+    Guid? SessionId = null,
+    bool ExternalAiConsent = false,
+    IReadOnlyList<VoiceConversationTurn?>? History = null);
+
 public sealed record AiTokenUsage(
     int PromptTokens,
     int CompletionTokens,
@@ -38,8 +46,8 @@ public sealed record AssistantHistoryResponse(
 
 public sealed record AssistantChatResponse(
     Guid ReplyId,
-    Guid SessionId,
-    string DeviceId,
+    Guid? SessionId,
+    string? DeviceId,
     string Language,
     string Reply,
     string Provider,
@@ -55,7 +63,7 @@ public sealed record AssistantChatResponse(
     string Channel = "text");
 
 public sealed record AiPromptContext(
-    ExamSession Session,
+    ExamSession? Session,
     Reading? LatestReading,
     SessionContextSummary Summary,
     IReadOnlyList<AssistantMessageRecord> RecentHistory,

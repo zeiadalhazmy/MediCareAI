@@ -134,6 +134,12 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       const query = channel && channel !== 'text' ? `?channel=${encodeURIComponent(channel)}` : '';
       return request(`/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}/messages${query}`);
     },
+    sendVoiceConversation: (payload, signal) =>
+      request('/api/v1/assistant/voice', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal,
+      }),
     sendAssistantChat: (payload) =>
       request('/api/v1/assistant/chat', {
         method: 'POST',
