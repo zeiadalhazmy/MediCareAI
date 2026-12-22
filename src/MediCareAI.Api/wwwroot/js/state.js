@@ -129,13 +129,33 @@ export function upsertSession(list, session) {
   );
 }
 
-/**
- * Device-scoped reading append so readings from different devices never mix.
- */
+/** Merge REST and SignalR without losing newer readings or mixing device/session IDs. */
+export function mergeReadings(deviceId, sessionId, ...lists) {
+  if (!deviceId) return [];
+  const byId = new Map();
+  for (const list of lists) {
+    for (const reading of list) {
+      if (reading.deviceId !== deviceId) continue;
+      if (sessionId && reading.sessionId !== sessionId) continue;
+      if (!byId.has(reading.id)) byId.set(reading.id, reading);
+    }
+  }
+  // Newest server receipt time last. Missing/invalid timestamps sort first.
+  const time = (r) => {
+    const value = Date.parse(r.receivedAtUtc);
+    return Number.isFinite(value) ? value : -Infinity;
+  };
+  return [...byId.values()].sort((a, b) => {
+    const at = time(a), bt = time(b);
+    return at === bt ? 0 : at < bt ? -1 : 1;
+  });
+}
+
 export function applyDeviceReading(selectedDeviceId, history, reading) {
   if (!selectedDeviceId || reading.deviceId !== selectedDeviceId) return history;
   if (history.some((r) => r.id === reading.id)) return history;
-  return [reading, ...history].slice(0, 100);
+  return mergeReadings(selectedDeviceId, null, [...history].reverse(), [reading])
+    .reverse().slice(0, 100);
 }
 
 export function applySessionReading(selectedDeviceId, selectedSessionId, sessionDetails, reading) {
@@ -145,7 +165,7 @@ export function applySessionReading(selectedDeviceId, selectedSessionId, session
   if (sessionDetails.readings.some((r) => r.id === reading.id)) return sessionDetails;
   return {
     ...sessionDetails,
-    readings: [...sessionDetails.readings, reading],
+    readings: mergeReadings(selectedDeviceId, selectedSessionId, sessionDetails.readings, [reading]),
   };
 }
 

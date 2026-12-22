@@ -33,6 +33,8 @@ jobs:
           trap 'rm -rf "$temp"' EXIT
           g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/mqtt5_packet_test.cpp -o "$temp/mqtt5_packet_test"
           "$temp/mqtt5_packet_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/sensor_quality_test.cpp -o "$temp/sensor_quality_test"
+          "$temp/sensor_quality_test"
           g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/tls_verify_test.cpp -o "$temp/tls_verify_test"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=MediCareAI LAN Demo CA" \
             -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \

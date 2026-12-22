@@ -3,8 +3,8 @@
 #include <stdint.h>
 #include <string.h>
 
-// Bounded codec for the demo's single MQTT 5 QoS-1 transaction.
-// No subscriptions, sessions, retain, or custom TLS implementation.
+// Bounded codec for the demo's sequential MQTT 5 QoS-1 transactions.
+// No subscriptions, persistent broker sessions, retain, or custom TLS implementation.
 namespace Mqtt5 {
 constexpr size_t MaxBody = 1024;
 struct Body {
@@ -45,7 +45,7 @@ inline bool connectBody(Body& b, const char* id, const char* key) {
 }
 
 inline bool publishBody(Body& b, const char* topic, const char* json) {
-  // Packet identifier 1; each transaction has a new clean connection.
+  // Packet identifier 1; reuse only after PUBACK or a fresh clean connection.
   return b.field(topic) && b.u16(1) && b.byte(0) && b.append(json, strlen(json));
 }
 

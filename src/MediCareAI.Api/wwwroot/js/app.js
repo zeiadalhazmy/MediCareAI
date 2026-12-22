@@ -21,6 +21,7 @@ import {
   DEFAULT_DEVICE_ONLINE_WINDOW_MS,
   getCombinedSessionMessages,
   mergeDeviceLists,
+  mergeReadings,
   refreshDeviceConnectivity,
   toPersistedChatMessage,
   upsertDevice,
@@ -141,10 +142,11 @@ export function mountApp(root, deps = {}) {
       );
       if (changed) {
         state.devices = devices;
-        if (mountedShellMode && mountedShellMode.startsWith('dashboard:')) {
-          updateDevicesPanel();
-          setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
-        }
+        if (mountedShellMode && mountedShellMode.startsWith('dashboard:')) updateDevicesPanel();
+      }
+      // Update freshness even if connection status did not change.
+      if (mountedShellMode && mountedShellMode.startsWith('dashboard:')) {
+        setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
       }
     }, 1000);
   }
@@ -235,7 +237,15 @@ export function mountApp(root, deps = {}) {
       if (destroyed || opEpoch !== authEpoch) return;
       state.persistedBySession[sessionId] = history.messages.map(toPersistedChatMessage);
       if (seq === sessionLoadSeq && currentSessionId() === sessionId) {
-        state.selectedSessionDetails = details;
+        const existing = state.selectedSessionDetails?.session.id === sessionId
+          ? state.selectedSessionDetails.readings : [];
+        state.selectedSessionDetails = {
+          ...details,
+          readings: mergeReadings(
+            details.session.deviceId, sessionId,
+            details.readings, existing, [...state.deviceReadingsHistory].reverse(),
+          ),
+        };
       }
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
@@ -267,7 +277,9 @@ export function mountApp(root, deps = {}) {
       }
 
       state.sessions = deviceSessions;
-      state.deviceReadingsHistory = readings;
+      state.deviceReadingsHistory = mergeReadings(
+        deviceId, null, [...readings].reverse(), [...state.deviceReadingsHistory].reverse(),
+      ).reverse().slice(0, 100);
 
       const active = deviceSessions.find((s) => s.status === 'active');
       const currentStillExists = deviceSessions.some((s) => s.id === state.selectedSessionId);
@@ -615,7 +627,14 @@ export function mountApp(root, deps = {}) {
       resetSessionVoiceAndErrors();
       state.sessions = upsertSession(state.sessions, created);
       state.selectedSessionId = created.id;
-      state.selectedSessionDetails = { session: created, readings: [] };
+      state.selectedSessionDetails = {
+        session: created,
+        readings: mergeReadings(
+          created.deviceId, created.id,
+          state.selectedSessionDetails?.session.id === created.id ? state.selectedSessionDetails.readings : [],
+          [...state.deviceReadingsHistory].reverse(),
+        ),
+      };
       state.persistedBySession[created.id] = [];
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
@@ -1262,11 +1281,15 @@ export function mountApp(root, deps = {}) {
         : null
       : latestDeviceReading;
 
-    const assessment = assessReading(displayedReading, serverNowMs());
+    const now = serverNowMs();
+    const assessment = assessReading(displayedReading, now, active ? 12000 : undefined);
+    const lastSampleAge = displayedReading
+      ? Math.max(0, Math.floor((now - Date.parse(displayedReading.receivedAtUtc)) / 1000))
+      : null;
     const canStart = Boolean(dev?.active && !active && state.busyAction === null);
 
     const metricTag = (field, isPresent) => {
-      if (!isPresent) return { text: 'غير متاح', cls: 'pill-neutral' };
+      if (!isPresent) return { text: active ? 'بانتظار قياس صالح' : 'غير متاح', cls: 'pill-neutral' };
       if (assessment.unreliableFields.includes(field)) return { text: 'غير موثوق', cls: 'pill-danger' };
       if (assessment.isStale) return { text: 'قراءة قديمة', cls: 'pill-warn' };
       return { text: 'محاكاة', cls: 'pill-info' };
@@ -1410,7 +1433,7 @@ export function mountApp(root, deps = {}) {
         ${
           displayedReading
             ? `<footer class="reading-footer">
-                <span>آخر تحديث: ${escapeHtml(formatUtcTimestamp(displayedReading.receivedAtUtc))}</span>
+                <span>آخر تحديث: ${escapeHtml(formatUtcTimestamp(displayedReading.receivedAtUtc))}${active && Number.isFinite(lastSampleAge) ? ` (منذ ${lastSampleAge} ث)` : ''}</span>
                 <span>المصدر: ${
                   displayedReading.source === 'simulation'
                     ? 'محاكاة (simulation)'

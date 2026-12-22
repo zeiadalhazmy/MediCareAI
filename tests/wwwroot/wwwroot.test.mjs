@@ -27,6 +27,7 @@ import {
   evaluateDeviceConnectionStatus,
   getCombinedSessionMessages,
   mergeDeviceLists,
+  mergeReadings,
   refreshDeviceConnectivity,
   toPersistedChatMessage,
   upsertDevice,
@@ -626,4 +627,18 @@ test('realtime: wires SignalR events, resyncs on reconnect, and ignores callback
   // Events after stop must be ignored
   handlers.get('ReadingReceived')({ id: 2, deviceId: 'sim-01' });
   assert.equal(readings.length, 1);
+});
+
+test('late reading and REST snapshots cannot roll live metrics back or mix sessions', () => {
+  const r = (id, time, deviceId = 'a', sessionId = 's') => ({
+    id, deviceId, sessionId, receivedAtUtc: time, temperatureC: 31,
+  });
+  const old = r('old', '2026-12-22T11:00:00Z');
+  const latest = r('latest', '2026-12-22T11:00:02Z');
+  const other = r('other', '2026-12-22T11:00:03Z', 'b');
+  const otherSession = r('other-session', '2026-12-22T11:00:04Z', 'a', 's2');
+  assert.deepEqual(mergeReadings('a', 's', [old], [latest, old, other, otherSession]), [old, latest]);
+  assert.deepEqual(applyDeviceReading('a', [latest], old), [latest, old]);
+  const details = { session: { id: 's' }, readings: [latest] };
+  assert.deepEqual(applySessionReading('a', 's', details, old).readings, [old, latest]);
 });

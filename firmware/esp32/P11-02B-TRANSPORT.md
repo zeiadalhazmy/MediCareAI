@@ -43,3 +43,62 @@ Expected first output after Wi-Fi and clock: LAN heartbeat OK; exam=none. Then c
   - Upload updated sketch to ESP32 on `COM5` (`ESP32 Dev Module`, `115200`) without modifying `DeviceSecrets.h`, certificates, database, or device registration.
   - Confirm Serial Monitor shows synchronized UTC clock, `LAN TLS config ... mode=ipv4-san caSha256=...`, `LAN heartbeat OK; exam=none` (then `exam=active`), and `MQTT accepted id=...`.
   - Confirm live readings persist in server UI / REST history for `esp32-medical-demo`.
+
+## P11-03 — live measurement stability and transport cadence (2026-12-22)
+
+Physical P11-02B evidence from the user: COM5 showed NTP synchronization,
+"Certificate verified", HTTP 200 and two successful heartbeats with no active
+exam. Browser screenshots showed the registered device online and non-null
+experimental readings in active sessions. The new symptom is slow, intermittent
+and inconsistent readings. The screenshots are not clinical validation.
+
+Confirmed code-level causes: the previous worker slept 10 seconds after every
+HTTPS heartbeat and fresh MQTT TLS handshake; one raw surface sample depended
+on a 40 ms reflective detector gate; pulse candidates were counted at report
+ticks without checking the spread of distinct beat estimates. REST snapshots
+could overwrite newer SignalR readings.
+
+Changes on the existing firmware branch (no certificate, secret, database,
+pin, API or architecture change):
+- One-second acquisition slots, optical service continuously with a measured
+  maximum service gap. Clear the estimate window after a gap above 120 ms.
+  Serial diagnostics every two seconds; use Arduino Core Debug Level None for
+  hardware timing checks. Check maxPulseGapMs, rawBpm/rawSpO2 and filteredSurfaceC.
+- Require a stable IR detection (300 ms on / 500 ms off). Clear the temperature
+  window when the target disappears; report the median of three valid surface
+  reports only if their spread is at most 1.5 C. The detector must actually view
+  the same target as the thermometer.
+- Median of three distinct valid beat estimates; reject unstable windows
+  (BPM spread > 15 or SpO2 > 4 percentage points), clear on invalid signal,
+  on a 3-second beat timeout or upon session-change generation. These are
+  **experimental engineering stability heuristics**, not validated clinical
+  thresholds, finger-contact detection or calibration. Do not force normal values.
+- During an active exam, target a 2-second publication interval and 5-second
+  HTTPS session/heartbeat check. Reuse one verified MQTT TLS clean connection,
+  one QoS1 packet in flight; close on unknown ACK, rejected publish, session
+  change, Wi-Fi loss, heartbeat failure or idle timeout. Retry identical
+  measurement ID/payload only if still in the same verified exam and less than
+  8 seconds old at attempt start; longer transport waits can still delay
+  acceptance. No offline durable queue or catch-up burst. Server idempotency
+  and TLS identity checks remain in force. No guarantee of exact update interval.
+- Merge readings by device/session, ID and server receipt timestamp rather than
+  allowing old responses to replace newer ones. Show live received age and
+  stale notice after 12 seconds during an active exam. Missing values remain
+  missing; old or prior-session data must not masquerade as current readings.
+
+Local checks for this change: C++11 sensor stability/debounce/timeout/rollover,
+MQTT packet codec, TLS verifier host tests and 9 Node tests passed. Real
+Arduino Core 2.0.17 compilation, physical persistent MQTT, end-to-end latency
+and sensor accuracy remain pending on the user's hardware.
+CI runs are not a substitute for physical testing.
+
+Hardware acceptance: start a fresh exam; leave the sensors stationary first
+until three surface samples and three distinct valid beat estimates arrive.
+Collect at least 60 seconds of COM5 logs (MQTT accepted ageMs/ackMs, gap between
+accepted timestamps, maxPulseGapMs, raw and filtered readings). Confirm history
+advances without refresh, steady connection normally reuses MQTT TLS, no
+session leakage on end/restart, and loss of signal returns null. Aim for most
+healthy-LAN updates within 2–3 s after initial warm-up; measure, do not claim
+until measured. Compare with a suitable reference instrument separately;
+surface temperature is not core/body temperature and the prototype's pulse
+and SpO2 cannot be used as a clinical device.

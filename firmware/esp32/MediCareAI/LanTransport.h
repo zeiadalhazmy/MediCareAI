@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include <atomic>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -22,6 +23,7 @@ static_assert(TlsVerify::BadCertCnMismatch == MBEDTLS_X509_BADCERT_CN_MISMATCH,
 
 struct Sample {
   uint32_t capturedAt;
+  uint32_t generation;
   double surface;
   float bpm;
   uint8_t spo2;
@@ -31,9 +33,13 @@ struct Sample {
 };
 
 static QueueHandle_t samples = nullptr;
-constexpr uint32_t IntervalMs = 10000;
+static std::atomic<uint32_t> sampleGeneration{0};
+inline uint32_t generation() { return sampleGeneration.load(); }
+constexpr uint32_t HeartbeatMs = 5000;
+constexpr uint32_t PublishMs = 2000;
+constexpr uint32_t MqttIdleMs = 8000;
 constexpr uint32_t FreshSampleMs = 3000;
-constexpr uint32_t PendingMaxMs = 45000;
+constexpr uint32_t PendingMaxMs = 8000; // bounded live retry, not a historical backlog
 constexpr uint32_t NtpRetryMs = 60000;
 constexpr time_t MinValidEpochUtc = 1700000000;
 
@@ -289,40 +295,64 @@ inline bool readPacket(WiFiClientSecure& c, uint8_t expected, Mqtt5::Body& body)
   return false;
 }
 
-// True = received explicit PUBACK; false = delivery unknown or connect failure.
-// Non-success reason codes are returned to caller; never silently accepted.
-inline bool publish(const String& json, uint8_t& reason) {
-  LanTlsClient secure;
-  secure.setCACert(ROOT_CA);
-  secure.setHandshakeTimeout(5);
-  if (!secure.connect(SERVER_HOST, 8883, 5000)) {
-    Serial.println("MQTT TLS connect failed");
-    logTlsDiagnostics("mqtt-tls", 8883, secure, 0);
-    return false;
+// One clean MQTT TLS connection during an active exam. Exactly one QoS1
+// publication is in flight; a packet identifier can be reused only after ACK.
+// On an unknown result, close before retrying the identical application payload.
+class MqttLink {
+ public:
+  void close() {
+    if (open_) secure_.stop();
+    open_ = false;
   }
-  Mqtt5::Body request, response;
-  uint8_t connReason = 0xFF;
-  if (!Mqtt5::connectBody(request, DEVICE_ID, DEVICE_KEY) ||
-      !sendPacket(secure, 0x10, request) ||
-      !readPacket(secure, 0x20, response) ||
-      !Mqtt5::connack(response, connReason) || connReason != 0) {
-    Serial.printf("MQTT CONNACK unavailable/rejected: 0x%02X\n", connReason);
-    secure.stop();
-    return false;
+  void closeIfIdle(uint32_t now) {
+    if (open_ && due(now, lastActivity_, MqttIdleMs)) close();
   }
-  request.size = response.size = 0;
-  const String target = topic();
-  const bool ack = Mqtt5::publishBody(request, target.c_str(), json.c_str()) &&
-                   sendPacket(secure, 0x32, request) &&
-                   readPacket(secure, 0x40, response) &&
-                   Mqtt5::puback(response, reason);
-  if (ack) {
-    request.size = 0;
-    sendPacket(secure, 0xE0, request);
+  bool publish(const String& json, uint8_t& reason) {
+    if (!ensureConnected()) return false;
+    Mqtt5::Body request, response;
+    const String target = topic();
+    const bool ack = Mqtt5::publishBody(request, target.c_str(), json.c_str()) &&
+                     sendPacket(secure_, 0x32, request) &&
+                     readPacket(secure_, 0x40, response) &&
+                     Mqtt5::puback(response, reason);
+    lastActivity_ = millis();
+    if (!ack || reason != 0) close();
+    return ack;
   }
-  secure.stop();
-  return ack;
-}
+ private:
+  LanTlsClient secure_;
+  bool open_ = false;
+  uint32_t lastActivity_ = 0;
+
+  bool ensureConnected() {
+    if (open_ && secure_.connected() && !due(millis(), lastActivity_, MqttIdleMs))
+      return true;
+    close();
+    secure_.setCACert(ROOT_CA);
+    secure_.setHandshakeTimeout(5);
+    const uint32_t started = millis();
+    if (!secure_.connect(SERVER_HOST, 8883, 5000)) {
+      Serial.println("MQTT TLS connect failed");
+      logTlsDiagnostics("mqtt-tls", 8883, secure_, 0);
+      secure_.stop();
+      return false;
+    }
+    Mqtt5::Body request, response;
+    uint8_t connReason = 0xFF;
+    if (!Mqtt5::connectBody(request, DEVICE_ID, DEVICE_KEY) ||
+        !sendPacket(secure_, 0x10, request) ||
+        !readPacket(secure_, 0x20, response) ||
+        !Mqtt5::connack(response, connReason) || connReason != 0) {
+      Serial.printf("MQTT CONNACK unavailable/rejected: 0x%02X\n", connReason);
+      secure_.stop();
+      return false;
+    }
+    open_ = true;
+    lastActivity_ = millis();
+    Serial.printf("MQTT connected tlsMs=%lu\n", (unsigned long)(lastActivity_ - started));
+    return true;
+  }
+};
 
 inline String makePayload(const Sample& s, const String& session, const String& id) {
   JsonDocument doc;
@@ -354,12 +384,18 @@ inline void worker(void*) {
     (unsigned long)esp_random(), (unsigned long)esp_random(),
     (unsigned long)esp_random(), (unsigned long)esp_random());
   uint32_t sequence = 0, observedAt = 0, pendingAt = 0, ntpRequestedAt = 0;
+  uint32_t heartbeatAt = 0, publishAt = 0;
+  bool heartbeatAttempted = false, sessionKnown = false, publishAttempted = false;
+  MqttLink mqtt;
   bool timeStarted = false;
   bool tlsBannerPrinted = false;
   String session, pending, pendingId;
   for (;;) {
     if (WiFi.status() != WL_CONNECTED) {
       timeStarted = false;
+      sessionKnown = false;
+      heartbeatAttempted = false;
+      mqtt.close();
       Serial.println("LAN waiting for Wi-Fi");
       vTaskDelay(pdMS_TO_TICKS(5000));
       continue;
@@ -372,6 +408,9 @@ inline void worker(void*) {
       ntpRequestedAt = loopNow;
     }
     if (time(nullptr) < MinValidEpochUtc) {
+      sessionKnown = false;
+      heartbeatAttempted = false;
+      mqtt.close();
       char utcBuf[32]{};
       time_t epochNow = 0;
       formatUtcNow(utcBuf, sizeof(utcBuf), epochNow);
@@ -393,46 +432,70 @@ inline void worker(void*) {
                     isIpv4 ? "ipv4-san" : "dns", caFp);
       tlsBannerPrinted = true;
     }
-    String current;
-    if (heartbeat(current)) {
-      if (session != current) {
-        if (pending.length()) Serial.println("MQTT pending dropped: exam changed");
-        pending = "";
-        pendingId = "";
-        observedAt = millis();
-        session = current;
-      }
-      Serial.printf("LAN heartbeat OK; exam=%s\n", session.length() ? "active" : "none");
-      if (session.length()) {
-        const uint32_t now = millis();
-        if (pending.length() && due(now, pendingAt, PendingMaxMs)) {
-          Serial.println("MQTT pending expired; acceptance unknown");
+    mqtt.closeIfIdle(millis());
+    if (!heartbeatAttempted || due(millis(), heartbeatAt, HeartbeatMs)) {
+      heartbeatAttempted = true;
+      heartbeatAt = millis();
+      String current;
+      sessionKnown = heartbeat(current);
+      if (!sessionKnown) {
+        // No publication while authorization/session is unconfirmed.
+        mqtt.close();
+      } else {
+        if (session != current) {
+          if (pending.length()) Serial.println("MQTT pending dropped: exam changed");
+          mqtt.close();
           pending = "";
+          pendingId = "";
+          observedAt = millis();
+          session = current;
+          ++sampleGeneration; // require acquisition window reset for the new exam
+          publishAttempted = false;
         }
-        if (!pending.length()) {
-          Sample s;
-          if (xQueuePeek(samples, &s, 0) == pdTRUE &&
-              !due(now, s.capturedAt, FreshSampleMs) &&
-              int32_t(s.capturedAt - observedAt) >= 0) {
-            pendingId = String(bootId) + "-" + String(++sequence);
-            pending = makePayload(s, session, pendingId);
-            pendingAt = now;
-            observedAt = s.capturedAt + 1; // avoid reusing one sample
-          }
+        Serial.printf("LAN heartbeat OK; exam=%s\n", session.length() ? "active" : "none");
+      }
+    }
+    if (sessionKnown && session.length() &&
+        (!publishAttempted || due(millis(), publishAt, PublishMs))) {
+      // No catch-up burst: each new measurement uses the latest fresh sample.
+      if (pending.length() && due(millis(), pendingAt, PendingMaxMs)) {
+        Serial.println("MQTT pending expired; acceptance unknown");
+        pending = "";
+      }
+      if (!pending.length()) {
+        Sample sample;
+        if (xQueuePeek(samples, &sample, 0) == pdTRUE &&
+            sample.generation == generation() &&
+            !due(millis(), sample.capturedAt, FreshSampleMs) &&
+            int32_t(sample.capturedAt - observedAt) >= 0) {
+          pendingId = String(bootId) + "-" + String(++sequence);
+          pending = makePayload(sample, session, pendingId);
+          pendingAt = sample.capturedAt;
+          observedAt = sample.capturedAt + 1;
         }
-        if (pending.length()) {
-          uint8_t reason = 0xFF;
-          if (publish(pending, reason)) {
-            if (reason == 0) Serial.printf("MQTT accepted id=%s\n", pendingId.c_str());
-            else Serial.printf("MQTT non-success PUBACK=0x%02X id=%s\n", reason, pendingId.c_str());
-            pending = "";
-          } else {
-            Serial.println("MQTT delivery unknown; retry identical payload");
+      }
+      if (pending.length()) {
+        publishAttempted = true;
+        publishAt = millis();
+        uint8_t reason = 0xFF;
+        if (mqtt.publish(pending, reason)) {
+          if (reason == 0)
+            Serial.printf("MQTT accepted id=%s ageMs=%lu ackMs=%lu\n",
+                          pendingId.c_str(), (unsigned long)(millis() - pendingAt),
+                          (unsigned long)(millis() - publishAt));
+          else {
+            Serial.printf("MQTT non-success PUBACK=0x%02X id=%s\n", reason, pendingId.c_str());
+            // Reconfirm authorization/session before another submission.
+            sessionKnown = false;
+            heartbeatAttempted = false;
           }
+          pending = "";
+        } else {
+          Serial.println("MQTT delivery unknown; retry identical payload if still fresh");
         }
       }
     }
-    vTaskDelay(pdMS_TO_TICKS(IntervalMs));
+    vTaskDelay(pdMS_TO_TICKS(25));
   }
 }
 
