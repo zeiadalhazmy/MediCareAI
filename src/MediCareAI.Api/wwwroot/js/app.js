@@ -124,7 +124,18 @@ export function mountApp(root, deps = {}) {
     voiceCaption: '',
     showVoiceCaptions: true,
     voiceConsentModalOpen: false,
+    voiceUserStopped: false,
+    voiceNeedsGesture: false,
     localSpeechReady: false,
+    speechDiagnostics: {
+      wssConnected: false,
+      micActive: false,
+      sttEngine: 'browser-fallback',
+      ttsEngine: 'browser-fallback',
+      vadEngine: 'client-fallback',
+      device: 'none',
+      lastFallbackReason: null,
+    },
     voiceExamStep: null,
     lastCompletedSnapshot: null,
   };
@@ -136,6 +147,9 @@ export function mountApp(root, deps = {}) {
   let ttsSeq = 0;
   let activeSttOp = null;
   let activeTtsOp = null;
+  let activeWsTurnId = null;
+  let wsStreamToken = null;
+  let voiceInitInFlight = false;
   let voiceModeSeq = 0;
   let voiceResumeTimerId = null;
   let lastVoiceSubmission = { key: '', atMs: 0 };
@@ -300,10 +314,39 @@ export function mountApp(root, deps = {}) {
     }
   }
 
+  function syncVoiceSocketConfig() {
+    if (!voiceSocket.isConnected()) return;
+    const ctxSession = voiceContextSession();
+    voiceSocket.updateConfig({
+      sessionId: ctxSession?.id ?? null,
+      externalAiConsent: Boolean(state.voiceExternalAiConsent),
+      cloudSpeechConsent: Boolean(state.cloudSpeechConsent),
+      ttsPreference: state.localSpeechReady ? 'local' : 'auto',
+      language: 'ar',
+      clientHandlesTranscript: true,
+    });
+  }
+
+  function refreshSpeechDiagnostics(extra = {}) {
+    const sockDiag = voiceSocket.getDiagnostics?.() ?? {};
+    state.speechDiagnostics = {
+      ...state.speechDiagnostics,
+      wssConnected: Boolean(sockDiag.connected),
+      micActive: Boolean(sockDiag.micActive),
+      ...(sockDiag.sttEngine && sockDiag.sttEngine !== 'none' ? { sttEngine: sockDiag.sttEngine } : {}),
+      ...(sockDiag.ttsEngine && sockDiag.ttsEngine !== 'none' ? { ttsEngine: sockDiag.ttsEngine } : {}),
+      ...(sockDiag.vadEngine && sockDiag.vadEngine !== 'none' ? { vadEngine: sockDiag.vadEngine } : {}),
+      ...(sockDiag.device && sockDiag.device !== 'none' ? { device: sockDiag.device } : {}),
+      ...extra,
+    };
+  }
+
   function stopVoiceAssistantActivity(nextStatus = null) {
     bargeIn.stop();
     voiceRequest?.abort();
     voiceRequest = null;
+    activeWsTurnId = null;
+    wsStreamToken = null;
     if (nextStatus === 'inactive' || nextStatus === 'muted') {
       ephemeralVoiceHistory = [];
       lastVoiceSubmission = { key: '', atMs: 0 };
@@ -327,15 +370,20 @@ export function mountApp(root, deps = {}) {
     }
     if (activeTtsOp?.owner === 'voice-assistant') {
       stopTtsOps();
+    } else {
+      localSpeech.stop();
+      cloudSpeech.stop();
+      voiceSocket.setRobotSpeaking(false);
     }
     state.voiceInterimTranscript = '';
     if (nextStatus) {
       state.voiceAssistantStatus = nextStatus;
     } else if (state.voiceAssistantActive) {
-      state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
+      state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : (voiceSocket.isMicActive?.() ? 'listening' : 'ready');
     } else {
       state.voiceAssistantStatus = 'inactive';
     }
+    refreshSpeechDiagnostics();
   }
 
   function trackDeviceConnectionLifecycle(deviceList) {
@@ -351,6 +399,8 @@ export function mountApp(root, deps = {}) {
   }
 
   function maybeGreetConnectedDevice() {
+    // Product experience greets once on voice initialization independent of ESP32 state.
+    if (productExperience) return false;
     if (!state.voiceAssistantActive || state.voiceAssistantMuted || destroyed || !state.auth) return false;
     const dev = selectedDevice();
     if (!dev || !dev.active || dev.connectionStatus !== 'online') return false;
@@ -363,7 +413,7 @@ export function mountApp(root, deps = {}) {
     state.voiceExamStep = 'greeting';
     speakVoiceAssistant(greeting, {
       resumeAfter: true,
-      allowCloud: productExperience,
+      allowCloud: false,
       priority: SPEECH_PRIORITY.GREETING,
       cacheable: true,
     });
@@ -379,13 +429,20 @@ export function mountApp(root, deps = {}) {
       voiceResumeTimerId !== null ||
       state.voiceAssistantStatus === 'speaking' ||
       state.voiceAssistantStatus === 'processing' ||
+      state.voiceAssistantStatus === 'transcribing' ||
       state.voiceAssistantStatus === 'confirming' ||
       activeSttOp?.owner === 'voice-assistant'
     ) {
       return;
     }
+    // Separate conversation from examination: when no exam is active in product mode,
+    // ESP32 connection changes NEVER interrupt or announce over ordinary conversation.
+    const actSess = activeSession();
+    if (productExperience && !actSess) {
+      return;
+    }
     const dev = selectedDevice();
-    const sess = productExperience ? activeSession() : selectedSession();
+    const sess = productExperience ? actSess : selectedSession();
     const readings = state.selectedSessionDetails?.session?.id === sess?.id
       ? state.selectedSessionDetails.readings
       : [];
@@ -406,16 +463,17 @@ export function mountApp(root, deps = {}) {
       text: cue.text,
       key: cue.key,
       nowMs: serverNowMs(),
-      isListeningActive: activeSttOp?.owner === 'voice-assistant',
+      isListeningActive: activeSttOp?.owner === 'voice-assistant' || voiceSocket.isMicActive?.(),
       hasInterimSpeech: Boolean(state.voiceInterimTranscript.trim()),
     });
     if (decision.action !== 'speak') return;
 
     state.voiceLastGuidance = cue.text;
     state.voiceExamStep = cue.key;
+    // Use the exact same female voice pipeline for ALL exam guidance (including offline notice).
     speakVoiceAssistant(cue.text, {
       resumeAfter: true,
-      allowCloud: productExperience && cue.key !== 'offline',
+      allowCloud: productExperience,
       priority,
       cacheable: true,
     });
@@ -426,10 +484,21 @@ export function mountApp(root, deps = {}) {
     if (
       !state.voiceAssistantActive ||
       state.voiceAssistantMuted ||
+      state.voiceUserStopped ||
       destroyed ||
       opEpoch !== authEpoch ||
       (typeof document !== 'undefined' && document.hidden)
     ) {
+      return;
+    }
+    // When continuous WSS mic capture is active, microphone is already listening continuously!
+    if (productExperience && voiceSocket.isConnected() && voiceSocket.isMicActive?.()) {
+      const pending = voiceConfirm.getPending(serverNowMs());
+      state.voicePendingConfirmation = pending;
+      const nextSt = pending ? 'confirming' : 'listening';
+      coordinator.setState(nextSt);
+      state.voiceAssistantStatus = nextSt;
+      render();
       return;
     }
     const voiceCaps = voice.getCapabilities();
@@ -446,6 +515,7 @@ export function mountApp(root, deps = {}) {
         expectedModeSeq !== voiceModeSeq ||
         !state.voiceAssistantActive ||
         state.voiceAssistantMuted ||
+        state.voiceUserStopped ||
         state.voiceAssistantStatus === 'processing' ||
         state.voiceAssistantStatus === 'speaking' ||
         (typeof document !== 'undefined' && document.hidden)
@@ -454,6 +524,56 @@ export function mountApp(root, deps = {}) {
       }
       startVoiceAssistantListening();
     }, delay);
+  }
+
+  function finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter) {
+    if (destroyed || opEpoch !== authEpoch) return;
+    bargeIn.stop();
+    voiceSocket.setRobotSpeaking(false);
+    activeTtsOp = null;
+    if (state.voiceExamStep === 'greeting') state.voiceExamStep = null;
+
+    // Drain any deferred exam-stage cue queued while user or higher-priority speech was active.
+    const queued = coordinator.consumeQueuedCue();
+    if (queued && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+      state.voiceLastGuidance = queued.text;
+      state.voiceExamStep = queued.key;
+      speakVoiceAssistant(queued.text, {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: queued.priority,
+        cacheable: true,
+      });
+      return;
+    }
+
+    const pending = voiceConfirm.getPending(serverNowMs());
+    state.voicePendingConfirmation = pending;
+    const isHandsFreeWs = productExperience && voiceSocket.isConnected() && voiceSocket.isMicActive?.();
+    const nextSt = state.voiceAssistantMuted
+      ? 'muted'
+      : pending
+        ? 'confirming'
+        : isHandsFreeWs
+          ? 'listening'
+          : 'ready';
+    coordinator.setState(nextSt);
+    state.voiceAssistantStatus = nextSt;
+    render();
+    if (resumeAfter && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+      scheduleVoiceAutoResume(opEpoch, modeSeq);
+    }
+  }
+
+  function handleSafeTtsFallback(remaining, callbacks, reason, voiceCaps) {
+    refreshSpeechDiagnostics({ lastFallbackReason: reason ?? 'server_tts_unavailable' });
+    // Never silently fall back to a Windows/OS male voice in product experience.
+    if (productExperience && !voiceCaps.hasFemaleArabicVoice) {
+      state.voiceAssistantError = 'تعذر تشغيل الصوت الأنثوي المحلي مؤقتًا؛ يظهر الرد نصيًا ويمكنك مواصلة الحديث.';
+      callbacks.onEnd?.();
+      return;
+    }
+    voice.speak(remaining, callbacks, detectSpokenLang(remaining));
   }
 
   function speakVoiceAssistant(
@@ -475,8 +595,19 @@ export function mountApp(root, deps = {}) {
       return;
     }
 
-    const voiceCaps = voice.getCapabilities();
+    // Unified WSS streaming pipeline (same local SILMA female voice for greetings, guidance, commands & replies).
     const isArabic = detectSpokenLang(text) === 'ar-SA';
+    if (productExperience && voiceSocket.isConnected() && state.localSpeechReady && isArabic) {
+      coordinator.setState('speaking', priority);
+      state.voiceAssistantStatus = 'speaking';
+      state.voiceAssistantError = null;
+      syncVoiceSocketConfig();
+      render();
+      voiceSocket.speakLocal(text, allowCloud);
+      return;
+    }
+
+    const voiceCaps = voice.getCapabilities();
     const useLocalWorkerTts = productExperience && state.localSpeechReady && isArabic;
     const useCloud = !useLocalWorkerTts && productExperience && allowCloud && state.cloudSpeechConsent &&
       state.capabilities?.cloudSpeechAvailable && isArabic;
@@ -499,34 +630,7 @@ export function mountApp(root, deps = {}) {
 
     const finishSpeaking = () => {
       if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-      bargeIn.stop();
-      voiceSocket.setRobotSpeaking(false);
-      activeTtsOp = null;
-      if (state.voiceExamStep === 'greeting') state.voiceExamStep = null;
-
-      // Drain any deferred exam-stage cue queued while user or higher-priority speech was active.
-      const queued = coordinator.consumeQueuedCue();
-      if (queued && state.voiceAssistantActive && !state.voiceAssistantMuted) {
-        state.voiceLastGuidance = queued.text;
-        state.voiceExamStep = queued.key;
-        speakVoiceAssistant(queued.text, {
-          resumeAfter: true,
-          allowCloud: productExperience && queued.key !== 'offline',
-          priority: queued.priority,
-          cacheable: true,
-        });
-        return;
-      }
-
-      const pending = voiceConfirm.getPending(serverNowMs());
-      state.voicePendingConfirmation = pending;
-      const nextSt = state.voiceAssistantMuted ? 'muted' : pending ? 'confirming' : 'ready';
-      coordinator.setState(nextSt);
-      state.voiceAssistantStatus = nextSt;
-      render();
-      if (resumeAfter && state.voiceAssistantActive && !state.voiceAssistantMuted) {
-        scheduleVoiceAutoResume(opEpoch, modeSeq);
-      }
+      finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter);
     };
 
     const callbacks = {
@@ -562,34 +666,31 @@ export function mountApp(root, deps = {}) {
         text,
         {
           ...callbacks,
-          onFallback: (remaining) => {
+          onFallback: (remaining, reason) => {
             if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
             if (allowCloud && state.cloudSpeechConsent && state.capabilities?.cloudSpeechAvailable) {
               void cloudSpeech.speak(remaining, {
                 ...callbacks,
-                onFallback: (rem2) => {
+                onFallback: (rem2, r2) => {
                   if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-                  voice.speak(rem2, callbacks, detectSpokenLang(rem2));
+                  handleSafeTtsFallback(rem2, callbacks, r2, voiceCaps);
                 },
               }, { cacheable });
             } else {
-              voice.speak(remaining, callbacks, detectSpokenLang(remaining));
+              handleSafeTtsFallback(remaining, callbacks, reason, voiceCaps);
             }
           },
         },
-        { cacheable, maxChunkChars: 650 },
+        { cacheable, maxChunkChars: 95 },
       );
     } else if (useCloud) {
       void cloudSpeech.speak(
         text,
         {
           ...callbacks,
-          onFallback: (remaining) => {
+          onFallback: (remaining, reason) => {
             if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-            if (!voiceCaps.hasFemaleArabicVoice) {
-              state.voiceAssistantError = 'تعذر تشغيل الصوت العربي الأنثوي السحابي مؤقتًا؛ تم استخدام صوت المتصفح الاحتياطي.';
-            }
-            voice.speak(remaining, callbacks, detectSpokenLang(remaining));
+            handleSafeTtsFallback(remaining, callbacks, reason, voiceCaps);
           },
         },
         { cacheable },
@@ -893,7 +994,7 @@ export function mountApp(root, deps = {}) {
 
     // 3. Conversational health assistant over independent channel='voice'
     if (productExperience && /^(?:من أنت|من انت|ما اسمك|ما إسمك|ايش اسمك|إيش اسمك|اسمك|ما هو اسمك)[؟?!.\s]*$/u.test(trimmed)) {
-      speakVoiceAssistant('أنا ميدي كير إيه آي، مساعدك الصحي التعليمي. أساعدك في الفحص التجريبي والتوعية الصحية.', { resumeAfter: true, allowCloud: true });
+      speakVoiceAssistant('أنا ميدي كير، مساعدك الصحي التعليمي. أساعدك في التوعية الصحية والفحص التجريبي.', { resumeAfter: true, allowCloud: true, cacheable: true });
       return;
     }
     if (!sess && !productExperience) {
@@ -907,6 +1008,19 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantStatus = 'ready';
       render();
       if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
+      return;
+    }
+
+    // When authenticated WSS /ws/voice is active in product mode, send directly over WSS
+    // so AI reply + sentence-pipelined SILMA TTS WAV chunks stream back without HTTP round-trips.
+    if (productExperience && voiceSocket.isConnected()) {
+      const ctxSession = voiceContextSession();
+      state.voiceAssistantError = null;
+      state.voiceAssistantStatus = 'processing';
+      coordinator.setState('thinking');
+      syncVoiceSocketConfig();
+      render();
+      voiceSocket.sendUtteranceText(trimmed, ctxSession?.id ?? null);
       return;
     }
 
@@ -988,8 +1102,343 @@ export function mountApp(root, deps = {}) {
     }
   }
 
+  async function connectVoiceSocketAndMic(opEpoch) {
+    if (destroyed || opEpoch !== authEpoch || !state.auth) return false;
+    if (!voiceSocket.isConnected()) {
+      const readyMsg = await voiceSocket.connect({
+        onReady: (info) => {
+          if (destroyed || opEpoch !== authEpoch) return;
+          state.localSpeechReady = Boolean(info?.localSpeechAvailable && info?.ttsEngine && info.ttsEngine !== 'disabled' && info.ttsEngine !== 'browser-fallback');
+          refreshSpeechDiagnostics({
+            wssConnected: true,
+            sttEngine: info?.sttEngine ?? 'unknown',
+            ttsEngine: info?.ttsEngine ?? 'unknown',
+            vadEngine: info?.vadEngine ?? 'unknown',
+            device: info?.device ?? 'none',
+          });
+          syncVoiceSocketConfig();
+          render();
+        },
+        onReconnected: (info) => {
+          if (destroyed || opEpoch !== authEpoch) return;
+          state.localSpeechReady = Boolean(info?.localSpeechAvailable && info?.ttsEngine && info.ttsEngine !== 'disabled' && info.ttsEngine !== 'browser-fallback');
+          refreshSpeechDiagnostics({ wssConnected: true });
+          syncVoiceSocketConfig();
+          if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+            void voiceSocket.startMicCapture().then(() => {
+              refreshSpeechDiagnostics();
+              if (state.voiceAssistantStatus !== 'speaking' && state.voiceAssistantStatus !== 'processing') {
+                state.voiceAssistantStatus = 'listening';
+                coordinator.setState('listening');
+              }
+              render();
+            });
+          }
+        },
+        onState: (nextSt) => {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          if (nextSt === 'transcribing') {
+            state.voiceAssistantStatus = 'transcribing';
+            coordinator.setState('transcribing');
+            render();
+          } else if (nextSt === 'thinking') {
+            state.voiceAssistantStatus = 'processing';
+            coordinator.setState('thinking');
+            render();
+          } else if (nextSt === 'listening' && state.voiceAssistantStatus !== 'speaking') {
+            state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'listening';
+            coordinator.setState(state.voiceAssistantStatus);
+            render();
+          }
+        },
+        onUserSpeechStart: () => {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted) return;
+          coordinator.noteUserActivity(serverNowMs());
+          state.voiceAssistantStatus = 'user_speaking';
+          coordinator.setState('user_speaking');
+          render();
+        },
+        onBargeIn: () => {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          // Immediate local acoustic stop (< 5 ms) and stale audio invalidation.
+          localSpeech.stop();
+          cloudSpeech.stop();
+          voice.stopSpeaking();
+          voiceSocket.setRobotSpeaking(false);
+          activeWsTurnId = null;
+          wsStreamToken = null;
+          activeTtsOp = null;
+          voiceModeSeq += 1;
+          state.voiceAssistantStatus = 'user_speaking';
+          state.voiceCaption = 'أستمع إليك...';
+          coordinator.setState('user_speaking');
+          render();
+        },
+        onTranscript: (text) => {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted) return;
+          const cleaned = String(text ?? '').trim();
+          if (!cleaned) return;
+          coordinator.noteUserActivity(serverNowMs());
+          state.voiceInterimTranscript = '';
+          void handleVoiceAssistantTranscript(cleaned, opEpoch, voiceModeSeq);
+        },
+        onReply: (msg) => {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          if (msg.examSnapshot && msg.examSnapshot.hasAnyAcceptedMeasurement) {
+            state.lastCompletedSnapshot = msg.examSnapshot;
+          }
+          state.voiceCaption = msg.spokenReply || msg.reply || state.voiceCaption;
+          state.voiceAssistantStatus = 'speaking';
+          coordinator.setState('speaking', msg.isEmergency ? SPEECH_PRIORITY.EMERGENCY : SPEECH_PRIORITY.USER_REPLY);
+          render();
+        },
+        onAudioStart: (msg) => {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted) {
+            voiceSocket.cancel();
+            return;
+          }
+          activeWsTurnId = msg.turnId;
+          const myTurn = msg.turnId;
+          const mySeq = voiceModeSeq;
+          refreshSpeechDiagnostics({ ttsEngine: msg.provider ?? state.speechDiagnostics.ttsEngine, lastFallbackReason: null });
+          wsStreamToken = localSpeech.beginStream({
+            onStart: () => {
+              if (destroyed || opEpoch !== authEpoch || activeWsTurnId !== myTurn) return;
+              voiceSocket.setRobotSpeaking(true);
+              state.voiceAssistantStatus = 'speaking';
+              coordinator.setState('speaking', SPEECH_PRIORITY.USER_REPLY);
+              render();
+            },
+            onEnd: () => {
+              if (destroyed || opEpoch !== authEpoch) return;
+              if (activeWsTurnId === myTurn) activeWsTurnId = null;
+              wsStreamToken = null;
+              finishVoiceSpeakingCycle(opEpoch, mySeq, true);
+            },
+            onError: (err) => {
+              if (destroyed || opEpoch !== authEpoch) return;
+              if (activeWsTurnId === myTurn) activeWsTurnId = null;
+              wsStreamToken = null;
+              voiceSocket.setRobotSpeaking(false);
+              if (err?.message === 'audio_context_suspended') {
+                state.voiceNeedsGesture = true;
+                state.voiceAssistantError = 'اضغط «ابدأ المحادثة» للسماح بتشغيل الصوت في المتصفح.';
+              }
+              finishVoiceSpeakingCycle(opEpoch, mySeq, true);
+            },
+          });
+        },
+        onAudioChunk: (buf, turnId) => {
+          if (destroyed || opEpoch !== authEpoch || turnId !== activeWsTurnId || wsStreamToken === null) return;
+          localSpeech.enqueueWavBuffer(buf, wsStreamToken);
+        },
+        onAudioEnd: (msg) => {
+          if (destroyed || opEpoch !== authEpoch || msg.turnId !== activeWsTurnId || wsStreamToken === null) return;
+          localSpeech.endStream(wsStreamToken);
+        },
+        onAudioStop: () => {
+          localSpeech.stop();
+          cloudSpeech.stop();
+          voiceSocket.setRobotSpeaking(false);
+          activeWsTurnId = null;
+          wsStreamToken = null;
+        },
+        onTtsFallback: (text, lang, turnId, reason) => {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          const voiceCaps = voice.getCapabilities();
+          const mySeq = voiceModeSeq;
+          handleSafeTtsFallback(
+            text,
+            {
+              onStart: () => { state.voiceAssistantStatus = 'speaking'; render(); },
+              onEnd: () => finishVoiceSpeakingCycle(opEpoch, mySeq, true),
+              onError: () => finishVoiceSpeakingCycle(opEpoch, mySeq, true),
+            },
+            reason,
+            voiceCaps,
+          );
+        },
+        onError: (msg) => {
+          if (destroyed || opEpoch !== authEpoch) return;
+          if (msg?.code === 'external_ai_consent_required') {
+            state.voiceConsentModalOpen = true;
+            state.voiceAssistantStatus = 'ready';
+            render();
+            return;
+          }
+          if (msg?.message) state.voiceAssistantError = msg.message;
+          if (state.voiceAssistantActive && !state.voiceAssistantMuted) {
+            state.voiceAssistantStatus = voiceSocket.isMicActive?.() ? 'listening' : 'ready';
+            coordinator.setState(state.voiceAssistantStatus);
+          }
+          render();
+        },
+        onMicEnded: () => {
+          if (destroyed || opEpoch !== authEpoch || state.voiceUserStopped) return;
+          state.voiceNeedsGesture = true;
+          state.voiceAssistantActive = false;
+          state.voiceAssistantError = 'تم إيقاف إذن الميكروفون. اضغط «ابدأ المحادثة» لإعادة التفعيل.';
+          stopVoiceAssistantActivity('inactive');
+          render();
+        },
+        onClose: () => {
+          if (destroyed || opEpoch !== authEpoch) return;
+          refreshSpeechDiagnostics({ wssConnected: false });
+          render();
+        },
+      });
+      if (!readyMsg) return false;
+    }
+
+    const micOk = await voiceSocket.startMicCapture();
+    refreshSpeechDiagnostics();
+    return micOk;
+  }
+
+  async function autoInitializeVoiceExperience(opEpoch = authEpoch, { fromUserGesture = false, skipConsentPrompt = false } = {}) {
+    if (
+      !productExperience ||
+      destroyed ||
+      opEpoch !== authEpoch ||
+      !state.auth ||
+      state.mobileTab !== 'voice' ||
+      state.voiceAssistantActive ||
+      state.voiceUserStopped ||
+      state.voiceAssistantMuted ||
+      voiceInitInFlight
+    ) {
+      return;
+    }
+    voiceInitInFlight = true;
+    try {
+      // 1. Always probe local speech worker readiness BEFORE speaking so greetings use SILMA TTS cleanly.
+      if (state.capabilities?.localSpeechConfigured) {
+        try {
+          const st = await api.getSpeechStatus();
+          if (destroyed || opEpoch !== authEpoch) return;
+          state.localSpeechReady = Boolean(st?.localWorkerReady && st?.ttsEngine && st.ttsEngine !== 'disabled');
+          refreshSpeechDiagnostics({
+            sttEngine: st?.sttEngine ?? 'browser-fallback',
+            ttsEngine: st?.ttsEngine ?? 'browser-fallback',
+            vadEngine: st?.vadEngine ?? 'client-fallback',
+            device: st?.device ?? 'none',
+          });
+        } catch {
+          state.localSpeechReady = false;
+        }
+      }
+
+      // 2. If Groq requires consent and this was an explicit activation gesture, show clean one-time sheet.
+      if (
+        fromUserGesture &&
+        !skipConsentPrompt &&
+        Boolean(state.capabilities?.aiExternalConsentRequired) &&
+        !state.voiceExternalAiConsent &&
+        readSessionFlag('medicare_voice_consent_prompted') !== '1'
+      ) {
+        writeSessionFlag('medicare_voice_consent_prompted', '1');
+        state.voiceConsentModalOpen = true;
+        render();
+        return;
+      }
+
+      // 3. Check AudioContext readiness (if browser blocks autoplay without user gesture, ask once).
+      const audioOk = await localSpeech.prepare();
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (state.cloudSpeechConsent && state.capabilities?.cloudSpeechAvailable) {
+        void cloudSpeech.prepare();
+      }
+      if (!audioOk && !fromUserGesture && state.localSpeechReady) {
+        state.voiceNeedsGesture = true;
+        state.voiceAssistantStatus = 'ready';
+        render();
+        return;
+      }
+
+      // 4. Connect authenticated WSS /ws/voice + continuous AEC microphone capture when local worker is ready.
+      let wsMicActive = false;
+      if (state.localSpeechReady) {
+        // Avoid triggering a surprise permission prompt on page load if permission was explicitly denied.
+        let micPermState = 'prompt';
+        try {
+          if (typeof navigator !== 'undefined' && navigator.permissions?.query) {
+            const p = await navigator.permissions.query({ name: 'microphone' });
+            micPermState = p?.state ?? 'prompt';
+          }
+        } catch {}
+
+        if (micPermState === 'denied') {
+          state.voiceNeedsGesture = true;
+          state.voiceAssistantError = 'تم رفض إذن الميكروفون في المتصفح. يرجى السماح للميكروفون من إعدادات الموقع.';
+          render();
+          return;
+        }
+        if (micPermState === 'prompt' && !fromUserGesture) {
+          // Browser requires user gesture to show microphone permission prompt cleanly.
+          state.voiceNeedsGesture = true;
+          state.voiceAssistantStatus = 'ready';
+          render();
+          return;
+        }
+
+        wsMicActive = await connectVoiceSocketAndMic(opEpoch);
+        if (destroyed || opEpoch !== authEpoch) return;
+        if (!wsMicActive) {
+          if (!fromUserGesture) {
+            state.voiceNeedsGesture = true;
+            state.voiceAssistantStatus = 'ready';
+            render();
+            return;
+          }
+          state.voiceNeedsGesture = true;
+          state.voiceAssistantError = 'تعذر الوصول إلى الميكروفون. يرجى التحقق من إذن الميكروفون ثم المحاولة مجددًا.';
+          render();
+          return;
+        }
+      }
+
+      // 5. Activate continuous hands-free voice experience!
+      cancelListeningOps(false);
+      stopTtsOps();
+      state.voiceConsentModalOpen = false;
+      state.voiceNeedsGesture = false;
+      state.voiceUserStopped = false;
+      state.voiceAssistantActive = true;
+      state.voiceAssistantMuted = false;
+      state.voiceAssistantError = null;
+      state.voiceAssistantStatus = wsMicActive ? 'listening' : 'ready';
+      coordinator.setState(state.voiceAssistantStatus);
+      refreshSpeechDiagnostics();
+      render();
+
+      // 6. Auto-greet ONCE per authenticated session (independent of ESP32 connection state!).
+      const greetKey = 'medicare_voice_session_greeted';
+      if (readSessionFlag(greetKey) !== '1') {
+        writeSessionFlag(greetKey, '1');
+        state.voiceExamStep = 'greeting';
+        speakVoiceAssistant('مرحبًا، أنا ميدي كير، مساعدك الصحي. كيف يمكنني مساعدتك اليوم؟', {
+          resumeAfter: true,
+          allowCloud: true,
+          priority: SPEECH_PRIORITY.GREETING,
+          cacheable: true,
+        });
+        return;
+      }
+
+      // Already greeted earlier in this session: resume continuous listening directly.
+      if (activeSession()) maybeTriggerExamGuidance();
+      if (!wsMicActive && state.voiceAssistantStatus !== 'speaking') {
+        startVoiceAssistantListening();
+      }
+    } finally {
+      voiceInitInFlight = false;
+    }
+  }
+
   function handleActivateVoiceAssistant(skipConsentPrompt = false) {
     if (state.voiceAssistantActive) {
+      state.voiceUserStopped = true;
+      state.voiceNeedsGesture = false;
       state.voiceAssistantActive = false;
       state.voiceAssistantMuted = false;
       state.voicePendingConfirmation = null;
@@ -1000,28 +1449,14 @@ export function mountApp(root, deps = {}) {
       return;
     }
 
-    // In product mode with external AI consent required (Groq), offer a clean one-time consent sheet
-    // on first activation instead of cluttering the main robot screen with checkboxes.
-    const needsConsentSheet =
-      productExperience &&
-      !skipConsentPrompt &&
-      Boolean(state.capabilities?.aiExternalConsentRequired) &&
-      !state.voiceExternalAiConsent &&
-      readSessionFlag('medicare_voice_consent_prompted') !== '1';
-    if (needsConsentSheet) {
-      writeSessionFlag('medicare_voice_consent_prompted', '1');
-      state.voiceConsentModalOpen = true;
-      render();
+    if (productExperience) {
+      state.voiceUserStopped = false;
+      state.voiceAssistantMuted = false;
+      void autoInitializeVoiceExperience(authEpoch, { fromUserGesture: true, skipConsentPrompt });
       return;
     }
 
-    state.voiceConsentModalOpen = false;
-    // Unlock Web Audio in the explicit activation gesture for both local worker TTS and optional Groq TTS.
-    if (productExperience) {
-      void localSpeech.prepare();
-      if (state.cloudSpeechConsent && state.capabilities?.cloudSpeechAvailable) void cloudSpeech.prepare();
-    }
-    // Stop Text Chat STT/TTS before activating independent Voice Assistant.
+    // Legacy / Management view manual activation preserved unchanged.
     cancelListeningOps(false);
     stopTtsOps();
     state.voiceAssistantActive = true;
@@ -1031,28 +1466,9 @@ export function mountApp(root, deps = {}) {
     coordinator.setState('ready');
     render();
 
-    // Probe local speech worker availability & connect WSS /ws/voice if configured.
-    if (productExperience && state.capabilities?.localSpeechConfigured) {
-      void api.getSpeechStatus().then((st) => {
-        if (!destroyed) state.localSpeechReady = Boolean(st?.localWorkerReady && st?.ttsEngine && st.ttsEngine !== 'disabled');
-      }).catch(() => {});
-    }
-
-    // Greet once per detected connection lifecycle; otherwise start listening directly.
     const greeted = maybeGreetConnectedDevice();
     if (!greeted) {
-      if (productExperience && !activeSession()) {
-        state.voiceExamStep = 'greeting';
-        speakVoiceAssistant('مرحبًا، أنا ميدي كير. تفضل بالسؤال عن صحتك، أو اطلب بدء الفحص.', {
-          resumeAfter: true,
-          allowCloud: true,
-          priority: SPEECH_PRIORITY.GREETING,
-          cacheable: true,
-        });
-        return;
-      }
-      if (productExperience && activeSession()) maybeTriggerExamGuidance();
-      if (state.voiceAssistantStatus !== 'speaking') startVoiceAssistantListening();
+      startVoiceAssistantListening();
     }
   }
 
@@ -1303,7 +1719,19 @@ export function mountApp(root, deps = {}) {
     state.voiceExternalAiConsent = false;
     state.cloudSpeechConsent = false;
     state.voiceConsentModalOpen = false;
+    state.voiceUserStopped = false;
+    state.voiceNeedsGesture = false;
     state.localSpeechReady = false;
+    state.speechDiagnostics = {
+      wssConnected: false,
+      micActive: false,
+      sttEngine: 'browser-fallback',
+      ttsEngine: 'browser-fallback',
+      vadEngine: 'client-fallback',
+      device: 'none',
+      lastFallbackReason: null,
+    };
+    writeSessionFlag('medicare_voice_session_greeted', null);
     state.voiceExamStep = null;
     state.lastCompletedSnapshot = null;
     cloudSpeech.dispose();
@@ -1381,6 +1809,9 @@ export function mountApp(root, deps = {}) {
       await loadDeviceContext(nextDeviceId, opEpoch);
       if (destroyed || opEpoch !== authEpoch) return;
       startRealtimeIfNeeded();
+      if (productExperience && state.mobileTab === 'voice' && !state.voiceAssistantActive && !state.voiceUserStopped && !state.voiceAssistantMuted) {
+        void autoInitializeVoiceExperience(opEpoch, { fromUserGesture: false });
+      }
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
@@ -1405,6 +1836,10 @@ export function mountApp(root, deps = {}) {
       return;
     }
     const opEpoch = ++authEpoch;
+    // Unlock Web Audio right inside the explicit login click gesture so the robot can greet automatically on open.
+    if (productExperience) {
+      void localSpeech.prepare();
+    }
     state.isLoggingIn = true;
     state.loginError = null;
     state.loginUsername = trimmedUser;
@@ -2609,20 +3044,26 @@ export function mountApp(root, deps = {}) {
     `;
     setHtmlIfChanged(root.querySelector('#slot-voice-assistant-header'), headerHtml);
 
-    const isListening = state.voiceAssistantStatus === 'listening';
+    const isListening = state.voiceAssistantStatus === 'listening' || state.voiceAssistantStatus === 'user_speaking';
     const isSpeaking = state.voiceAssistantStatus === 'speaking';
-    const isProcessing = state.voiceAssistantStatus === 'processing';
+    const isProcessing = state.voiceAssistantStatus === 'processing' || state.voiceAssistantStatus === 'transcribing';
+    const activateLabel = productExperience
+      ? (state.voiceAssistantActive ? 'إيقاف' : 'ابدأ المحادثة')
+      : (state.voiceAssistantActive ? 'إيقاف المساعد الصوتي' : 'تفعيل المساعد الصوتي');
+    const activateBtnCls = productExperience
+      ? (state.voiceAssistantActive ? 'btn-subtle' : 'btn-primary')
+      : (state.voiceAssistantActive ? 'btn-outline-danger' : 'btn-primary');
     const controlsHtml = `
       <div class="chat-form-actions">
-        <button type="button" class="btn ${state.voiceAssistantActive ? 'btn-outline-danger' : 'btn-primary'}" id="voice-activate-btn" data-action="voice-toggle-active">
-          ${state.voiceAssistantActive ? 'إيقاف المساعد الصوتي' : 'تفعيل المساعد الصوتي'}
+        <button type="button" class="btn ${activateBtnCls}" id="voice-activate-btn" data-action="voice-toggle-active">
+          ${activateLabel}
         </button>
         <button type="button" class="btn ${isListening ? 'btn-danger' : 'btn-secondary'}" id="voice-mic-btn" data-action="voice-mic-toggle" ${
           !state.voiceAssistantActive || isProcessing || !voiceCaps.sttSupported ? 'disabled' : ''
         }>
           ${isListening ? 'إيقاف الاستماع' : 'تحدث الآن'}
         </button>
-        <button type="button" class="btn btn-secondary" id="voice-mute-btn" data-action="voice-toggle-mute" ${
+        <button type="button" class="btn ${productExperience ? 'btn-subtle' : 'btn-secondary'}" id="voice-mute-btn" data-action="voice-toggle-mute" ${
           !state.voiceAssistantActive ? 'disabled' : ''
         }>
           ${state.voiceAssistantMuted ? 'إلغاء الكتم' : 'كتم الصوت'}
@@ -3088,15 +3529,31 @@ export function mountApp(root, deps = {}) {
     avatarScene?.setSpeechLevelSource(() => localSpeech.level() ?? cloudSpeech.level() ?? voice.getSpeechLevel?.() ?? 0);
     avatarScene?.setVisible(visible);
     setHtmlIfChanged(root.querySelector('#product-device-state'), `<span class="product-status ${online?'on':''}"><i></i>${online?'الجهاز متصل':'الجهاز غير متصل'}</span>`);
-    const statuses = {inactive:'جاهز للتفعيل',ready:'جاهز',listening:'أستمع إليك',user_speaking:'أستمع إليك',transcribing:'جارٍ الفهم',processing:'أفكر',thinking:'أفكر',speaking:'أتحدث إليك',confirming:'بانتظار التأكيد',muted:'مكتوم'};
-    setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="product-status"><i></i>${statuses[state.voiceAssistantStatus] ?? 'جاهز'}</span>`);
+    const statuses = {inactive: state.voiceUserStopped ? 'متوقف' : 'جاهز للبدء', ready:'جاهز', listening:'أستمع إليك', user_speaking:'أستمع إليك', transcribing:'جارٍ الفهم', processing:'أفكر', thinking:'أفكر', speaking:'أتحدث إليك', confirming:'بانتظار التأكيد', muted:'مكتوم'};
+    setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="product-status ${state.voiceAssistantActive && !state.voiceAssistantMuted ? 'on' : ''}"><i></i>${statuses[state.voiceAssistantStatus] ?? 'جاهز'}</span>`);
     const caption = root.querySelector('#product-spoken-caption');
     const captionToggle = root.querySelector('#product-caption-toggle');
     if (captionToggle) captionToggle.setAttribute('aria-pressed', String(state.showVoiceCaptions));
     if (caption) {
       caption.hidden = !state.showVoiceCaptions;
-      const message = state.voiceCaption || (online ? 'مرحبًا، أنا مساعدك الصحي. اضغط تفعيل الصوت للتحدث معي.' : 'مرحبًا، أنا مساعدك الصحي. وصّل جهاز الفحص للبدء.');
+      const defaultMsg = state.voiceNeedsGesture
+        ? 'مرحبًا، أنا ميدي كير. اضغط «ابدأ المحادثة» لمرة واحدة للسماح بالميكروفون والبدء التلقائي.'
+        : state.voiceUserStopped
+          ? 'المحادثة الصوتية متوقفة. اضغط «ابدأ المحادثة» متى شئت.'
+          : 'مرحبًا، أنا ميدي كير. تحدث معي مباشرة في أي وقت.';
+      const message = state.voiceCaption || defaultMsg;
       if (caption.textContent !== message) caption.textContent = message;
+    }
+    const diagEl = root.querySelector('#product-speech-diagnostics');
+    if (diagEl) {
+      const d = state.speechDiagnostics;
+      setHtmlIfChanged(diagEl, `
+        <strong>محرك الصوت الفعلي (تشخيص آمن)</strong>
+        <div>WSS: <code>${d.wssConnected ? 'connected' : 'inactive'}</code> • Mic: <code>${d.micActive ? 'active' : 'off'}</code> • Device: <code>${escapeHtml(d.device)}</code></div>
+        <div>STT: <code>${escapeHtml(d.sttEngine)}</code></div>
+        <div>TTS: <code>${escapeHtml(d.ttsEngine)}</code></div>
+        ${d.lastFallbackReason ? `<div>Fallback: <code>${escapeHtml(d.lastFallbackReason)}</code></div>` : ''}
+      `);
     }
     const consentSheet = root.querySelector('#product-consent-sheet');
     if (consentSheet) consentSheet.hidden = !state.voiceConsentModalOpen;
@@ -3129,7 +3586,7 @@ export function mountApp(root, deps = {}) {
             <div class="panel-slot" id="panel-slot-chat">${buildChatShellHtml()}</div>
           </div>
           <div class="col-secondary">
-            <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro"><h2>الإعدادات والخصوصية</h2><div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}<p class="muted-text">المحادثات الصوتية مع الروبوت مؤقتة ولا تُحفظ في قاعدة البيانات.</p></div><a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a></div>` : ''}${buildDevicesShellHtml(canManage)}</div>
+            <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro"><h2>الإعدادات والخصوصية</h2><div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}<p class="muted-text">المحادثات الصوتية مع الروبوت مؤقتة ولا تُحفظ في قاعدة البيانات.</p><div id="product-speech-diagnostics" class="product-speech-diag"></div></div><a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a></div>` : ''}${buildDevicesShellHtml(canManage)}</div>
             <div class="panel-slot" id="panel-slot-history"><div id="slot-history"></div></div>
           </div>
         </main>
@@ -3213,6 +3670,9 @@ export function mountApp(root, deps = {}) {
           }
           state.mobileTab = nextTab;
           render();
+          if (productExperience && nextTab === 'voice' && !state.voiceUserStopped && !state.voiceAssistantMuted) {
+            void autoInitializeVoiceExperience(authEpoch, { fromUserGesture: true });
+          }
         }
         break;
       }
@@ -3223,11 +3683,14 @@ export function mountApp(root, deps = {}) {
         state.voiceExternalAiConsent = true;
         if (state.capabilities?.cloudSpeechAvailable) state.cloudSpeechConsent = true;
         state.voiceConsentModalOpen = false;
-        handleActivateVoiceAssistant(true);
+        syncVoiceSocketConfig();
+        if (!state.voiceAssistantActive) handleActivateVoiceAssistant(true);
+        else render();
         break;
       case 'dismiss-voice-consent':
         state.voiceConsentModalOpen = false;
-        handleActivateVoiceAssistant(true);
+        if (!state.voiceAssistantActive) handleActivateVoiceAssistant(true);
+        else render();
         break;
       case 'toggle-captions':
         state.showVoiceCaptions = !state.showVoiceCaptions;
@@ -3239,7 +3702,8 @@ export function mountApp(root, deps = {}) {
           render();
         } else if (state.voiceAssistantActive) {
           state.voiceAssistantMuted = false;
-          startVoiceAssistantListening();
+          voiceSocket.setMuted(false);
+          if (!voiceSocket.isMicActive?.()) startVoiceAssistantListening();
         }
         break;
       case 'voice-toggle-mute':
@@ -3248,7 +3712,9 @@ export function mountApp(root, deps = {}) {
           if (state.voiceAssistantMuted) {
             stopVoiceAssistantActivity('muted');
           } else {
-            state.voiceAssistantStatus = 'ready';
+            voiceSocket.setMuted(false);
+            state.voiceAssistantStatus = voiceSocket.isMicActive?.() ? 'listening' : 'ready';
+            coordinator.setState(state.voiceAssistantStatus);
             if (productExperience) scheduleVoiceAutoResume(authEpoch, voiceModeSeq);
           }
           render();
@@ -3405,6 +3871,7 @@ export function mountApp(root, deps = {}) {
         if (state.voiceAssistantActive) { stopVoiceAssistantActivity('ready'); scheduleVoiceAutoResume(authEpoch, voiceModeSeq); }
         cloudSpeech.dispose();
       }
+      syncVoiceSocketConfig();
       render();
     } else if (event.target.id === 'auto-speak-toggle') {
       state.autoSpeakReplies = Boolean(event.target.checked);
@@ -3419,6 +3886,7 @@ export function mountApp(root, deps = {}) {
         ephemeralVoiceHistory = [];
         if (state.voiceAssistantActive) { stopVoiceAssistantActivity('ready'); scheduleVoiceAutoResume(authEpoch, voiceModeSeq); }
       }
+      syncVoiceSocketConfig();
       if (event.target.checked) {
         state.chatError = null;
         state.voiceAssistantError = null;
@@ -3441,6 +3909,17 @@ export function mountApp(root, deps = {}) {
         } else stopVoiceAssistantActivity(state.voiceAssistantMuted ? 'muted' : 'ready');
       }
       render();
+    } else if (
+      typeof document !== 'undefined' &&
+      !document.hidden &&
+      productExperience &&
+      state.auth &&
+      state.mobileTab === 'voice' &&
+      !state.voiceAssistantActive &&
+      !state.voiceUserStopped &&
+      !state.voiceAssistantMuted
+    ) {
+      void autoInitializeVoiceExperience(authEpoch, { fromUserGesture: false });
     }
   }
 

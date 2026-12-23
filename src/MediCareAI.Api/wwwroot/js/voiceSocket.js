@@ -4,15 +4,22 @@
  *
  * - Captures continuous 16kHz mono PCM with browser AEC/NS and keeps a 700ms circular
  *   pre-roll ring buffer in RAM so speech onset is preserved on desktop AND mobile.
- * - Uses adaptive ambient-noise VAD to detect speech onset (barge-in during robot playback)
- *   and endpointing (550ms silence) without uploading raw audio when idle.
+ * - Uses playback-aware adaptive VAD with sustained barge-in onset (180ms), startup
+ *   grace (240ms), and post-playback echo tail guard (380ms) to prevent false self-echo
+ *   interruptions while interrupting genuine user speech promptly.
+ * - Streams every incoming server WAV segment immediately via onAudioChunk for gapless
+ *   early playback without waiting for full-utterance completion.
  * - Never writes audio to disk or localStorage; releases mic immediately on stop/mute/logout.
  */
 
 const TARGET_SAMPLE_RATE = 16000;
 const PRE_ROLL_MS = 700;
-const ENDPOINT_SILENCE_MS = 600;
+const ENDPOINT_SILENCE_MS = 580;
 const MAX_UTTERANCE_MS = 22000;
+const PLAYBACK_GRACE_MS = 240;
+const POST_PLAYBACK_TAIL_MS = 380;
+const BARGE_IN_SUSTAIN_MS = 180;
+const MAX_RECONNECT_ATTEMPTS = 5;
 
 function downsampleTo16kInt16(floatSamples, inputRate) {
   if (!floatSamples || floatSamples.length === 0) return new Int16Array(0);
@@ -46,9 +53,15 @@ export function createVoiceSocketClient(host = globalThis) {
   let micContext = null;
   let processor = null;
   let connected = false;
+  let intentionallyDisconnected = false;
+  let reconnectTimer = null;
+  let reconnectAttempts = 0;
+  let lastConfig = null;
   let serverReadyInfo = null;
   let activeCallbacks = null;
   let robotSpeaking = false;
+  let robotSpeakingSince = 0;
+  let robotEndedAt = 0;
   let muted = false;
   let generation = 0;
 
@@ -59,9 +72,13 @@ export function createVoiceSocketClient(host = globalThis) {
   let userSpeaking = false;
   let speechStartedAt = 0;
   let lastVoiceAt = 0;
+  let bargeInCandidateSince = 0;
   let noiseFloor = 0.012;
   let activeAudioTurnId = null;
-  let pendingAudioBuffers = [];
+
+  function nowMs() {
+    return host.performance?.now?.() ?? Date.now();
+  }
 
   function buildWsUrl() {
     const loc = host.location;
@@ -91,8 +108,16 @@ export function createVoiceSocketClient(host = globalThis) {
     }
   }
 
+  function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+      host.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
   function stopMicCapture() {
     userSpeaking = false;
+    bargeInCandidateSince = 0;
     preRollChunks = [];
     preRollSamples = 0;
     try { processor?.disconnect(); } catch {}
@@ -108,6 +133,9 @@ export function createVoiceSocketClient(host = globalThis) {
   }
 
   async function startMicCapture() {
+    if (micStream && processor && micContext && micContext.state === 'running') {
+      return true;
+    }
     stopMicCapture();
     const AudioCtx = host.AudioContext ?? host.webkitAudioContext;
     if (!AudioCtx || !host.navigator?.mediaDevices?.getUserMedia) return false;
@@ -121,11 +149,19 @@ export function createVoiceSocketClient(host = globalThis) {
         },
         video: false,
       });
+      // Handle external permission revocation / mic disconnect immediately.
+      for (const track of micStream.getTracks()) {
+        track.onended = () => {
+          if (!intentionallyDisconnected) {
+            stopMicCapture();
+            activeCallbacks?.onMicEnded?.();
+          }
+        };
+      }
       micContext = new AudioCtx();
       await micContext.resume();
       const src = micContext.createMediaStreamSource(micStream);
       const inputRate = micContext.sampleRate || 48000;
-      // ScriptProcessorNode (4096 samples) is universally supported across desktop & mobile WebKit/Chromium without extra worker CSP URLs.
       const proc = micContext.createScriptProcessor(2048, 1, 1);
       const zeroGain = micContext.createGain();
       zeroGain.gain.value = 0;
@@ -140,36 +176,64 @@ export function createVoiceSocketClient(host = globalThis) {
         let sumSq = 0;
         for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
         const rms = Math.sqrt(sumSq / input.length);
-        const now = host.performance?.now?.() ?? Date.now();
+        const now = nowMs();
         const pcm16 = downsampleTo16kInt16(input, inputRate);
 
         if (!userSpeaking) {
           pushPreRoll(pcm16);
-          // Slowly adapt ambient floor only while silent and robot is not speaking.
-          if (!robotSpeaking && rms < 0.08) {
+
+          if (robotSpeaking) {
+            // Suppress initial playback acoustic spike while AEC converges.
+            if (now - robotSpeakingSince < PLAYBACK_GRACE_MS) {
+              bargeInCandidateSince = 0;
+              return;
+            }
+            const bargeThreshold = Math.max(0.052, noiseFloor * 3.8);
+            if (rms >= bargeThreshold) {
+              if (bargeInCandidateSince === 0) bargeInCandidateSince = now;
+              if (now - bargeInCandidateSince >= BARGE_IN_SUSTAIN_MS) {
+                // Genuine sustained user interruption during robot speech!
+                bargeInCandidateSince = 0;
+                userSpeaking = true;
+                speechStartedAt = now;
+                lastVoiceAt = now;
+                robotSpeaking = false;
+                robotEndedAt = 0;
+                sendJson({ type: 'barge_in' });
+                activeCallbacks?.onBargeIn?.();
+                activeCallbacks?.onUserSpeechStart?.();
+                for (const c of preRollChunks) sendBinary(c);
+                preRollChunks = [];
+                preRollSamples = 0;
+              }
+            } else {
+              bargeInCandidateSince = 0;
+            }
+            return;
+          }
+
+          // Ignore residual speaker room tail immediately after robot stops speaking.
+          if (robotEndedAt > 0 && now - robotEndedAt < POST_PLAYBACK_TAIL_MS) {
+            return;
+          }
+
+          // Slowly adapt ambient noise floor while quiet.
+          if (rms < 0.06) {
             noiseFloor = noiseFloor * 0.96 + rms * 0.04;
           }
-          // Higher barge-in threshold during robot playback to prevent self-echo triggers.
-          const onsetThreshold = robotSpeaking
-            ? Math.max(0.055, noiseFloor * 3.8)
-            : Math.max(0.022, noiseFloor * 2.5);
+          const onsetThreshold = Math.max(0.020, noiseFloor * 2.4);
           if (rms >= onsetThreshold) {
             userSpeaking = true;
             speechStartedAt = now;
             lastVoiceAt = now;
-            if (robotSpeaking) {
-              sendJson({ type: 'barge_in' });
-              activeCallbacks?.onBargeIn?.();
-            }
             activeCallbacks?.onUserSpeechStart?.();
-            // Flush 700ms pre-roll ring buffer so the beginning of the utterance is preserved!
             for (const c of preRollChunks) sendBinary(c);
             preRollChunks = [];
             preRollSamples = 0;
           }
         } else {
           sendBinary(pcm16);
-          const sustainThreshold = Math.max(0.016, noiseFloor * 1.9);
+          const sustainThreshold = Math.max(0.015, noiseFloor * 1.85);
           if (rms >= sustainThreshold) {
             lastVoiceAt = now;
           }
@@ -188,12 +252,22 @@ export function createVoiceSocketClient(host = globalThis) {
     }
   }
 
-  async function connect(callbacks) {
-    disconnect();
-    const myGen = ++generation;
-    activeCallbacks = callbacks;
+  function scheduleReconnect(myGen) {
+    if (intentionallyDisconnected || myGen !== generation || !activeCallbacks) return;
+    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) return;
+    reconnectAttempts += 1;
+    const delay = Math.min(8000, 1000 * Math.pow(2, reconnectAttempts - 1));
+    clearReconnectTimer();
+    reconnectTimer = host.setTimeout(() => {
+      reconnectTimer = null;
+      if (intentionallyDisconnected || myGen !== generation) return;
+      void openSocket(myGen, true);
+    }, delay);
+  }
+
+  function openSocket(myGen, isReconnect = false) {
     const WsCtor = host.WebSocket;
-    if (!WsCtor) return null;
+    if (!WsCtor) return Promise.resolve(null);
 
     return new Promise((resolve) => {
       let settled = false;
@@ -210,15 +284,17 @@ export function createVoiceSocketClient(host = globalThis) {
 
       const timeout = host.setTimeout(() => {
         if (myGen === generation && !settled) {
-          disconnect();
+          try { ws?.close(); } catch {}
           done(null);
         }
-      }, 4000);
+      }, 4500);
 
       ws.onmessage = (event) => {
         if (myGen !== generation) return;
         if (event.data instanceof ArrayBuffer) {
-          pendingAudioBuffers.push(event.data);
+          if (activeAudioTurnId !== null) {
+            activeCallbacks?.onAudioChunk?.(event.data, activeAudioTurnId);
+          }
           return;
         }
         let msg;
@@ -227,9 +303,12 @@ export function createVoiceSocketClient(host = globalThis) {
           case 'ready':
             host.clearTimeout(timeout);
             connected = true;
+            reconnectAttempts = 0;
             serverReadyInfo = msg;
+            if (lastConfig) sendJson({ type: 'config', ...lastConfig });
             done(msg);
-            activeCallbacks?.onReady?.(msg);
+            if (isReconnect) activeCallbacks?.onReconnected?.(msg);
+            else activeCallbacks?.onReady?.(msg);
             break;
           case 'state':
             activeCallbacks?.onState?.(msg.state, msg.turnId);
@@ -242,22 +321,21 @@ export function createVoiceSocketClient(host = globalThis) {
             break;
           case 'audio_start':
             activeAudioTurnId = msg.turnId;
-            pendingAudioBuffers = [];
+            activeCallbacks?.onAudioStart?.(msg);
             break;
           case 'audio_end':
-            if (msg.turnId === activeAudioTurnId && pendingAudioBuffers.length > 0) {
-              const bufs = pendingAudioBuffers;
-              pendingAudioBuffers = [];
-              activeCallbacks?.onAudioReady?.(bufs, msg.turnId);
+            if (msg.turnId === activeAudioTurnId) {
+              activeAudioTurnId = null;
+              activeCallbacks?.onAudioEnd?.(msg);
             }
             break;
           case 'audio_stop':
-            pendingAudioBuffers = [];
             activeAudioTurnId = null;
             activeCallbacks?.onAudioStop?.(msg.turnId);
             break;
           case 'tts_fallback':
-            activeCallbacks?.onTtsFallback?.(msg.text, msg.language, msg.turnId);
+            activeAudioTurnId = null;
+            activeCallbacks?.onTtsFallback?.(msg.text, msg.language, msg.turnId, msg.reason);
             break;
           case 'error':
             activeCallbacks?.onError?.(msg);
@@ -278,20 +356,33 @@ export function createVoiceSocketClient(host = globalThis) {
         if (myGen === generation) {
           const wasConnected = connected;
           connected = false;
-          stopMicCapture();
+          activeAudioTurnId = null;
           done(null);
           if (wasConnected) activeCallbacks?.onClose?.();
+          if (!intentionallyDisconnected) scheduleReconnect(myGen);
         }
       };
     });
   }
 
+  async function connect(callbacks) {
+    disconnect();
+    intentionallyDisconnected = false;
+    reconnectAttempts = 0;
+    const myGen = ++generation;
+    activeCallbacks = callbacks;
+    return openSocket(myGen, false);
+  }
+
   function disconnect() {
+    intentionallyDisconnected = true;
     generation += 1;
+    clearReconnectTimer();
     connected = false;
     robotSpeaking = false;
+    robotSpeakingSince = 0;
+    robotEndedAt = 0;
     serverReadyInfo = null;
-    pendingAudioBuffers = [];
     activeAudioTurnId = null;
     stopMicCapture();
     if (ws) {
@@ -306,16 +397,41 @@ export function createVoiceSocketClient(host = globalThis) {
     startMicCapture,
     stopMicCapture,
     isConnected: () => connected,
+    isMicActive: () => Boolean(micStream && processor),
     getServerInfo: () => serverReadyInfo,
-    updateConfig: (cfg) => sendJson({ type: 'config', ...cfg }),
+    getDiagnostics: () => ({
+      connected,
+      micActive: Boolean(micStream && processor),
+      sttEngine: serverReadyInfo?.sttEngine ?? 'none',
+      ttsEngine: serverReadyInfo?.ttsEngine ?? 'none',
+      vadEngine: serverReadyInfo?.vadEngine ?? 'none',
+      device: serverReadyInfo?.device ?? 'none',
+    }),
+    updateConfig: (cfg) => {
+      lastConfig = { ...(lastConfig ?? {}), ...cfg };
+      sendJson({ type: 'config', ...lastConfig });
+    },
     sendUtteranceText: (text, sessionId) => sendJson({ type: 'utterance_text', text, sessionId }),
     speakLocal: (text, allowGroq = true) => sendJson({ type: 'speak_local', text, allowGroq }),
     bargeIn: () => sendJson({ type: 'barge_in' }),
     cancel: () => sendJson({ type: 'cancel' }),
-    setRobotSpeaking: (v) => { robotSpeaking = Boolean(v); },
+    setRobotSpeaking: (v) => {
+      const next = Boolean(v);
+      if (next && !robotSpeaking) {
+        robotSpeakingSince = nowMs();
+        bargeInCandidateSince = 0;
+      } else if (!next && robotSpeaking) {
+        robotEndedAt = nowMs();
+        bargeInCandidateSince = 0;
+      }
+      robotSpeaking = next;
+    },
     setMuted: (v) => {
       muted = Boolean(v);
-      if (muted) sendJson({ type: 'mute' });
+      if (muted) {
+        userSpeaking = false;
+        sendJson({ type: 'mute' });
+      }
     },
   };
 }

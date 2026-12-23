@@ -9,6 +9,7 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
   const maxChunkChars = options.maxChunkChars ?? 190;
   let context = null, activeSources = [], analyser = null, samples = null, controller = null;
   let generation = 0;
+  let streamState = null;
   const phraseCache = new Map();
 
   function prepare() {
@@ -25,8 +26,13 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
     }
   }
 
+  function isAudioReady() {
+    return Boolean(context && context.state === 'running');
+  }
+
   function stop() {
     generation++;
+    streamState = null;
     controller?.abort();
     controller = null;
     for (const s of activeSources) {
@@ -37,6 +43,119 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
     try { analyser?.disconnect(); } catch {}
     analyser = null;
     samples = null;
+  }
+
+  function maybeFinishStream(st) {
+    if (!st || st !== streamState || st.token !== generation) return;
+    if (st.ended && st.pendingDecodes === 0 && st.activeCount === 0) {
+      const cb = st.callbacks;
+      const hadAudio = st.started;
+      stop();
+      if (hadAudio) cb.onEnd?.();
+      else cb.onError?.(new Error('no_audio_played'));
+    }
+  }
+
+  /**
+   * Begins an ordered, gapless Web Audio stream for incrementally arriving WAV segments
+   * over WSS /ws/voice. Segment 0 plays immediately upon decode; subsequent segments are
+   * scheduled sample-accurately at `nextTime = startAt + prev.duration` with zero gap.
+   */
+  function beginStream(callbacks = {}) {
+    stop();
+    const token = generation;
+    streamState = {
+      token,
+      callbacks,
+      nextTime: 0,
+      pendingDecodes: 0,
+      activeCount: 0,
+      ended: false,
+      started: false,
+      decodeChain: Promise.resolve(),
+    };
+    return token;
+  }
+
+  function enqueueWavBuffer(rawBuffer, streamToken = null) {
+    const st = streamState;
+    if (!st || st.token !== generation) return false;
+    if (streamToken !== null && streamToken !== st.token) return false;
+    if (!(rawBuffer instanceof ArrayBuffer) || rawBuffer.byteLength < 44) return false;
+
+    st.pendingDecodes += 1;
+    st.decodeChain = st.decodeChain.then(async () => {
+      try {
+        if (st !== streamState || st.token !== generation) return;
+        let ctx = context;
+        if (!ctx || ctx.state !== 'running') {
+          const ok = await prepare();
+          ctx = context;
+          if (st !== streamState || st.token !== generation) return;
+          if (!ok || !ctx || ctx.state !== 'running') {
+            const cb = st.callbacks;
+            stop();
+            cb.onError?.(new Error('audio_context_suspended'));
+            return;
+          }
+        }
+        const decoded = await ctx.decodeAudioData(rawBuffer.slice(0));
+        if (st !== streamState || st.token !== generation) return;
+
+        if (!analyser) {
+          const meter = ctx.createAnalyser();
+          meter.fftSize = 512;
+          meter.connect(ctx.destination);
+          analyser = meter;
+          samples = new Float32Array(meter.fftSize);
+        }
+
+        const src = ctx.createBufferSource();
+        src.buffer = decoded;
+        src.connect(analyser);
+        activeSources.push(src);
+        st.activeCount += 1;
+
+        const now = ctx.currentTime;
+        const startAt = st.nextTime > now + 0.004 ? st.nextTime : now + 0.008;
+        st.nextTime = startAt + (decoded.duration || 0);
+
+        src.onended = () => {
+          try { src.disconnect(); } catch {}
+          activeSources = activeSources.filter((item) => item !== src);
+          if (st === streamState && st.token === generation) {
+            st.activeCount = Math.max(0, st.activeCount - 1);
+            maybeFinishStream(st);
+          }
+        };
+
+        src.start(startAt);
+        if (!st.started) {
+          st.started = true;
+          st.callbacks.onStart?.();
+        }
+      } catch (err) {
+        if (st === streamState && st.token === generation) {
+          const cb = st.callbacks;
+          stop();
+          cb.onError?.(err instanceof Error ? err : new Error('audio_decode_failed'));
+        }
+      } finally {
+        if (st === streamState && st.token === generation) {
+          st.pendingDecodes = Math.max(0, st.pendingDecodes - 1);
+          maybeFinishStream(st);
+        }
+      }
+    });
+    return true;
+  }
+
+  function endStream(streamToken = null) {
+    const st = streamState;
+    if (!st || st.token !== generation) return;
+    if (streamToken !== null && streamToken !== st.token) return;
+    st.ended = true;
+    maybeFinishStream(st);
   }
 
   function clearCache() {
@@ -203,5 +322,5 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
     }
   }
 
-  return { prepare, speak, playWavBuffers, stop, clearCache, dispose, level };
+  return { prepare, isAudioReady, speak, playWavBuffers, beginStream, enqueueWavBuffer, endStream, stop, clearCache, dispose, level };
 }

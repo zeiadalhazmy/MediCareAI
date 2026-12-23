@@ -1066,3 +1066,163 @@ test('P13-08C: conversationCoordinator enforces priority, blocks reminders durin
   assert.equal(coord.handleSttError('network').action, 'pause_ready');
   assert.equal(coord.handleSttError('permission-denied').action, 'deactivate');
 });
+
+test('P13-08D: cloudSpeech gapless streaming queue schedules ordered segments with zero gap and cancels stale audio immediately', async () => {
+  const { createCloudSpeechPlayer } = await import('../../src/MediCareAI.Api/wwwroot/js/cloudSpeech.js');
+  const startedAt = [];
+  const stoppedSources = [];
+  let ctxTime = 1.0;
+
+  class FakeStreamAudioContext {
+    constructor() { this.state = 'running'; }
+    get currentTime() { return ctxTime; }
+    resume() { return Promise.resolve(); }
+    close() { this.state = 'closed'; return Promise.resolve(); }
+    createAnalyser() { return { fftSize: 512, connect() {}, disconnect() {}, getFloatTimeDomainData() {} }; }
+    decodeAudioData(buf) {
+      const view = new Uint8Array(buf);
+      return Promise.resolve({ duration: view[0] === 1 ? 1.5 : 2.0 });
+    }
+    createBufferSource() {
+      const src = {
+        buffer: null,
+        onended: null,
+        connect() {},
+        disconnect() {},
+        start(when) { startedAt.push({ when, dur: this.buffer.duration }); },
+        stop() { stoppedSources.push(this); },
+      };
+      return src;
+    }
+  }
+
+  const player = createCloudSpeechPlayer(() => Promise.reject(new Error('unused')), { AudioContext: FakeStreamAudioContext });
+  let onStartCount = 0;
+  let onEndCount = 0;
+  const tok = player.beginStream({ onStart: () => { onStartCount++; }, onEnd: () => { onEndCount++; } });
+
+  const wav1 = new Uint8Array(64); wav1[0] = 1;
+  const wav2 = new Uint8Array(64); wav2[0] = 2;
+  player.enqueueWavBuffer(wav1.buffer, tok);
+  player.enqueueWavBuffer(wav2.buffer, tok);
+  player.endStream(tok);
+  await new Promise((r) => setTimeout(r, 25));
+
+  assert.equal(onStartCount, 1);
+  assert.equal(startedAt.length, 2);
+  // Segment 2 must be scheduled sample-accurately right at Segment 1's end (0 ms inter-segment gap)
+  assert.ok(Math.abs(startedAt[1].when - (startedAt[0].when + startedAt[0].dur)) < 1e-6);
+
+  // Barge-in stop immediately cancels all active sources and prevents late segment playback
+  player.stop();
+  assert.equal(stoppedSources.length, 2);
+  assert.equal(onEndCount, 0, 'Stopped stream must not fire onEnd');
+  assert.equal(player.enqueueWavBuffer(wav1.buffer, tok), false, 'Stale token must be rejected');
+  player.dispose();
+});
+
+test('P13-08D: voiceSocket suppresses self-echo grace/spikes, requires sustained barge-in, preserves pre-roll, and streams chunks immediately', async () => {
+  const { createVoiceSocketClient } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceSocket.js');
+  let now = 1000;
+  const sent = [];
+  let wsInstance = null;
+  let audioProc = null;
+
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      wsInstance = this;
+    }
+    send(data) { sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  class FakeMicContext {
+    constructor() { this.state = 'running'; this.sampleRate = 16000; }
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    createMediaStreamSource() { return { connect() {} }; }
+    createGain() { return { gain: { value: 0 }, connect() {} }; }
+    createScriptProcessor() {
+      audioProc = { connect() {}, disconnect() {}, onaudioprocess: null };
+      return audioProc;
+    }
+  }
+
+  const fakeHost = {
+    location: { protocol: 'https:', host: '127.0.0.1:5443' },
+    performance: { now: () => now },
+    setTimeout,
+    clearTimeout,
+    WebSocket: FakeWebSocket,
+    AudioContext: FakeMicContext,
+    navigator: {
+      mediaDevices: {
+        getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop() {}, onended: null }] }),
+      },
+    },
+  };
+
+  const client = createVoiceSocketClient(fakeHost);
+  const chunksReceived = [];
+  let bargeInCount = 0;
+
+  const connectPromise = client.connect({
+    onAudioChunk: (buf, turnId) => chunksReceived.push({ bytes: buf.byteLength, turnId }),
+    onBargeIn: () => { bargeInCount++; },
+  });
+  wsInstance.onmessage({ data: JSON.stringify({ type: 'ready', localSpeechAvailable: true, sttEngine: 'faster-whisper', ttsEngine: 'silma-tts-v1' }) });
+  await connectPromise;
+  assert.equal(await client.startMicCapture(), true);
+
+  // Verify incremental streaming: binary WAV arrives via onAudioChunk BEFORE audio_end
+  wsInstance.onmessage({ data: JSON.stringify({ type: 'audio_start', turnId: 7, provider: 'silma-tts-v1' }) });
+  wsInstance.onmessage({ data: new ArrayBuffer(128) });
+  assert.equal(chunksReceived.length, 1);
+  assert.equal(chunksReceived[0].turnId, 7);
+
+  // Simulate robot speaking -> brief spike during 240ms grace must NOT trigger barge-in
+  client.setRobotSpeaking(true);
+  const loudFrame = new Float32Array(2048).fill(0.25);
+  const quietFrame = new Float32Array(2048).fill(0.002);
+  now += 100; // within 240ms grace
+  audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudFrame } });
+  assert.equal(bargeInCount, 0, 'Must ignore echo during startup playback grace');
+
+  // After grace: single transient spike (< 180ms) must NOT trigger barge-in
+  now += 300;
+  audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudFrame } });
+  now += 50;
+  audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => quietFrame } });
+  assert.equal(bargeInCount, 0, 'Single transient frame must not trigger false barge-in');
+
+  // Sustained genuine human speech (>= 180ms) MUST trigger barge-in + flush pre-roll binary PCM!
+  const beforeSent = sent.length;
+  now += 100;
+  audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudFrame } });
+  now += 100;
+  audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudFrame } });
+  now += 100;
+  audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudFrame } });
+  assert.equal(bargeInCount, 1, 'Sustained user speech must trigger barge-in');
+  assert.ok(sent.slice(beforeSent).some((item) => typeof item === 'string' && item.includes('"barge_in"')));
+  assert.ok(sent.slice(beforeSent).some((item) => item instanceof ArrayBuffer), 'Pre-roll PCM must flush on barge-in');
+
+  client.disconnect();
+});
+
+test('P13-08D: guidedExam announces disconnect only once and recovers cleanly on reconnect', async () => {
+  const { createGuidedExamController } = await import('../../src/MediCareAI.Api/wwwroot/js/guidedExam.js');
+  const exam = createGuidedExamController({ cooldownMs: 25000 });
+  const devOn = { deviceId: 'esp32-01', active: true, connectionStatus: 'online' };
+  const devOff = { deviceId: 'esp32-01', active: true, connectionStatus: 'offline' };
+  const sess = { id: 's-disc', deviceId: 'esp32-01', status: 'active' };
+
+  assert.equal(exam.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 1000 })?.key, 'presence');
+  assert.equal(exam.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 2000 })?.key, 'offline');
+  // Subsequent heartbeats while offline must NOT repeatedly announce disconnection
+  assert.equal(exam.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 30000 }), null);
+  assert.equal(exam.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 90000 }), null);
+  // Reconnecting resumes the examination step cleanly
+  assert.equal(exam.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 95000 })?.key, 'presence');
+});

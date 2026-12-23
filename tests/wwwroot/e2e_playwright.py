@@ -836,8 +836,7 @@ def main() -> int:
         view.locator("#panel-slot-exam").wait_for(state="visible")
         view.locator(".product-nav-voice").click()
         view.locator("#product-avatar").wait_for(state="visible")
-        # Actual product voice sends to the authenticated transient endpoint, not text chat.
-        view.locator("#voice-activate-btn").click()
+        # P13-08D: Robot screen auto-activates & auto-greets without manual activation click.
         wait_until(view, lambda: view.evaluate("window.__fakeUtterances.length + window.__fakeRecognitions.length > 0"))
         if view.locator("#voice-stop-btn").is_enabled():
             view.locator("#voice-stop-btn").click()
@@ -849,7 +848,14 @@ def main() -> int:
         assert voice_response.value.status == 200
         assert voice_response.value.json()["persisted"] is False
         assert voice_response.value.json()["provider"] == "policy"
+        # Explicit Stop must pause voice and NOT auto-restart when navigating away and back.
         view.locator("#voice-activate-btn").click()
+        assert "ابدأ المحادثة" in view.locator("#voice-activate-btn").inner_text()
+        view.locator("[data-tab='home']").click()
+        view.locator(".product-home").wait_for(state="visible")
+        view.locator(".product-nav-voice").click()
+        view.locator("#product-avatar").wait_for(state="visible")
+        assert "ابدأ المحادثة" in view.locator("#voice-activate-btn").inner_text()
         # P13-08C: Verify clean zero-scroll Robot layout on desktop (1280x860) and optional caption toggle
         desktop_overflow = view.evaluate("() => document.documentElement.scrollHeight - document.documentElement.clientHeight")
         assert desktop_overflow <= 12, f"Expected zero-scroll desktop Robot layout, got overflow={desktop_overflow}px"

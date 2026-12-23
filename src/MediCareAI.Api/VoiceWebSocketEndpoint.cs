@@ -154,6 +154,7 @@ public static class VoiceWebSocketEndpoint
         bool cloudSpeechConsent = false;
         string ttsPreference = "auto"; // auto | local | groq
         string languageHint = "ar";
+        bool clientHandlesTranscript = false;
         var ephemeralHistory = new List<VoiceConversationTurn>();
 
         // Bounded in-memory PCM buffer for client-VAD / utterance upload over WSS binary frames.
@@ -226,15 +227,56 @@ public static class VoiceWebSocketEndpoint
             var cleaned = SpeechTextFormatter.FormatForSpeech(text, lang);
             if (string.IsNullOrWhiteSpace(cleaned)) return;
 
+            // Split into complete, meaningful sentence segments so segment 0 plays early while
+            // subsequent segments are synthesized and scheduled gaplessly on the client.
+            var segments = SplitMeaningfulSegments(cleaned, maxSegmentChars: 95);
+
             // 1. Local-first TTS (SILMA / local worker) if available and preference != "groq"
             if (speechWorker.IsConfigured && !string.Equals(ttsPreference, "groq", StringComparison.OrdinalIgnoreCase))
             {
-                var localRes = await speechWorker.SynthesizeAsync(cleaned, lang, turnCt);
-                if (localRes.StatusCode == 200 && localRes.WavBytes is { Length: > 44 })
+                var anyStreamed = false;
+                var sentCount = 0;
+                string? activeProvider = null;
+                string? lastDiag = null;
+                foreach (var segment in segments)
                 {
-                    await SendJsonAsync(new { type = "audio_start", turnId, format = "wav", provider = localRes.Provider ?? "local-worker" }, turnCt);
-                    await SendBinaryAsync(localRes.WavBytes, turnCt);
-                    await SendJsonAsync(new { type = "audio_end", turnId }, turnCt);
+                    turnCt.ThrowIfCancellationRequested();
+                    var localRes = await speechWorker.SynthesizeAsync(segment, lang, turnCt);
+                    turnCt.ThrowIfCancellationRequested();
+                    if (localRes.StatusCode == 200 && localRes.WavBytes is { Length: > 44 })
+                    {
+                        if (!anyStreamed)
+                        {
+                            anyStreamed = true;
+                            activeProvider = localRes.Provider ?? "local-worker";
+                            await SendJsonAsync(new
+                            {
+                                type = "audio_start",
+                                turnId,
+                                format = "wav",
+                                provider = activeProvider,
+                                totalSegments = segments.Count
+                            }, turnCt);
+                        }
+                        await SendBinaryAsync(localRes.WavBytes, turnCt);
+                        sentCount++;
+                    }
+                    else
+                    {
+                        lastDiag = localRes.DiagnosticCode ?? $"worker_http_{localRes.StatusCode}";
+                        logger.LogWarning("Local speech segment {Idx}/{Total} failed ({Diag}).", sentCount + 1, segments.Count, lastDiag);
+                        break;
+                    }
+                }
+                if (anyStreamed)
+                {
+                    await SendJsonAsync(new { type = "audio_end", turnId, provider = activeProvider, segmentsSent = sentCount }, turnCt);
+                    return;
+                }
+                // Explicit failure code when local worker failed before segment 0.
+                if (!(allowGroq && cloudSpeechConsent && groqSpeech is not null && string.Equals(lang, "ar", StringComparison.OrdinalIgnoreCase)))
+                {
+                    await SendJsonAsync(new { type = "tts_fallback", turnId, text = cleaned, language = lang, reason = lastDiag ?? "local_tts_unavailable" }, turnCt);
                     return;
                 }
             }
@@ -242,8 +284,9 @@ public static class VoiceWebSocketEndpoint
             // 2. Optional Groq Orpheus (only with explicit consent and when <= 200 chars or chunked by sentence)
             if (allowGroq && cloudSpeechConsent && groqSpeech is not null && string.Equals(lang, "ar", StringComparison.OrdinalIgnoreCase))
             {
-                var chunks = SplitForOrpheus(cleaned, GroqSpeechProvider.MaxTextLength);
+                var chunks = SplitMeaningfulSegments(cleaned, GroqSpeechProvider.MaxTextLength);
                 var anyPlayed = false;
+                var sentCount = 0;
                 foreach (var chunk in chunks)
                 {
                     turnCt.ThrowIfCancellationRequested();
@@ -253,9 +296,10 @@ public static class VoiceWebSocketEndpoint
                         if (!anyPlayed)
                         {
                             anyPlayed = true;
-                            await SendJsonAsync(new { type = "audio_start", turnId, format = "wav", provider = "groq-noura" }, turnCt);
+                            await SendJsonAsync(new { type = "audio_start", turnId, format = "wav", provider = "groq-noura", totalSegments = chunks.Count }, turnCt);
                         }
                         await SendBinaryAsync(wav, turnCt);
+                        sentCount++;
                     }
                     else
                     {
@@ -265,13 +309,13 @@ public static class VoiceWebSocketEndpoint
                 }
                 if (anyPlayed)
                 {
-                    await SendJsonAsync(new { type = "audio_end", turnId }, turnCt);
+                    await SendJsonAsync(new { type = "audio_end", turnId, provider = "groq-noura", segmentsSent = sentCount }, turnCt);
                     return;
                 }
             }
 
             // 3. Explicit fallback signal so client knows server TTS was unavailable (never silent mystery).
-            await SendJsonAsync(new { type = "tts_fallback", turnId, text = cleaned, language = lang }, turnCt);
+            await SendJsonAsync(new { type = "tts_fallback", turnId, text = cleaned, language = lang, reason = "no_server_tts" }, turnCt);
         }
 
         async Task ProcessTranscriptTurnAsync(string transcript, long turnId, CancellationToken turnCt)
@@ -441,6 +485,8 @@ public static class VoiceWebSocketEndpoint
                                 ttsPreference = tpProp.GetString() ?? "auto";
                             if (root.TryGetProperty("language", out var lgProp) && lgProp.ValueKind == JsonValueKind.String)
                                 languageHint = lgProp.GetString() ?? "ar";
+                            if (root.TryGetProperty("clientHandlesTranscript", out var chProp) && chProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                                clientHandlesTranscript = chProp.GetBoolean();
                         }
                         break;
 
@@ -490,7 +536,12 @@ public static class VoiceWebSocketEndpoint
                                     return;
                                 }
                                 await SendJsonAsync(new { type = "transcript", turnId, text = cleanText, language = stt.Language ?? "ar", elapsedMs = stt.DurationMs }, turnCts.Token);
-                                await ProcessTranscriptTurnAsync(cleanText, turnId, turnCts.Token);
+                                bool delegated;
+                                lock (stateLock) delegated = clientHandlesTranscript;
+                                if (!delegated)
+                                {
+                                    await ProcessTranscriptTurnAsync(cleanText, turnId, turnCts.Token);
+                                }
                             }
                             catch (OperationCanceledException) { }
                         }, CancellationToken.None);
@@ -550,20 +601,59 @@ public static class VoiceWebSocketEndpoint
         }
     }
 
-    private static List<string> SplitForOrpheus(string text, int maxLen)
+    /// <summary>
+    /// Splits speech into complete, natural sentence/clause segments without breaking mid-word.
+    /// Keeps short sentences together only when very brief (&lt; 18 chars) and splits long clauses cleanly at punctuation.
+    /// </summary>
+    private static List<string> SplitMeaningfulSegments(string text, int maxSegmentChars)
     {
         var result = new List<string>();
-        var remaining = text.Trim();
-        while (remaining.Length > maxLen)
+        var rawSentences = new List<string>();
+        var sb = new StringBuilder();
+        for (int i = 0; i < text.Length; i++)
         {
-            var slice = remaining[..maxLen];
-            var cut = slice.LastIndexOfAny(['.', '!', '?', '؟', '؛', '،', ',']);
-            if (cut < maxLen / 3) cut = slice.LastIndexOf(' ');
-            if (cut < maxLen / 3) cut = maxLen;
-            result.Add(remaining[..cut].Trim());
-            remaining = remaining[cut..].TrimStart(' ', '،', ',', '.', '؟', '!', '؛');
+            char c = text[i];
+            sb.Append(c);
+            bool isSentenceEnd = c is '.' or '!' or '?' or '؟' or '؛' or '\n';
+            // Do not split decimal numbers like 26.2
+            if (c == '.' && i > 0 && i + 1 < text.Length && char.IsDigit(text[i - 1]) && char.IsDigit(text[i + 1]))
+                isSentenceEnd = false;
+            if (isSentenceEnd)
+            {
+                var s = sb.ToString().Trim();
+                if (s.Length > 0) rawSentences.Add(s);
+                sb.Clear();
+            }
         }
-        if (remaining.Length > 0) result.Add(remaining);
+        var tail = sb.ToString().Trim();
+        if (tail.Length > 0) rawSentences.Add(tail);
+
+        foreach (var sentence in rawSentences)
+        {
+            if (sentence.Length <= maxSegmentChars)
+            {
+                // Merge tiny fragments (< 18 chars) with previous segment if combined stays within budget
+                if (result.Count > 0 && sentence.Length < 18 && result[^1].Length + 1 + sentence.Length <= maxSegmentChars)
+                    result[^1] = result[^1] + " " + sentence;
+                else
+                    result.Add(sentence);
+                continue;
+            }
+
+            // Long sentence: split cleanly at clause punctuation (، / ,) or word boundary
+            var remaining = sentence;
+            while (remaining.Length > maxSegmentChars)
+            {
+                var slice = remaining[..maxSegmentChars];
+                var cut = slice.LastIndexOfAny(['،', ',', ':', '—', '-']);
+                if (cut < maxSegmentChars / 3) cut = slice.LastIndexOf(' ');
+                if (cut < 12) cut = maxSegmentChars;
+                var piece = remaining[..cut].Trim();
+                if (piece.Length > 0) result.Add(piece);
+                remaining = remaining[cut..].TrimStart(' ', '،', ',', ':', '—', '-');
+            }
+            if (remaining.Length > 0) result.Add(remaining);
+        }
         return result;
     }
 }

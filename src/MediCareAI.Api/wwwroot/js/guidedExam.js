@@ -5,7 +5,7 @@ const steps = [
   { key: 'temperature', text: 'تم رصد وجودك. الآن وجّه الهدف أمام حساس الحرارة وابق ثابتًا قليلًا.', fields: ['temperatureC'] },
   { key: 'pulse', text: 'تم تسجيل حرارة السطح. ضع إصبعك بلطف على حساس النبض وابق ثابتًا حتى تكتمل القراءة.', fields: ['heartRateBpm', 'spo2Percent'] },
 ];
-export function createGuidedExamController({ cooldownMs = 15000 } = {}) {
+export function createGuidedExamController({ cooldownMs = 25000 } = {}) {
   let sessionId = null, step = 0, instructed = false, lastCueAt = -Infinity;
   let lastReadingId = null, consecutive = 0, samples = [];
   let results = {}, disconnected = false;
@@ -19,7 +19,7 @@ export function createGuidedExamController({ cooldownMs = 15000 } = {}) {
     if (session.id !== sessionId) { reset(); sessionId = session.id; }
     if (!device || !device.active || device.connectionStatus !== 'online' || session.deviceId !== device.deviceId) {
       consecutive = 0; samples = [];
-      if (!disconnected) { disconnected = true; return cue('offline','انقطع اتصال جهاز الفحص. لنتابع بعد عودة الاتصال.',nowMs); }
+      if (!disconnected) { disconnected = true; return cue('offline','توقف اتصال جهاز الفحص مؤقتًا. يمكنك متابعة الحديث معي، وسنكمل الفحص عند عودة الاتصال.',nowMs); }
       return null;
     }
     if (disconnected) { disconnected = false; instructed = false; }
