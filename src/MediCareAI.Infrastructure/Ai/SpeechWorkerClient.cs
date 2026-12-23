@@ -129,7 +129,7 @@ public sealed class SpeechWorkerClient : ISpeechWorkerClient, IDisposable
             return new SpeechSynthesisOutcome(400, DiagnosticCode: "invalid_text");
 
         using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        cts.CancelAfter(TimeSpan.FromSeconds(15));
+        cts.CancelAfter(TimeSpan.FromSeconds(30));
         try
         {
             var payload = JsonSerializer.Serialize(new { text, language = string.IsNullOrWhiteSpace(language) ? "ar" : language });

@@ -23,6 +23,11 @@ def _register_windows_cuda_dlls() -> None:
     if os.name != "nt":
         return
     dll_dirs = []
+    # Prefer PyTorch's coherent bundled CUDA/cuDNN DLL directory first when PyTorch is installed
+    # so CTranslate2 and PyTorch never mix mismatched cuDNN sub-DLLs (Error 127 cudnnGetLibConfig).
+    torch_lib = Path(sys.prefix) / "Lib" / "site-packages" / "torch" / "lib"
+    if torch_lib.is_dir():
+        dll_dirs.append(str(torch_lib))
     for mod_name in ("nvidia.cublas.lib", "nvidia.cudnn.lib", "nvidia.cuda_runtime.lib"):
         try:
             mod = __import__(mod_name, fromlist=["__file__"])
@@ -38,15 +43,26 @@ def _register_windows_cuda_dlls() -> None:
         for bin_dir in venv_nvidia.glob("*/bin"):
             dll_dirs.append(str(bin_dir))
     seen = set()
+    # Add in reverse order to PATH so torch\lib stays highest priority when present.
+    ordered = []
     for d in dll_dirs:
         if d and d not in seen and os.path.isdir(d):
             seen.add(d)
-            os.environ["PATH"] = d + ";" + os.environ.get("PATH", "")
-            if hasattr(os, "add_dll_directory"):
+            ordered.append(d)
+    if ordered:
+        os.environ["PATH"] = ";".join(ordered) + ";" + os.environ.get("PATH", "")
+        if hasattr(os, "add_dll_directory"):
+            for d in reversed(ordered):
                 try:
                     os.add_dll_directory(d)
                 except Exception:
                     pass
+    # When PyTorch is installed, import it before CTranslate2 so its coherent CUDA/cuDNN set loads first.
+    if torch_lib.is_dir():
+        try:
+            import torch  # type: ignore  # noqa: F401
+        except Exception:
+            pass
 
 
 _register_windows_cuda_dlls()
@@ -168,12 +184,12 @@ class SpeechEngineState:
 
             orig_from_file = AudioSegment.from_file
 
-            def _wav_safe_from_file(file, *args, **kwargs):
-                if isinstance(file, (str, Path)) and str(file).lower().endswith(".wav"):
-                    return AudioSegment.from_wav(str(file))
-                return orig_from_file(file, *args, **kwargs)
+            def _wav_safe_from_file(cls, file, format=None, *args, **kwargs):
+                if format is None and isinstance(file, (str, Path)) and str(file).lower().endswith(".wav"):
+                    return orig_from_file(str(file), format="wav", *args, **kwargs)
+                return orig_from_file(file, format=format, *args, **kwargs)
 
-            AudioSegment.from_file = staticmethod(_wav_safe_from_file)  # type: ignore[assignment]
+            AudioSegment.from_file = classmethod(_wav_safe_from_file)  # type: ignore[assignment]
         except Exception:
             pass
 
@@ -187,7 +203,7 @@ class SpeechEngineState:
             try:
                 self._ensure_silma_windows_compat()
                 from importlib.resources import files as pkg_files
-                from silma_tts.api import SILMA_TTS
+                from silma_tts.api import SilmaTTS
 
                 t0 = time.perf_counter()
                 hf_cache = os.environ.get("HF_HOME") or None
@@ -207,7 +223,7 @@ class SpeechEngineState:
                         "ويدقق النظر في القرآن الكريم وسائر الكتب السماوية ويتبع مسالك الرسل العظام عليهم الصلاة والسلام.",
                     )
 
-                self.silma = SILMA_TTS(
+                self.silma = SilmaTTS(
                     device="cuda" if self.device == "cuda" else "cpu",
                     hf_cache_dir=hf_cache,
                     enable_normalizer=False,
@@ -303,11 +319,13 @@ class SpeechEngineState:
 
         t0 = time.perf_counter()
         if self.silma is not None and self.silma_ref_audio:
+            use_tashkeel = os.environ.get("MEDICARE_SILMA_TASHKEEL", "false").lower() == "true"
             wav_arr, sr, _ = self.silma.infer(
                 ref_file=self.silma_ref_audio,
                 ref_text=self.silma_ref_text,
                 gen_text=clean,
                 remove_silence=False,
+                force_tashkeel=use_tashkeel,
             )
             wav_bytes = _float_audio_to_wav_bytes(wav_arr, int(sr))
         else:

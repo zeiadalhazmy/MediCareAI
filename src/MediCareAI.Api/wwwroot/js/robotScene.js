@@ -36,7 +36,7 @@ function createFaceCanvas() {
 
     const eyeY = 108;
     const eyeSpread = 92;
-    const isMuted = state === 'muted' || state === 'inactive';
+    const isMuted = state === 'muted';
     const isThinking = state === 'processing' || state === 'thinking' || state === 'transcribing';
     const isHappy = happy || examStep === 'complete' || examStep === 'greeting';
 

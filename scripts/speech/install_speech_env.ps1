@@ -68,7 +68,7 @@ if ($WithSilmaTts) {
         transformers==4.49.0 `
         unidecode==1.3.8 `
         vocos==0.1.0 `
-        x-transformers==2.1.33 `
+        x-transformers==2.1.32 `
         pydub==0.25.1 `
         matplotlib==3.10.1 `
         tomli==2.2.1

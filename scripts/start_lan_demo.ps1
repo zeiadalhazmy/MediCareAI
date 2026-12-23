@@ -1,6 +1,8 @@
 param(
     [Parameter(Mandatory = $true)][string]$ServerIp,
-    [Parameter(Mandatory = $true)][string]$AllowedCidr
+    [Parameter(Mandatory = $true)][string]$AllowedCidr,
+    [string]$SpeechWorkerUrl = '',
+    [switch]$EnableGroqSpeech
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -87,6 +89,8 @@ $settings = @{
     MEDICARE_USER_PASSWORD = $null
     MEDICARE_DB_PATH = (Join-Path $work 'demo.db')
     MEDICARE_AI_PROVIDER = if ($env:MEDICARE_AI_PROVIDER) { $env:MEDICARE_AI_PROVIDER } else { 'Fake' }
+    MEDICARE_SPEECH_WORKER_URL = if ($SpeechWorkerUrl) { $SpeechWorkerUrl } elseif ($env:MEDICARE_SPEECH_WORKER_URL) { $env:MEDICARE_SPEECH_WORKER_URL } else { $null }
+    MEDICARE_GROQ_SPEECH_ENABLED = if ($EnableGroqSpeech) { 'true' } elseif ($env:MEDICARE_GROQ_SPEECH_ENABLED) { $env:MEDICARE_GROQ_SPEECH_ENABLED } else { $null }
 }
 $previous = @{}
 $scope = [System.EnvironmentVariableTarget]::Process

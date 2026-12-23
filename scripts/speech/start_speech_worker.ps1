@@ -2,7 +2,7 @@ param(
     [string]$BaseDir = 'D:\IoT Project\MediCareAI-Speech',
     [int]$Port = 5109,
     [ValidateSet('auto','cuda','cpu')][string]$Device = 'auto',
-    [ValidateSet('auto','silma','disabled')][string]$TtsEngine = 'auto'
+    [ValidateSet('auto','silma','piper','disabled')][string]$TtsEngine = 'auto'
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
