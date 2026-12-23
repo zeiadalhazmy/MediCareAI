@@ -89,6 +89,7 @@ class SpeechEngineState:
         self.vad_name = "disabled"
         self.whisper = None
         self.silma = None
+        self.piper = None
         self.silma_ref_audio: Optional[str] = None
         self.silma_ref_text: str = ""
         self.tts_cache: OrderedDict[str, bytes] = OrderedDict()
@@ -137,6 +138,45 @@ class SpeechEngineState:
             flush=True,
         )
 
+    def _ensure_silma_windows_compat(self) -> None:
+        """Allow silma_tts to import cleanly on Windows when enable_normalizer=False (pynini has no Win wheel)
+        and allow reading WAV reference files without requiring an external ffmpeg binary."""
+        import types
+
+        if "nemo_text_processing" not in sys.modules:
+            try:
+                import nemo_text_processing  # type: ignore  # noqa: F401
+            except ImportError:
+                root = types.ModuleType("nemo_text_processing")
+                tn = types.ModuleType("nemo_text_processing.text_normalization")
+                norm = types.ModuleType("nemo_text_processing.text_normalization.normalize")
+
+                class _UnavailableNormalizer:
+                    def __init__(self, *args, **kwargs):
+                        pass
+
+                    def normalize(self, text: str, *args, **kwargs) -> str:
+                        return text
+
+                norm.Normalizer = _UnavailableNormalizer  # type: ignore[attr-defined]
+                sys.modules["nemo_text_processing"] = root
+                sys.modules["nemo_text_processing.text_normalization"] = tn
+                sys.modules["nemo_text_processing.text_normalization.normalize"] = norm
+
+        try:
+            from pydub import AudioSegment
+
+            orig_from_file = AudioSegment.from_file
+
+            def _wav_safe_from_file(file, *args, **kwargs):
+                if isinstance(file, (str, Path)) and str(file).lower().endswith(".wav"):
+                    return AudioSegment.from_wav(str(file))
+                return orig_from_file(file, *args, **kwargs)
+
+            AudioSegment.from_file = staticmethod(_wav_safe_from_file)  # type: ignore[assignment]
+        except Exception:
+            pass
+
     def _load_tts(self) -> None:
         tts_mode = os.environ.get("MEDICARE_LOCAL_TTS_ENGINE", "auto").strip().lower()
         if tts_mode == "disabled":
@@ -145,8 +185,9 @@ class SpeechEngineState:
 
         if tts_mode in ("auto", "silma"):
             try:
+                self._ensure_silma_windows_compat()
                 from importlib.resources import files as pkg_files
-                from silma_tts.api import SilmaTTS
+                from silma_tts.api import SILMA_TTS
 
                 t0 = time.perf_counter()
                 hf_cache = os.environ.get("HF_HOME") or None
@@ -157,16 +198,16 @@ class SpeechEngineState:
                     self.silma_ref_audio = ref_audio_override
                     self.silma_ref_text = ref_text_override
                 else:
-                    # Use official MIT/Apache-2.0 bundled reference sample from silma-tts.
+                    # Use official MIT-licensed female reference sample bundled with silma-tts (F0 ~202 Hz).
                     samples_dir = pkg_files("silma_tts").joinpath("infer/ref_audio_samples")
                     candidate = samples_dir.joinpath("ar.ref.24k.wav")
                     self.silma_ref_audio = str(candidate)
                     self.silma_ref_text = os.environ.get(
                         "MEDICARE_SILMA_REF_TEXT",
-                        "ويُعد هذا المثال الصوتي مرجعًا تجريبيًا للنطق العربي الواضح والطبيعي.",
+                        "ويدقق النظر في القرآن الكريم وسائر الكتب السماوية ويتبع مسالك الرسل العظام عليهم الصلاة والسلام.",
                     )
 
-                self.silma = SilmaTTS(
+                self.silma = SILMA_TTS(
                     device="cuda" if self.device == "cuda" else "cpu",
                     hf_cache_dir=hf_cache,
                     enable_normalizer=False,
@@ -181,6 +222,27 @@ class SpeechEngineState:
                 return
             except Exception as exc:
                 print(f"[speech-worker] SILMA TTS not active ({type(exc).__name__}): {exc}", flush=True)
+
+        if tts_mode in ("auto", "piper"):
+            try:
+                from huggingface_hub import hf_hub_download
+                from piper.voice import PiperVoice
+
+                t0 = time.perf_counter()
+                repo_id = os.environ.get("MEDICARE_PIPER_REPO", "vadimbelsky/arabic-emirati-female-piper")
+                model_file = os.environ.get("MEDICARE_PIPER_MODEL", "arabic-emirati-female-model.onnx")
+                onnx_path = hf_hub_download(repo_id, model_file)
+                cfg_path = hf_hub_download(repo_id, f"{model_file}.json")
+                self.piper = PiperVoice.load(onnx_path, config_path=cfg_path)
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                self.tts_name = f"piper:{repo_id}"
+                print(
+                    f"[speech-worker] TTS loaded: {self.tts_name} on cpu in {elapsed_ms:.0f} ms",
+                    flush=True,
+                )
+                return
+            except Exception as exc:
+                print(f"[speech-worker] Piper TTS not active ({type(exc).__name__}): {exc}", flush=True)
 
         self.tts_name = "disabled"
 
@@ -227,7 +289,7 @@ class SpeechEngineState:
         }
 
     def synthesize(self, text: str, language: str) -> tuple[bytes, str]:
-        if self.silma is None or not self.silma_ref_audio:
+        if self.silma is None and self.piper is None:
             raise HTTPException(status_code=503, detail="Local TTS engine not active")
 
         clean = text.strip()
@@ -240,13 +302,25 @@ class SpeechEngineState:
             return self.tts_cache[cache_key], self.tts_name
 
         t0 = time.perf_counter()
-        wav_arr, sr, _ = self.silma.infer(
-            ref_file=self.silma_ref_audio,
-            ref_text=self.silma_ref_text,
-            gen_text=clean,
-            remove_silence=False,
-        )
-        wav_bytes = _float_audio_to_wav_bytes(wav_arr, int(sr))
+        if self.silma is not None and self.silma_ref_audio:
+            wav_arr, sr, _ = self.silma.infer(
+                ref_file=self.silma_ref_audio,
+                ref_text=self.silma_ref_text,
+                gen_text=clean,
+                remove_silence=False,
+            )
+            wav_bytes = _float_audio_to_wav_bytes(wav_arr, int(sr))
+        else:
+            chunks = list(self.piper.synthesize(clean))
+            pcm = b"".join(c.audio_int16_bytes for c in chunks)
+            sr = chunks[0].sample_rate if chunks else self.piper.config.sample_rate
+            buf = io.BytesIO()
+            with wave.open(buf, "wb") as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(int(sr))
+                wf.writeframes(pcm)
+            wav_bytes = buf.getvalue()
         elapsed_ms = (time.perf_counter() - t0) * 1000
         print(
             f"[speech-worker] TTS generated {len(wav_bytes)} bytes in {elapsed_ms:.0f} ms",

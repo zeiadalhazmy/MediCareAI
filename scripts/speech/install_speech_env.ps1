@@ -1,6 +1,7 @@
 param(
     [string]$BaseDir = 'D:\IoT Project\MediCareAI-Speech',
-    [switch]$WithSilmaTts
+    [switch]$WithSilmaTts,
+    [switch]$WithPiperTts
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -47,10 +48,15 @@ $py = Join-Path $venv 'Scripts\python.exe'
     uvicorn==0.34.0 `
     websockets==15.0.1
 
+if ($WithPiperTts) {
+    Write-Host "Installing Piper Arabic Female ONNX TTS (MIT, CPU/zero-VRAM) onto $BaseDir..."
+    & $py -m pip install piper-tts==1.4.2
+}
+
 if ($WithSilmaTts) {
     Write-Host "Installing SILMA TTS (Apache-2.0) + PyTorch CUDA 12.4 onto $BaseDir..."
     & $py -m pip install torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cu124
-    & $py -m pip install --no-deps silma-tts==1.0.5
+    & $py -m pip install --no-deps silma-tts==1.0.5 catt-tashkeel==1.0.2
     & $py -m pip install `
         cached-path==1.7.1 `
         ema-pytorch==0.7.7 `
@@ -63,7 +69,9 @@ if ($WithSilmaTts) {
         unidecode==1.3.8 `
         vocos==0.1.0 `
         x-transformers==2.1.33 `
-        pydub==0.25.1
+        pydub==0.25.1 `
+        matplotlib==3.10.1 `
+        tomli==2.2.1
 }
 
 Write-Host "Done. Start worker via: .\scripts\speech\start_speech_worker.ps1"

@@ -166,6 +166,11 @@ jobs:
             --admin-password "$MEDICARE_ADMIN_PASSWORD" \
             --user-name "$MEDICARE_USER_USERNAME" \
             --user-password "$MEDICARE_USER_PASSWORD"
+          MEDICARE_TEST_USER="$MEDICARE_USER_USERNAME" \
+          MEDICARE_TEST_PASS="$MEDICARE_USER_PASSWORD" \
+          MEDICARE_TEST_ADMIN="$MEDICARE_ADMIN_USERNAME" \
+          MEDICARE_TEST_ADMIN_PASS="$MEDICARE_ADMIN_PASSWORD" \
+            python3 scripts/voice_ws_smoke.py http://127.0.0.1:5105
           kill "$pub_pid"
           wait "$pub_pid" || true
           pub_pid=

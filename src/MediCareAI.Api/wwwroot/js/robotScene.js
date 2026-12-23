@@ -244,25 +244,25 @@ export function mountRobotScene(container) {
   mesh(body, new THREE.CylinderGeometry(0.42, 0.26, 0.36, 36), satinSilver, [0, 0.48, 0]);
   mesh(body, new THREE.TorusGeometry(0.36, 0.036, 16, 48), statusRingMat, [0, 0.30, 0], [1, 1, 1], [Math.PI / 2, 0, 0]);
 
-  // Chest medical emblem (pulsing halo + crisp cross)
-  mesh(body, new THREE.CylinderGeometry(0.24, 0.24, 0.04, 36), deepSlate, [0, 1.32, 0.41], [1, 1, 1], [Math.PI / 2, 0, 0]);
-  mesh(body, new THREE.TorusGeometry(0.22, 0.022, 12, 36), statusRingMat, [0, 1.32, 0.435]);
-  mesh(body, new THREE.BoxGeometry(0.18, 0.055, 0.02), glowMat, [0, 1.32, 0.44]);
-  mesh(body, new THREE.BoxGeometry(0.055, 0.18, 0.02), glowMat, [0, 1.32, 0.44]);
+  // Chest medical emblem (pulsing halo + crisp cross cleanly in front of torso)
+  mesh(body, new THREE.CylinderGeometry(0.24, 0.24, 0.04, 36), deepSlate, [0, 1.32, 0.435], [1, 1, 1], [Math.PI / 2, 0, 0]);
+  mesh(body, new THREE.TorusGeometry(0.22, 0.022, 12, 36), statusRingMat, [0, 1.32, 0.458]);
+  mesh(body, new THREE.BoxGeometry(0.18, 0.055, 0.02), glowMat, [0, 1.32, 0.465]);
+  mesh(body, new THREE.BoxGeometry(0.055, 0.18, 0.02), glowMat, [0, 1.32, 0.465]);
 
   // Neck collar
   mesh(body, new THREE.CylinderGeometry(0.17, 0.21, 0.22, 28), satinSilver, [0, 1.98, 0]);
 
-  // Expressive sculpted head + curved high-DPI visor screen
+  // Expressive sculpted head + curved high-DPI visor screen (centered at phi = PI/2 -> +Z front)
   const head = new THREE.Group();
   head.position.set(0, 2.12, 0);
   body.add(head);
   mesh(head, new THREE.SphereGeometry(1, 48, 36), ceramic, [0, 0.46, 0], [0.88, 0.66, 0.66]);
-  // Visor bezel
-  mesh(head, new THREE.SphereGeometry(1, 44, 32, -Math.PI * 0.34, Math.PI * 0.68, Math.PI * 0.24, Math.PI * 0.50), deepSlate, [0, 0.46, 0.05], [0.89, 0.65, 0.66]);
-  // Curved face screen mapped onto front hemisphere patch (rotates Y so UV faces +Z)
-  const visorGeo = new THREE.SphereGeometry(1, 44, 32, -Math.PI * 0.29, Math.PI * 0.58, Math.PI * 0.28, Math.PI * 0.42);
-  mesh(head, visorGeo, visorScreenMat, [0, 0.46, 0.065], [0.895, 0.652, 0.665], [0, -Math.PI / 2, 0]);
+  // Visor bezel facing +Z
+  mesh(head, new THREE.SphereGeometry(1, 44, 32, Math.PI * 0.16, Math.PI * 0.68, Math.PI * 0.24, Math.PI * 0.50), deepSlate, [0, 0.46, 0.03], [0.89, 0.65, 0.67]);
+  // Curved face screen mapped directly onto front (+Z) hemisphere patch (u=0 left -> u=1 right)
+  const visorGeo = new THREE.SphereGeometry(1, 44, 32, Math.PI * 0.20, Math.PI * 0.60, Math.PI * 0.27, Math.PI * 0.44);
+  mesh(head, visorGeo, visorScreenMat, [0, 0.46, 0.048], [0.895, 0.652, 0.675]);
 
   // Acoustic headset ear cups with subtle glow rings
   for (const s of [-1, 1]) {
