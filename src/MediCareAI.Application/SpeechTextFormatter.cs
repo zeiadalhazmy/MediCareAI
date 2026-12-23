@@ -56,7 +56,8 @@ public static partial class SpeechTextFormatter
             text = DecimalRegex().Replace(text, "$1 فاصلة $2");
         }
 
-        // Replace non-speech punctuation/bullets with smooth spoken pauses.
+        // Replace non-speech punctuation/bullets with smooth spoken pauses and strip invisible control characters.
+        text = ControlCharsRegex().Replace(text, "");
         text = text.Replace("•", "، ").Replace("—", "، ").Replace("–", "، ");
         text = LineBreakRegex().Replace(text, ". ");
         text = MultiPunctRegex().Replace(text, "$1 ");
@@ -119,6 +120,9 @@ public static partial class SpeechTextFormatter
 
     [GeneratedRegex(@"نبضة\s*/\s*دقيقة")]
     private static partial Regex ArabicBpmSlashRegex();
+
+    [GeneratedRegex(@"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\uFEFF]")]
+    private static partial Regex ControlCharsRegex();
 
     [GeneratedRegex(@"(\d+)\.(\d+)")]
     private static partial Regex DecimalRegex();

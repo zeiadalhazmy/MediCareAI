@@ -149,6 +149,7 @@ public static class VoiceWebSocketEndpoint
         var stateLock = new object();
         long turnSeq = 0;
         CancellationTokenSource? activeTurnCts = null;
+        CancellationTokenSource? activeSttCts = null;
         Guid? boundSessionId = null;
         bool externalAiConsent = false;
         bool cloudSpeechConsent = false;
@@ -188,11 +189,14 @@ public static class VoiceWebSocketEndpoint
         long CancelActiveTurn()
         {
             CancellationTokenSource? prev;
+            CancellationTokenSource? prevStt;
             long nextTurn;
             lock (stateLock)
             {
                 prev = activeTurnCts;
                 activeTurnCts = null;
+                prevStt = activeSttCts;
+                activeSttCts = null;
                 nextTurn = ++turnSeq;
             }
             if (prev is not null)
@@ -200,7 +204,49 @@ public static class VoiceWebSocketEndpoint
                 try { prev.Cancel(); } catch { }
                 prev.Dispose();
             }
+            if (prevStt is not null)
+            {
+                try { prevStt.Cancel(); } catch { }
+                prevStt.Dispose();
+            }
             return nextTurn;
+        }
+
+        CancellationTokenSource StartNewSttAttempt()
+        {
+            CancellationTokenSource? prevStt;
+            var nextStt = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            lock (stateLock)
+            {
+                prevStt = activeSttCts;
+                activeSttCts = nextStt;
+            }
+            if (prevStt is not null)
+            {
+                try { prevStt.Cancel(); } catch { }
+                prevStt.Dispose();
+            }
+            return nextStt;
+        }
+
+        bool HasActiveReplyTurn()
+        {
+            lock (stateLock)
+                return activeTurnCts is not null && !activeTurnCts.IsCancellationRequested;
+        }
+
+        void CompleteTurn(long completedTurnId)
+        {
+            CancellationTokenSource? done = null;
+            lock (stateLock)
+            {
+                if (turnSeq == completedTurnId && activeTurnCts is not null)
+                {
+                    done = activeTurnCts;
+                    activeTurnCts = null;
+                }
+            }
+            done?.Dispose();
         }
 
         (long TurnId, CancellationTokenSource Cts) StartNewTurn()
@@ -241,7 +287,18 @@ public static class VoiceWebSocketEndpoint
                 foreach (var segment in segments)
                 {
                     turnCt.ThrowIfCancellationRequested();
-                    var localRes = await speechWorker.SynthesizeAsync(segment, lang, turnCt);
+                    SpeechSynthesisOutcome localRes = new(503, DiagnosticCode: "not_attempted");
+                    // Bounded single retry on transient local worker errors (500/503/504) so valid replies are never silently dropped.
+                    for (int attempt = 0; attempt < 2; attempt++)
+                    {
+                        turnCt.ThrowIfCancellationRequested();
+                        localRes = await speechWorker.SynthesizeAsync(segment, lang, turnCt);
+                        if (localRes.StatusCode == 200 && localRes.WavBytes is { Length: > 44 })
+                            break;
+                        if (localRes.StatusCode is 400 or 401 or 403 || attempt == 1)
+                            break;
+                        await Task.Delay(250, turnCt);
+                    }
                     turnCt.ThrowIfCancellationRequested();
                     if (localRes.StatusCode == 200 && localRes.WavBytes is { Length: > 44 })
                     {
@@ -264,13 +321,13 @@ public static class VoiceWebSocketEndpoint
                     else
                     {
                         lastDiag = localRes.DiagnosticCode ?? $"worker_http_{localRes.StatusCode}";
-                        logger.LogWarning("Local speech segment {Idx}/{Total} failed ({Diag}).", sentCount + 1, segments.Count, lastDiag);
+                        logger.LogWarning("Local speech segment {Idx}/{Total} failed after retry ({Diag}).", sentCount + 1, segments.Count, lastDiag);
                         break;
                     }
                 }
                 if (anyStreamed)
                 {
-                    await SendJsonAsync(new { type = "audio_end", turnId, provider = activeProvider, segmentsSent = sentCount }, turnCt);
+                    await SendJsonAsync(new { type = "audio_end", turnId, provider = activeProvider, segmentsSent = sentCount, totalSegments = segments.Count }, turnCt);
                     return;
                 }
                 // Explicit failure code when local worker failed before segment 0.
@@ -405,6 +462,10 @@ public static class VoiceWebSocketEndpoint
                 }
                 catch { }
             }
+            finally
+            {
+                CompleteTurn(turnId);
+            }
         }
 
         // Initial capability handshake
@@ -513,28 +574,39 @@ public static class VoiceWebSocketEndpoint
                     case "speech_end":
                     {
                         // Client VAD detected end-of-utterance on buffered 16kHz PCM -> transcribe locally via Speech Worker.
+                        // CRITICAL (P13-08E): Do NOT cancel an in-flight AI reply / TTS turn BEFORE Faster-Whisper
+                        // confirms the audio actually contains real non-empty speech. Ambient noise returning ""
+                        // must never silently kill an active response!
                         var audioBytes = pcmBuffer.ToArray();
                         pcmBuffer.SetLength(0);
                         if (audioBytes.Length < 4800) break; // <150ms noise
 
-                        var (turnId, turnCts) = StartNewTurn();
+                        var sttCts = StartNewSttAttempt();
+                        var hadActiveReply = HasActiveReplyTurn();
                         _ = Task.Run(async () =>
                         {
                             try
                             {
-                                await SendJsonAsync(new { type = "state", state = "transcribing", turnId }, turnCts.Token);
-                                var stt = await speechWorker.TranscribePcm16Async(audioBytes, languageHint, turnCts.Token);
-                                turnCts.Token.ThrowIfCancellationRequested();
+                                if (!hadActiveReply)
+                                    await SendJsonAsync(new { type = "state", state = "transcribing" }, sttCts.Token);
+                                var stt = await speechWorker.TranscribePcm16Async(audioBytes, languageHint, sttCts.Token);
+                                sttCts.Token.ThrowIfCancellationRequested();
                                 var cleanText = (stt.Text ?? "").Trim();
                                 if (stt.StatusCode != 200 || string.IsNullOrWhiteSpace(cleanText))
                                 {
-                                    if (stt.StatusCode != 200)
+                                    if (!HasActiveReplyTurn())
                                     {
-                                        await SendJsonAsync(new { type = "error", turnId, code = stt.DiagnosticCode ?? "stt_error", message = "تعذر التعرف على الكلام محليًا.", recoverable = true }, turnCts.Token);
+                                        if (stt.StatusCode != 200)
+                                        {
+                                            await SendJsonAsync(new { type = "error", code = stt.DiagnosticCode ?? "stt_error", message = "تعذر التعرف على الكلام محليًا.", recoverable = true }, sttCts.Token);
+                                        }
+                                        await SendJsonAsync(new { type = "state", state = "listening" }, sttCts.Token);
                                     }
-                                    await SendJsonAsync(new { type = "state", state = "listening", turnId }, turnCts.Token);
                                     return;
                                 }
+
+                                // Real non-empty speech confirmed: now start a new authoritative turn.
+                                var (turnId, turnCts) = StartNewTurn();
                                 await SendJsonAsync(new { type = "transcript", turnId, text = cleanText, language = stt.Language ?? "ar", elapsedMs = stt.DurationMs }, turnCts.Token);
                                 bool delegated;
                                 lock (stateLock) delegated = clientHandlesTranscript;
@@ -560,7 +632,7 @@ public static class VoiceWebSocketEndpoint
                             }
                         }
                         var (turnId, turnCts) = StartNewTurn();
-                        _ = ProcessTranscriptTurnAsync(text, turnId, turnCts.Token);
+                        _ = Task.Run(() => ProcessTranscriptTurnAsync(text, turnId, turnCts.Token), CancellationToken.None);
                         break;
                     }
 
@@ -579,6 +651,10 @@ public static class VoiceWebSocketEndpoint
                                 await SynthesizeAndStreamAsync(text, lang, turnId, allowGroq, turnCts.Token);
                             }
                             catch (OperationCanceledException) { }
+                            finally
+                            {
+                                CompleteTurn(turnId);
+                            }
                         }, CancellationToken.None);
                         break;
                     }
@@ -632,8 +708,8 @@ public static class VoiceWebSocketEndpoint
         {
             if (sentence.Length <= maxSegmentChars)
             {
-                // Merge tiny fragments (< 18 chars) with previous segment if combined stays within budget
-                if (result.Count > 0 && sentence.Length < 18 && result[^1].Length + 1 + sentence.Length <= maxSegmentChars)
+                // Merge brief opening clauses (< 26 chars, e.g. "تم رصد وجودك.") with the next sentence if combined stays within budget.
+                if (result.Count > 0 && (sentence.Length < 26 || result[^1].Length < 26) && result[^1].Length + 1 + sentence.Length <= maxSegmentChars)
                     result[^1] = result[^1] + " " + sentence;
                 else
                     result.Add(sentence);
@@ -654,6 +730,8 @@ public static class VoiceWebSocketEndpoint
             }
             if (remaining.Length > 0) result.Add(remaining);
         }
+        // Filter out any punctuation-only or symbol-only fragments that carry no speakable letters/digits.
+        result.RemoveAll(s => !s.Any(char.IsLetterOrDigit));
         return result;
     }
 }

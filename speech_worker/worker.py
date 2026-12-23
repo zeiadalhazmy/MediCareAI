@@ -395,6 +395,8 @@ class SpeechEngineState:
                             nfe_step=self.silma_nfe_step,
                         )
                 wav_bytes = _float_audio_to_wav_bytes(wav_arr, int(sr))
+                if len(wav_bytes) <= 44:
+                    raise HTTPException(status_code=500, detail="Generated empty audio")
             else:
                 chunks = list(self.piper.synthesize(clean))
                 pcm = b"".join(c.audio_int16_bytes for c in chunks)
@@ -421,6 +423,9 @@ class SpeechEngineState:
 
 def _float_audio_to_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
     arr = np.asarray(samples, dtype=np.float32).squeeze()
+    if arr.ndim == 0 or arr.size == 0:
+        return b""
+    arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
     arr = np.clip(arr, -1.0, 1.0)
     pcm16 = (arr * 32767.0).astype(np.int16)
     buf = io.BytesIO()

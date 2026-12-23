@@ -1226,3 +1226,61 @@ test('P13-08D: guidedExam announces disconnect only once and recovers cleanly on
   // Reconnecting resumes the examination step cleanly
   assert.equal(exam.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 95000 })?.key, 'presence');
 });
+
+test('P13-08E: voiceSocket protects thinking/synthesizing state (robotBusy) from ambient noise false cancellation', async () => {
+  const { createVoiceSocketClient } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceSocket.js');
+  let now = 2000;
+  const sent = [];
+  let wsInstance = null;
+  let audioProc = null;
+
+  class FakeWebSocket {
+    constructor(url) { this.url = url; this.readyState = 1; wsInstance = this; }
+    send(data) { sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  class FakeMicContext {
+    constructor() { this.state = 'running'; this.sampleRate = 16000; }
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    createMediaStreamSource() { return { connect() {} }; }
+    createGain() { return { gain: { value: 0 }, connect() {} }; }
+    createScriptProcessor() { audioProc = { connect() {}, disconnect() {}, onaudioprocess: null }; return audioProc; }
+  }
+
+  const fakeHost = {
+    location: { protocol: 'https:', host: '127.0.0.1:5443' },
+    performance: { now: () => now },
+    setTimeout,
+    clearTimeout,
+    WebSocket: FakeWebSocket,
+    AudioContext: FakeMicContext,
+    navigator: { mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop() {}, onended: null }] }) } },
+  };
+
+  const client = createVoiceSocketClient(fakeHost);
+  let bargeIns = 0;
+  const p = client.connect({ onBargeIn: () => { bargeIns++; } });
+  wsInstance.onmessage({ data: JSON.stringify({ type: 'ready', localSpeechAvailable: true }) });
+  await p;
+  assert.equal(await client.startMicCapture(), true);
+
+  // While robot is busy (thinking / synthesizing Segment 0), low-level ambient noise (0.035) MUST NOT trigger onset or speech_end!
+  client.setRobotBusy(true);
+  const ambientNoise = new Float32Array(2048).fill(0.035);
+  for (let i = 0; i < 6; i++) {
+    now += 100;
+    audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => ambientNoise } });
+  }
+  assert.equal(bargeIns, 0, 'Ambient noise during robotBusy must not trigger barge-in');
+  assert.equal(sent.filter((x) => typeof x === 'string' && (x.includes('speech_end') || x.includes('barge_in'))).length, 0);
+
+  // Genuine sustained loud user speech during robotBusy MUST still interrupt cleanly
+  const loudSpeech = new Float32Array(2048).fill(0.22);
+  for (let i = 0; i < 4; i++) {
+    now += 100;
+    audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudSpeech } });
+  }
+  assert.equal(bargeIns, 1, 'Genuine sustained user speech during robotBusy must trigger barge-in');
+  client.disconnect();
+});

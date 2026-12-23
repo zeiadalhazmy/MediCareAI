@@ -60,6 +60,7 @@ export function createVoiceSocketClient(host = globalThis) {
   let serverReadyInfo = null;
   let activeCallbacks = null;
   let robotSpeaking = false;
+  let robotBusy = false;
   let robotSpeakingSince = 0;
   let robotEndedAt = 0;
   let muted = false;
@@ -182,9 +183,9 @@ export function createVoiceSocketClient(host = globalThis) {
         if (!userSpeaking) {
           pushPreRoll(pcm16);
 
-          if (robotSpeaking) {
+          if (robotSpeaking || robotBusy) {
             // Suppress initial playback acoustic spike while AEC converges.
-            if (now - robotSpeakingSince < PLAYBACK_GRACE_MS) {
+            if (robotSpeaking && now - robotSpeakingSince < PLAYBACK_GRACE_MS) {
               bargeInCandidateSince = 0;
               return;
             }
@@ -192,12 +193,13 @@ export function createVoiceSocketClient(host = globalThis) {
             if (rms >= bargeThreshold) {
               if (bargeInCandidateSince === 0) bargeInCandidateSince = now;
               if (now - bargeInCandidateSince >= BARGE_IN_SUSTAIN_MS) {
-                // Genuine sustained user interruption during robot speech!
+                // Genuine sustained user interruption during robot speech or synthesis!
                 bargeInCandidateSince = 0;
                 userSpeaking = true;
                 speechStartedAt = now;
                 lastVoiceAt = now;
                 robotSpeaking = false;
+                robotBusy = false;
                 robotEndedAt = 0;
                 sendJson({ type: 'barge_in' });
                 activeCallbacks?.onBargeIn?.();
@@ -380,6 +382,7 @@ export function createVoiceSocketClient(host = globalThis) {
     clearReconnectTimer();
     connected = false;
     robotSpeaking = false;
+    robotBusy = false;
     robotSpeakingSince = 0;
     robotEndedAt = 0;
     serverReadyInfo = null;
@@ -415,6 +418,10 @@ export function createVoiceSocketClient(host = globalThis) {
     speakLocal: (text, allowGroq = true) => sendJson({ type: 'speak_local', text, allowGroq }),
     bargeIn: () => sendJson({ type: 'barge_in' }),
     cancel: () => sendJson({ type: 'cancel' }),
+    setRobotBusy: (v) => {
+      robotBusy = Boolean(v);
+      if (!robotBusy) bargeInCandidateSince = 0;
+    },
     setRobotSpeaking: (v) => {
       const next = Boolean(v);
       if (next && !robotSpeaking) {
@@ -425,6 +432,7 @@ export function createVoiceSocketClient(host = globalThis) {
         bargeInCandidateSince = 0;
       }
       robotSpeaking = next;
+      if (next) robotBusy = true;
     },
     setMuted: (v) => {
       muted = Boolean(v);

@@ -138,6 +138,7 @@ export function mountApp(root, deps = {}) {
     },
     voiceExamStep: null,
     lastCompletedSnapshot: null,
+    showHistoricalResults: false,
   };
 
   let authEpoch = 0;
@@ -278,11 +279,18 @@ export function mountApp(root, deps = {}) {
     }
   }
 
+  function isMeasurementQuery(text) {
+    return /(?:قياس|قياسات|نتائج|نتيجة|نبض|النبض|حرارة|الحرارة|أكسجين|الأكسجين|فحص|معدل|تشبع|result|pulse|heart|temp|spo2|exam|reading)/iu.test(
+      String(text ?? ''),
+    );
+  }
+
   function stopTtsOps() {
     bargeIn.stop();
     cloudSpeech.stop();
     localSpeech.stop();
     voiceSocket.setRobotSpeaking(false);
+    voiceSocket.setRobotBusy?.(false);
     ttsSeq += 1;
     activeTtsOp = null;
     voice.stopSpeaking();
@@ -468,6 +476,9 @@ export function mountApp(root, deps = {}) {
     });
     if (decision.action !== 'speak') return;
 
+    if (cue.key === 'complete') {
+      state.showHistoricalResults = true;
+    }
     state.voiceLastGuidance = cue.text;
     state.voiceExamStep = cue.key;
     // Use the exact same female voice pipeline for ALL exam guidance (including offline notice).
@@ -530,6 +541,7 @@ export function mountApp(root, deps = {}) {
     if (destroyed || opEpoch !== authEpoch) return;
     bargeIn.stop();
     voiceSocket.setRobotSpeaking(false);
+    voiceSocket.setRobotBusy?.(false);
     activeTtsOp = null;
     if (state.voiceExamStep === 'greeting') state.voiceExamStep = null;
 
@@ -601,6 +613,7 @@ export function mountApp(root, deps = {}) {
       coordinator.setState('speaking', priority);
       state.voiceAssistantStatus = 'speaking';
       state.voiceAssistantError = null;
+      voiceSocket.setRobotBusy?.(true);
       syncVoiceSocketConfig();
       render();
       voiceSocket.speakLocal(text, allowCloud);
@@ -859,6 +872,7 @@ export function mountApp(root, deps = {}) {
       } else if (action.actionType === 'finish_exam') {
         await handleEndSession('completed');
         if (destroyed || opEpoch !== authEpoch) return;
+        if (!state.sessionError) state.showHistoricalResults = true;
         const msg = state.sessionError
           ? `تعذر إنهاء الجلسة: ${state.sessionError}`
           : 'تم إنهاء جلسة الفحص وحفظ نتائجها.';
@@ -1011,6 +1025,12 @@ export function mountApp(root, deps = {}) {
       return;
     }
 
+    // Show historical measurements ONLY when explicitly requested during ordinary conversation;
+    // hide previous results cleanly when the user moves on to unrelated topics.
+    if (productExperience && !activeSession()) {
+      state.showHistoricalResults = isMeasurementQuery(trimmed);
+    }
+
     // When authenticated WSS /ws/voice is active in product mode, send directly over WSS
     // so AI reply + sentence-pipelined SILMA TTS WAV chunks stream back without HTTP round-trips.
     if (productExperience && voiceSocket.isConnected()) {
@@ -1018,6 +1038,7 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantError = null;
       state.voiceAssistantStatus = 'processing';
       coordinator.setState('thinking');
+      voiceSocket.setRobotBusy?.(true);
       syncVoiceSocketConfig();
       render();
       voiceSocket.sendUtteranceText(trimmed, ctxSession?.id ?? null);
@@ -1142,10 +1163,12 @@ export function mountApp(root, deps = {}) {
             coordinator.setState('transcribing');
             render();
           } else if (nextSt === 'thinking') {
+            voiceSocket.setRobotBusy?.(true);
             state.voiceAssistantStatus = 'processing';
             coordinator.setState('thinking');
             render();
           } else if (nextSt === 'listening' && state.voiceAssistantStatus !== 'speaking') {
+            voiceSocket.setRobotBusy?.(false);
             state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'listening';
             coordinator.setState(state.voiceAssistantStatus);
             render();
@@ -1165,6 +1188,7 @@ export function mountApp(root, deps = {}) {
           cloudSpeech.stop();
           voice.stopSpeaking();
           voiceSocket.setRobotSpeaking(false);
+          voiceSocket.setRobotBusy?.(false);
           activeWsTurnId = null;
           wsStreamToken = null;
           activeTtsOp = null;
@@ -1187,6 +1211,7 @@ export function mountApp(root, deps = {}) {
           if (msg.examSnapshot && msg.examSnapshot.hasAnyAcceptedMeasurement) {
             state.lastCompletedSnapshot = msg.examSnapshot;
           }
+          voiceSocket.setRobotBusy?.(true);
           state.voiceCaption = msg.spokenReply || msg.reply || state.voiceCaption;
           state.voiceAssistantStatus = 'speaking';
           coordinator.setState('speaking', msg.isEmergency ? SPEECH_PRIORITY.EMERGENCY : SPEECH_PRIORITY.USER_REPLY);
@@ -1240,6 +1265,7 @@ export function mountApp(root, deps = {}) {
           localSpeech.stop();
           cloudSpeech.stop();
           voiceSocket.setRobotSpeaking(false);
+          voiceSocket.setRobotBusy?.(false);
           activeWsTurnId = null;
           wsStreamToken = null;
         },
@@ -1260,6 +1286,8 @@ export function mountApp(root, deps = {}) {
         },
         onError: (msg) => {
           if (destroyed || opEpoch !== authEpoch) return;
+          voiceSocket.setRobotSpeaking(false);
+          voiceSocket.setRobotBusy?.(false);
           if (msg?.code === 'external_ai_consent_required') {
             state.voiceConsentModalOpen = true;
             state.voiceAssistantStatus = 'ready';
@@ -1734,6 +1762,7 @@ export function mountApp(root, deps = {}) {
     writeSessionFlag('medicare_voice_session_greeted', null);
     state.voiceExamStep = null;
     state.lastCompletedSnapshot = null;
+    state.showHistoricalResults = false;
     cloudSpeech.dispose();
     localSpeech.dispose();
     voiceSocket.disconnect();
@@ -3471,23 +3500,36 @@ export function mountApp(root, deps = {}) {
     const device = selectedDevice();
     const online = Boolean(device?.active && device.connectionStatus === 'online');
     const active = activeSession();
+    const showLiveExam = Boolean(active && online);
     const results = [];
     const progress = examGuidance.progress?.();
-    const serverSnap =
-      (active && state.selectedSessionDetails?.session?.id === active.id ? state.selectedSessionDetails.snapshot : null) ??
-      (!active && state.lastCompletedSnapshot?.deviceId === device?.deviceId ? state.lastCompletedSnapshot : null);
+    const liveSnap = showLiveExam && state.selectedSessionDetails?.session?.id === active.id
+      ? state.selectedSessionDetails.snapshot
+      : null;
+    const histSnap = !active && state.showHistoricalResults && state.lastCompletedSnapshot?.deviceId === device?.deviceId
+      ? state.lastCompletedSnapshot
+      : null;
+    const serverSnap = liveSnap ?? histSnap;
 
-    const resolvedMetrics = {
-      temperatureC:
-        serverSnap?.surfaceTemperatureC?.value ??
-        (active && progress?.sessionId === active.id ? progress.results.temperatureC : null),
-      heartRateBpm:
-        serverSnap?.heartRateBpm?.value ??
-        (active && progress?.sessionId === active.id ? progress.results.heartRateBpm : null),
-      spo2Percent:
-        serverSnap?.spo2Percent?.value ??
-        (active && progress?.sessionId === active.id ? progress.results.spo2Percent : null),
-    };
+    const resolvedMetrics = showLiveExam
+      ? {
+          temperatureC:
+            liveSnap?.surfaceTemperatureC?.value ??
+            (progress?.sessionId === active.id ? progress.results.temperatureC : null),
+          heartRateBpm:
+            liveSnap?.heartRateBpm?.value ??
+            (progress?.sessionId === active.id ? progress.results.heartRateBpm : null),
+          spo2Percent:
+            liveSnap?.spo2Percent?.value ??
+            (progress?.sessionId === active.id ? progress.results.spo2Percent : null),
+        }
+      : histSnap
+        ? {
+            temperatureC: histSnap.surfaceTemperatureC?.value ?? null,
+            heartRateBpm: histSnap.heartRateBpm?.value ?? null,
+            spo2Percent: histSnap.spo2Percent?.value ?? null,
+          }
+        : { temperatureC: null, heartRateBpm: null, spo2Percent: null };
 
     for (const [field, label, unit, decimals] of [
       ['temperatureC', 'حرارة السطح', '°C', 1],
@@ -3500,26 +3542,31 @@ export function mountApp(root, deps = {}) {
       }
     }
 
+    // Never display disconnected examination banners over the robot during ordinary conversation.
     const guidance = root.querySelector('#product-guided-progress');
     if (guidance) {
-      const current = active && progress?.sessionId === active.id;
+      const current = showLiveExam && progress?.sessionId === active.id && !progress.offline;
       guidance.hidden = !current;
       if (current) {
         const step = progress.step;
-        const heading = progress.offline ? 'الفحص متوقف مؤقتًا' : step >= 3 ? 'اكتملت القياسات التجريبية' : `الخطوة ${step + 1} من 3`;
+        const heading = step >= 3 ? 'اكتملت القياسات التجريبية' : `الخطوة ${step + 1} من 3`;
         setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(progress.instruction)}</span><div class="product-guided-track" aria-hidden="true">${[0,1,2].map(i => `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('')}</div>`);
       } else setHtmlIfChanged(guidance, '');
     }
     const result = root.querySelector('#product-result');
     if (result) {
       result.hidden = results.length === 0;
-      const resultFoot = active ? 'قياسات تجريبية' : 'نتيجة آخر فحص تجريبي';
-      setHtmlIfChanged(result, results.join('') + `<small>${resultFoot}</small>`);
+      const isHistorical = !showLiveExam && Boolean(histSnap);
+      const headerHtml = isHistorical
+        ? `<div class="product-result-head"><span>نتائج فحص سابق</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
+        : `<div class="product-result-head"><span>قياسات مباشرة</span></div>`;
+      const resultFoot = isHistorical ? 'سجل تاريخي — ليست قراءة حالية' : 'قياسات تجريبية مباشرة';
+      setHtmlIfChanged(result, headerHtml + results.join('') + `<small>${resultFoot}</small>`);
     }
     const activeExamStepKey =
       state.voiceExamStep === 'greeting'
         ? 'greeting'
-        : active && progress?.sessionId === active.id
+        : showLiveExam && progress?.sessionId === active.id && !progress.offline
           ? ['presence', 'temperature', 'pulse', 'complete'][Math.min(3, progress.step)]
           : results.length > 0
             ? 'complete'
@@ -3694,6 +3741,10 @@ export function mountApp(root, deps = {}) {
         break;
       case 'toggle-captions':
         state.showVoiceCaptions = !state.showVoiceCaptions;
+        updateProductRobot();
+        break;
+      case 'dismiss-result-card':
+        state.showHistoricalResults = false;
         updateProductRobot();
         break;
       case 'voice-mic-toggle':
