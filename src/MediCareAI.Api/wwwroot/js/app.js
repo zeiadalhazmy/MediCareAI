@@ -3259,7 +3259,7 @@ export function mountApp(root, deps = {}) {
           showingSummaries
             ? renderSummariesSection()
             : `
-        <div class="segmented" role="tablist" aria-label="نوع سجل القياسات" style="margin-bottom:10px">
+        <div class="segmented history-sub-tabs" role="tablist" aria-label="نوع سجل القياسات">
           <button type="button" role="tab" aria-selected="${state.historyView === 'session'}" class="seg-btn ${
             state.historyView === 'session' ? 'seg-btn-active' : ''
           }" data-action="history-view" data-view="session">

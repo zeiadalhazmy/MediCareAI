@@ -438,6 +438,9 @@
 }
 
 /* Conversation memory & history UX inside Results tab */
+.history-sub-tabs {
+  margin-bottom: 10px;
+}
 .summary-toolbar {
   display: flex;
   flex-wrap: wrap;
