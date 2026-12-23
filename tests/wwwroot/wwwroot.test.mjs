@@ -1284,3 +1284,140 @@ test('P13-08E: voiceSocket protects thinking/synthesizing state (robotBusy) from
   assert.equal(bargeIns, 1, 'Genuine sustained user speech during robotBusy must trigger barge-in');
   client.disconnect();
 });
+
+test('P13-09: cloudSpeech fires onSegmentStart synchronized to scheduled startAt and cancels timers on stop()', async () => {
+  const { createCloudSpeechPlayer } = await import('../../src/MediCareAI.Api/wwwroot/js/cloudSpeech.js');
+  let ctxTime = 5.0;
+  const scheduledTimers = [];
+  const clearedTimers = new Set();
+  let nextTid = 1;
+
+  class SyncAudioContext {
+    constructor() { this.state = 'running'; }
+    get currentTime() { return ctxTime; }
+    resume() { return Promise.resolve(); }
+    close() { this.state = 'closed'; return Promise.resolve(); }
+    createAnalyser() { return { fftSize: 512, connect() {}, disconnect() {}, getFloatTimeDomainData() {} }; }
+    decodeAudioData(buf) {
+      const view = new Uint8Array(buf);
+      return Promise.resolve({ duration: view[0] === 1 ? 1.2 : 0.8 });
+    }
+    createBufferSource() {
+      return { buffer: null, onended: null, connect() {}, disconnect() {}, start() {}, stop() {} };
+    }
+  }
+
+  const fakeHost = {
+    AudioContext: SyncAudioContext,
+    setTimeout: (fn, delay) => {
+      const id = nextTid++;
+      scheduledTimers.push({ id, fn, delay });
+      return id;
+    },
+    clearTimeout: (id) => clearedTimers.add(id),
+  };
+
+  const player = createCloudSpeechPlayer(() => Promise.reject(new Error('unused')), fakeHost);
+  const shownSegments = [];
+  const tok = player.beginStream({
+    onSegmentStart: (idx, text) => shownSegments.push({ idx, text }),
+  });
+
+  const wav1 = new Uint8Array(64); wav1[0] = 1;
+  const wav2 = new Uint8Array(64); wav2[0] = 2;
+  player.enqueueWavBuffer(wav1.buffer, tok, { index: 0, text: 'الجملة الأولى.' });
+  player.enqueueWavBuffer(wav2.buffer, tok, { index: 1, text: 'الجملة الثانية.' });
+  await new Promise((r) => setTimeout(r, 25));
+
+  // Segment 0 starts immediately (~8ms <= 12ms); Segment 1 is delayed ~1208ms until Segment 0 finishes!
+  assert.deepEqual(shownSegments, [{ idx: 0, text: 'الجملة الأولى.' }]);
+  assert.equal(scheduledTimers.length, 1);
+  assert.ok(scheduledTimers[0].delay >= 1180 && scheduledTimers[0].delay <= 1250);
+
+  // If user interrupts before Segment 1 begins, stop() MUST clear Segment 1's caption timer!
+  player.stop();
+  assert.ok(clearedTimers.has(scheduledTimers[0].id));
+  scheduledTimers[0].fn(); // even if host fired late, token mismatch drops it
+  assert.equal(shownSegments.length, 1, 'Cancelled segment caption must never appear');
+  player.dispose();
+});
+
+test('P13-09: voiceSocket uses 1024-sample frames, adaptive endpointing (430ms vs 560ms), and forwards audio_segment + metrics', async () => {
+  const { createVoiceSocketClient } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceSocket.js');
+  let now = 5000;
+  let capturedBufferSize = 0;
+  const sent = [];
+  let wsInstance = null;
+  let audioProc = null;
+
+  class FakeWebSocket {
+    constructor(url) { this.url = url; this.readyState = 1; wsInstance = this; }
+    send(data) { sent.push(data); }
+    close() { this.readyState = 3; }
+  }
+  class FakeMicContext {
+    constructor() { this.state = 'running'; this.sampleRate = 16000; }
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    createMediaStreamSource() { return { connect() {} }; }
+    createGain() { return { gain: { value: 0 }, connect() {} }; }
+    createScriptProcessor(size) {
+      capturedBufferSize = size;
+      audioProc = { connect() {}, disconnect() {}, onaudioprocess: null };
+      return audioProc;
+    }
+  }
+
+  const fakeHost = {
+    location: { protocol: 'https:', host: '127.0.0.1:5443' },
+    performance: { now: () => now },
+    setTimeout,
+    clearTimeout,
+    WebSocket: FakeWebSocket,
+    AudioContext: FakeMicContext,
+    navigator: { mediaDevices: { getUserMedia: () => Promise.resolve({ getTracks: () => [{ stop() {}, onended: null }] }) } },
+  };
+
+  const segments = [];
+  const metrics = [];
+  const client = createVoiceSocketClient(fakeHost);
+  const conn = client.connect({
+    onAudioSegment: (m) => segments.push(m),
+    onMetrics: (m) => metrics.push(m),
+  });
+  wsInstance.onmessage({ data: JSON.stringify({ type: 'ready', localSpeechAvailable: true }) });
+  await conn;
+  assert.equal(await client.startMicCapture(), true);
+  assert.equal(capturedBufferSize, 1024, 'Must use 1024-sample frames for lower capture latency');
+
+  // Verify audio_segment and metrics forwarding
+  wsInstance.onmessage({ data: JSON.stringify({ type: 'audio_start', turnId: 9, provider: 'silma-tts-v1' }) });
+  wsInstance.onmessage({ data: JSON.stringify({ type: 'audio_segment', turnId: 9, index: 0, text: 'أهلًا بك.' }) });
+  wsInstance.onmessage({ data: JSON.stringify({ type: 'metrics', turnId: 9, llmTtftMs: 180, firstAudioMs: 920 }) });
+  assert.equal(segments.length, 1);
+  assert.equal(segments[0].text, 'أهلًا بك.');
+  assert.equal(metrics.length, 1);
+  assert.equal(metrics[0].firstAudioMs, 920);
+
+  // Brief utterance (100ms speech): a 450ms natural Arabic pause must NOT prematurely trigger speech_end (< 560ms)
+  const speech = new Float32Array(1024).fill(0.15);
+  const silence = new Float32Array(1024).fill(0.001);
+  now += 25; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => speech } });
+  now += 25; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => speech } }); // onset after 2 frames
+  now += 50; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => speech } });
+  now += 450; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => silence } });
+  assert.equal(sent.filter((x) => typeof x === 'string' && x.includes('speech_end')).length, 0, 'Natural pause after brief opening must not cut off early');
+
+  // Continuing past 560ms finishes brief utterance
+  now += 140; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => silence } });
+  assert.equal(sent.filter((x) => typeof x === 'string' && x.includes('speech_end')).length, 1);
+
+  // Longer utterance (>= 420ms speech): endpoints snappily at 430ms silence!
+  now += 50; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => speech } });
+  now += 25; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => speech } });
+  now += 500; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => speech } });
+  now += 440; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => silence } });
+  assert.equal(sent.filter((x) => typeof x === 'string' && x.includes('speech_end')).length, 2, 'Substantive utterance must endpoint promptly around 430ms');
+
+  client.disconnect();
+});

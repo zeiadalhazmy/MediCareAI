@@ -25,6 +25,17 @@ public sealed record AssistantChatOutcome(
     string? ProviderStatus = null,
     Exception? FailureException = null);
 
+public sealed record PreparedVoiceStream(
+    AssistantChatOutcome? ImmediateOutcome,
+    AiPromptContext? PromptContext = null,
+    string Language = "ar",
+    SessionContextSummary? Summary = null,
+    ExamResultSnapshot? Snapshot = null,
+    Guid? SessionId = null,
+    string? DeviceId = null,
+    IReadOnlyList<string>? SafetyFlags = null,
+    IDisposable? ConcurrencyLease = null);
+
 public sealed class AssistantUseCases(
     ISimulationStore store,
     IAiProvider provider,
@@ -37,12 +48,170 @@ public sealed class AssistantUseCases(
     private int voiceRequests;
     private readonly SemaphoreSlim voiceConcurrency = new(2, 2);
 
-    public Task<AssistantChatOutcome> ChatAsync(AssistantChatRequest input, CancellationToken requestAborted) =>
-        ChatCoreAsync(input, null, false, requestAborted);
+    public IAiProvider Provider => provider;
+    public TimeSpan ProviderTimeout => providerTimeout;
 
-    public Task<AssistantChatOutcome> VoiceAsync(VoiceConversationRequest input, CancellationToken requestAborted) =>
+    public Task<AssistantChatOutcome> ChatAsync(AssistantChatRequest input, CancellationToken requestAborted) =>
+        ChatCoreAsync(input, null, false, null, requestAborted);
+
+    public Task<AssistantChatOutcome> VoiceAsync(
+        VoiceConversationRequest input,
+        CancellationToken requestAborted,
+        IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null) =>
         ChatCoreAsync(new AssistantChatRequest(input.SessionId, input.Message, ExternalAiConsent: input.ExternalAiConsent,
-            Channel: AssistantPolicy.VoiceChannel), input.History, true, requestAborted);
+            Channel: AssistantPolicy.VoiceChannel), input.History, true, historicalContext, requestAborted);
+
+    /// <summary>
+    /// Validates, checks deterministic emergency override, checks consent and concurrency,
+    /// and prepares an authorized AiPromptContext for real-time SSE streaming over /ws/voice.
+    /// </summary>
+    public PreparedVoiceStream PrepareVoiceStream(
+        VoiceConversationRequest input,
+        IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null)
+    {
+        var req = new AssistantChatRequest(
+            input.SessionId,
+            input.Message,
+            ExternalAiConsent: input.ExternalAiConsent,
+            Channel: AssistantPolicy.VoiceChannel);
+        var errors = ValidateCoreInput(req, input.History, transient: true);
+        if (errors.Count > 0)
+            return new PreparedVoiceStream(new AssistantChatOutcome(AssistantChatStatus.ValidationFailed, ValidationErrors: errors));
+
+        var sessionId = req.SessionId;
+        var message = req.Message!.Trim();
+        var details = sessionId.HasValue ? store.SessionDetails(sessionId.Value) : null;
+        if (sessionId.HasValue && details is null)
+            return new PreparedVoiceStream(new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found."));
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var summary = details is null
+            ? new SessionContextSummary("none", 0, null, null, "unavailable", false,
+                ["temperatureC", "heartRateBpm", "spo2Percent", "objectDetected"], [])
+            : SessionContextEvaluator.Evaluate(details, nowUtc, staleThreshold);
+        var snapshot = details is null
+            ? null
+            : ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+        var assessment = AssistantPolicy.Assess(message);
+        var language = AssistantPolicy.DetectLanguage(message);
+
+        // Deterministic emergency override ALWAYS fires BEFORE any external LLM call or streaming.
+        if (assessment.IsEmergency)
+        {
+            var emergencyReply = AssistantPolicy.BuildEmergencyReply(language);
+            var emergencySpoken = SpeechTextFormatter.FormatForSpeech(emergencyReply, language);
+            var emergencyReplyId = Guid.NewGuid();
+            var emergencyTimestamp = DateTimeOffset.UtcNow;
+            IReadOnlyList<string> emergencyFlags = [.. assessment.SafetyFlags, "transient_voice"];
+            return new PreparedVoiceStream(new AssistantChatOutcome(
+                AssistantChatStatus.Ok,
+                Response: new AssistantChatResponse(
+                    emergencyReplyId,
+                    sessionId,
+                    details?.Session.DeviceId,
+                    language,
+                    emergencyReply,
+                    "policy",
+                    "emergency_override",
+                    true,
+                    emergencyTimestamp,
+                    summary,
+                    emergencyFlags,
+                    Persisted: false,
+                    SpokenReply: emergencySpoken,
+                    Channel: AssistantPolicy.VoiceChannel,
+                    ExamSnapshot: snapshot)));
+        }
+
+        if (provider.RequiresExternalConsent && !req.ExternalAiConsent)
+        {
+            var consentMsg = string.Equals(language, "en", StringComparison.Ordinal)
+                ? "Explicit consent is required before sending anonymized session measurement context to the external AI provider. Local session data and emergency guidance remain available."
+                : "يلزم تأكيد الموافقة الصريحة قبل إرسال سياق القراءات التجريبية (دون بيانات شخصية) إلى مزود الذكاء الاصطناعي الخارجي. تبقى القراءات المحلية وإرشادات الطوارئ متاحة.";
+            return new PreparedVoiceStream(new AssistantChatOutcome(
+                AssistantChatStatus.ConsentRequired,
+                ErrorMessage: consentMsg,
+                ProviderName: provider.Name,
+                ProviderStatus: "consent_required"));
+        }
+
+        if (!TryReserveVoiceRequest() || !voiceConcurrency.Wait(0))
+            return new PreparedVoiceStream(new AssistantChatOutcome(AssistantChatStatus.LimitReached, ErrorMessage: "المساعد مشغول مؤقتًا. حاول بعد قليل."));
+
+        IReadOnlyList<AssistantMessageRecord> recentHistory = (input.History ?? [])
+            .Select(turn => new AssistantMessageRecord(Guid.Empty, turn!.Role!, turn.Content!, "transient", nowUtc))
+            .ToArray();
+        var latestReading = details is not null && details.Readings.Count > 0 ? details.Readings[^1] : null;
+        var promptContext = new AiPromptContext(
+            details?.Session,
+            latestReading,
+            summary,
+            recentHistory,
+            message,
+            assessment.SafetyFlags,
+            AssistantPolicy.VoiceChannel,
+            snapshot,
+            historicalContext);
+
+        return new PreparedVoiceStream(
+            ImmediateOutcome: null,
+            PromptContext: promptContext,
+            Language: language,
+            Summary: summary,
+            Snapshot: snapshot,
+            SessionId: sessionId,
+            DeviceId: details?.Session.DeviceId,
+            SafetyFlags: [.. assessment.SafetyFlags, "transient_voice"],
+            ConcurrencyLease: new SemaphoreReleaseGuard(voiceConcurrency));
+    }
+
+    public AssistantChatOutcome MapStreamingFailure(Exception ex) => ex switch
+    {
+        AiProviderUnavailableException => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderUnavailable,
+            ErrorMessage: "خدمة المساعد الذكي غير متاحة أو غير مهيأة حاليًا؛ يمكنك متابعة استعراض الجلسة والقراءات المحلية بشكل طبيعي.",
+            ProviderName: provider.Name,
+            ProviderStatus: "unavailable"),
+        AiProviderException apiEx => MapProviderException(apiEx, provider.Name),
+        OperationCanceledException cancelEx => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderTimeout,
+            ErrorMessage: "انتهت مهلة انتظار رد المساعد الذكي؛ تبقى القياسات والجلسة المحلية متاحة ويمكنك المحاولة لاحقًا.",
+            ProviderName: provider.Name,
+            ProviderStatus: "timeout",
+            FailureException: cancelEx),
+        _ => new AssistantChatOutcome(
+            AssistantChatStatus.ProviderError,
+            ErrorMessage: "تعذر توليد رد المساعد الذكي مؤقتًا؛ تبقى القراءات وسجل الجلسة متاحين محليًا.",
+            ProviderName: provider.Name,
+            ProviderStatus: "error",
+            FailureException: ex)
+    };
+
+    private sealed class SemaphoreReleaseGuard(SemaphoreSlim sem) : IDisposable
+    {
+        private int _released;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _released, 1) == 0)
+                sem.Release();
+        }
+    }
+
+    private static Dictionary<string, string[]> ValidateCoreInput(
+        AssistantChatRequest input,
+        IReadOnlyList<VoiceConversationTurn?>? history,
+        bool transient)
+    {
+        var errors = AssistantPolicy.ValidateInput(input);
+        if (transient && input.SessionId is null) errors.Remove("sessionId");
+        if (transient && history is not null &&
+            (history.Count > 6 || history.Count % 2 != 0 ||
+             history.Select((turn, i) => turn is null || turn.Role != (i % 2 == 0 ? "user" : "assistant")
+                || string.IsNullOrWhiteSpace(turn.Content) || turn.Content.Length > AssistantPolicy.MaxMessageLength
+                || turn.Content.Any(ch => char.IsControl(ch) && ch is not ('\n' or '\r' or '\t'))).Any(invalid => invalid)))
+            errors["history"] = ["Provide up to three complete user/assistant turns, each at most 1000 characters."];
+        return errors;
+    }
 
     private bool TryReserveVoiceRequest()
     {
@@ -62,16 +231,9 @@ public sealed class AssistantUseCases(
 
     private async Task<AssistantChatOutcome> ChatCoreAsync(
         AssistantChatRequest input, IReadOnlyList<VoiceConversationTurn?>? history,
-        bool transient, CancellationToken requestAborted)
+        bool transient, IReadOnlyList<HistoricalSummarySnippet>? historicalContext, CancellationToken requestAborted)
     {
-        var errors = AssistantPolicy.ValidateInput(input);
-        if (transient && input.SessionId is null) errors.Remove("sessionId");
-        if (transient && history is not null &&
-            (history.Count > 6 || history.Count % 2 != 0 ||
-             history.Select((turn, i) => turn is null || turn.Role != (i % 2 == 0 ? "user" : "assistant")
-                || string.IsNullOrWhiteSpace(turn.Content) || turn.Content.Length > AssistantPolicy.MaxMessageLength
-                || turn.Content.Any(ch => char.IsControl(ch) && ch is not ('\n' or '\r' or '\t'))).Any(invalid => invalid)))
-            errors["history"] = ["Provide up to three complete user/assistant turns, each at most 1000 characters."];
+        var errors = ValidateCoreInput(input, history, transient);
         if (errors.Count > 0)
             return new AssistantChatOutcome(AssistantChatStatus.ValidationFailed, ValidationErrors: errors);
 
@@ -168,7 +330,8 @@ public sealed class AssistantUseCases(
             message,
             assessment.SafetyFlags,
             channel,
-            snapshot);
+            snapshot,
+            historicalContext);
 
         if (transient && (!TryReserveVoiceRequest() || !voiceConcurrency.Wait(0)))
             return new AssistantChatOutcome(AssistantChatStatus.LimitReached, ErrorMessage: "المساعد مشغول مؤقتًا. حاول بعد قليل.");

@@ -49,6 +49,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         EnsureLastSeenColumn(connection);
         InitializeSessions(connection);
         InitializeAssistant(connection);
+        InitializeConversationMemory(connection);
     }
 
     private static void EnsureLastSeenColumn(SqliteConnection connection)

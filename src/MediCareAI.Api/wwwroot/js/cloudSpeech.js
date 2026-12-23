@@ -10,6 +10,7 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
   let context = null, activeSources = [], analyser = null, samples = null, controller = null;
   let generation = 0;
   let streamState = null;
+  let segmentTimers = [];
   const phraseCache = new Map();
 
   function prepare() {
@@ -30,9 +31,17 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
     return Boolean(context && context.state === 'running');
   }
 
+  function clearSegmentTimers() {
+    for (const id of segmentTimers) {
+      try { host.clearTimeout?.(id); } catch {}
+    }
+    segmentTimers = [];
+  }
+
   function stop() {
     generation++;
     streamState = null;
+    clearSegmentTimers();
     controller?.abort();
     controller = null;
     for (const s of activeSources) {
@@ -77,7 +86,7 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
     return token;
   }
 
-  function enqueueWavBuffer(rawBuffer, streamToken = null) {
+  function enqueueWavBuffer(rawBuffer, streamToken = null, meta = null) {
     const st = streamState;
     if (!st || st.token !== generation) return false;
     if (streamToken !== null && streamToken !== st.token) return false;
@@ -133,6 +142,23 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
         if (!st.started) {
           st.started = true;
           st.callbacks.onStart?.();
+        }
+        // Synchronize optional segment captions & gestures to the actual scheduled audio start time.
+        if (meta && typeof meta.text === 'string' && meta.text.trim() && st.callbacks.onSegmentStart) {
+          const delayMs = Math.max(0, Math.round((startAt - ctx.currentTime) * 1000));
+          const segIndex = meta.index ?? 0;
+          const segText = meta.text;
+          if (delayMs <= 12 || typeof host.setTimeout !== 'function') {
+            st.callbacks.onSegmentStart(segIndex, segText);
+          } else {
+            const tid = host.setTimeout(() => {
+              segmentTimers = segmentTimers.filter((id) => id !== tid);
+              if (st === streamState && st.token === generation) {
+                st.callbacks.onSegmentStart?.(segIndex, segText);
+              }
+            }, delayMs);
+            segmentTimers.push(tid);
+          }
         }
       } catch (err) {
         if (st === streamState && st.token === generation) {
@@ -300,6 +326,7 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
           started = true;
           callbacks.onStart?.();
         }
+        callbacks.onSegmentStart?.(index, chunks[index]);
         // Prefetch the next chunk while the current chunk is playing.
         if (token === generation && index + 1 < chunks.length) {
           pending = fetchChunk(index + 1);

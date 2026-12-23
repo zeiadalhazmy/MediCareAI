@@ -97,6 +97,7 @@ builder.Services.AddSingleton(store);
 builder.Services.AddSingleton(aiProvider);
 builder.Services.AddSingleton<ISpeechWorkerClient>(speechWorker);
 builder.Services.AddSingleton(new TelemetryUseCases(store, deviceOnlineWindow, TimeSpan.FromSeconds(staleReadingSeconds)));
+builder.Services.AddSingleton(new ConversationMemoryUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds)));
 builder.Services.AddSingleton(new AssistantUseCases(
     store,
     aiProvider,
@@ -186,10 +187,11 @@ app.Map("/ws/voice", async (
     VoiceSocketRegistry registry,
     AppAuthService authSvc,
     AssistantUseCases assistant,
+    ConversationMemoryUseCases memory,
     ISpeechWorkerClient worker,
     ILogger<VoiceSocketRegistry> logger) =>
 {
-    await VoiceWebSocketEndpoint.HandleAsync(context, registry, authSvc, assistant, worker, speechProvider, logger);
+    await VoiceWebSocketEndpoint.HandleAsync(context, registry, authSvc, assistant, memory, worker, speechProvider, logger);
 }).WithMetadata(new RequireRoleMetadata(AppRole.User));
 
 app.MapGet("/health", () => Results.Ok(new
@@ -232,6 +234,8 @@ api.MapGet("/capabilities", () => Results.Ok(new
     voiceWebSocket = true,
     localSpeechConfigured = speechWorker.IsConfigured,
     cloudSpeechAvailable = speechProvider is not null,
+    streamingVoiceAi = aiProvider.SupportsStreaming,
+    conversationMemory = true,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
 }));
 
@@ -388,13 +392,51 @@ operatorGroup.MapPost("/assistant/chat", async (
 });
 
 operatorGroup.MapPost("/assistant/voice", async (
+    HttpContext context,
     VoiceConversationRequest input,
     AssistantUseCases assistant,
+    ConversationMemoryUseCases memory,
     ILogger<AssistantUseCases> logger,
     CancellationToken cancellationToken) =>
 {
-    var outcome = await assistant.VoiceAsync(input, cancellationToken);
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var historical = !string.IsNullOrWhiteSpace(input.Message)
+        ? memory.SelectHistoricalContext(actor.Username, input.Message)
+        : null;
+    var outcome = await assistant.VoiceAsync(input, cancellationToken, historical);
     return MapAssistantOutcome(outcome, logger);
+});
+
+operatorGroup.MapGet("/preferences", (HttpContext context, ConversationMemoryUseCases memory) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(memory.GetPreferences(actor.Username));
+});
+
+operatorGroup.MapPut("/preferences", (HttpContext context, UserPreferencesUpdateRequest input, ConversationMemoryUseCases memory) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(memory.UpdatePreferences(actor.Username, input));
+});
+
+operatorGroup.MapGet("/conversations/summaries", (HttpContext context, string? q, int? limit, ConversationMemoryUseCases memory) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    if (limit is < 1 or > 100) return Results.BadRequest(new { error = "limit must be 1–100." });
+    return Results.Ok(memory.ListSummaries(actor.Username, q, limit ?? 50));
+});
+
+operatorGroup.MapGet("/conversations/summaries/{id:guid}", (HttpContext context, Guid id, ConversationMemoryUseCases memory) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var detail = memory.GetSummaryDetail(actor.Username, id);
+    return detail is null ? Results.NotFound(new { error = "Conversation summary not found." }) : Results.Ok(detail);
+});
+
+operatorGroup.MapDelete("/conversations/summaries/{id:guid}", (HttpContext context, Guid id, ConversationMemoryUseCases memory) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return memory.DeleteSummary(actor.Username, id) ? Results.NoContent() : Results.NotFound(new { error = "Conversation summary not found." });
 });
 
 operatorGroup.MapPost("/assistant/speech", async (

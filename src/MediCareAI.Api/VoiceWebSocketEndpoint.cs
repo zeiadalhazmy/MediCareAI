@@ -1,7 +1,8 @@
-using System.Collections.Concurrent;
+using System.Diagnostics;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using MediCareAI.Application;
 using MediCareAI.Domain;
 using MediCareAI.Infrastructure.Ai;
@@ -65,10 +66,10 @@ public sealed class VoiceSocketRegistry
 }
 
 /// <summary>
-/// Server-side authenticated Same-Origin WebSocket handler for continuous hands-free voice
-/// conversation. Coordinates loopback speech worker (Silero VAD + Faster-Whisper + Local TTS),
-/// optional Groq Orpheus, emergency escalation, and Groq GPT-OSS LLM with strict turn-ID
-/// cancellation and zero persistent voice storage.
+/// Server-side authenticated Same-Origin WebSocket handler for real-time continuous hands-free
+/// voice conversation. Streams Groq SSE tokens directly into sentence-pipelined SILMA TTS synthesis
+/// with per-segment text/audio sync, bounded latency telemetry, strict turn-ID cancellation,
+/// and consent-gated background structured summary checkpointing (zero raw audio / verbatim logs).
 /// </summary>
 public static class VoiceWebSocketEndpoint
 {
@@ -76,6 +77,7 @@ public static class VoiceWebSocketEndpoint
     private const int MaxBinaryFrameBytes = 32768;
     private const int MaxPcmUtteranceBytes = 16000 * 2 * 25; // 25s @ 16kHz 16-bit mono
     private const int MaxHistoryMessages = 6;
+    private const int MaxSummaryBufferTurns = 24;
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 
     public static async Task HandleAsync(
@@ -83,6 +85,7 @@ public static class VoiceWebSocketEndpoint
         VoiceSocketRegistry registry,
         AppAuthService auth,
         AssistantUseCases assistant,
+        ConversationMemoryUseCases memory,
         ISpeechWorkerClient speechWorker,
         GroqSpeechProvider? groqSpeech,
         ILogger logger)
@@ -93,7 +96,6 @@ public static class VoiceWebSocketEndpoint
             return;
         }
 
-        // Strict Same-Origin verification on WebSocket upgrade.
         var origin = context.Request.Headers.Origin.ToString();
         if (!string.IsNullOrEmpty(origin))
         {
@@ -125,7 +127,7 @@ public static class VoiceWebSocketEndpoint
             }
 
             using var ws = await context.WebSockets.AcceptWebSocketAsync();
-            await RunSessionLoopAsync(ws, actor, sessionHash, auth, assistant, speechWorker, groqSpeech, logger, socketCts.Token);
+            await RunSessionLoopAsync(ws, actor, sessionHash, auth, assistant, memory, speechWorker, groqSpeech, logger, socketCts.Token);
         }
         finally
         {
@@ -140,25 +142,38 @@ public static class VoiceWebSocketEndpoint
         string? sessionHash,
         AppAuthService auth,
         AssistantUseCases assistant,
+        ConversationMemoryUseCases memory,
         ISpeechWorkerClient speechWorker,
         GroqSpeechProvider? groqSpeech,
         ILogger logger,
         CancellationToken ct)
     {
+        var ownerUsername = actor?.Username ?? "anonymous";
         var sendLock = new SemaphoreSlim(1, 1);
         var stateLock = new object();
+        var summaryPersistLock = new object();
         long turnSeq = 0;
         CancellationTokenSource? activeTurnCts = null;
         CancellationTokenSource? activeSttCts = null;
         Guid? boundSessionId = null;
+        Guid? continueSummaryId = null;
         bool externalAiConsent = false;
         bool cloudSpeechConsent = false;
-        string ttsPreference = "auto"; // auto | local | groq
+        string ttsPreference = "auto";
         string languageHint = "ar";
         bool clientHandlesTranscript = false;
         var ephemeralHistory = new List<VoiceConversationTurn>();
 
-        // Bounded in-memory PCM buffer for client-VAD / utterance upload over WSS binary frames.
+        // In-memory structured summary tracker (never stores raw audio or full verbatim transcripts in SQLite).
+        var conversationId = Guid.NewGuid();
+        var conversationStartedAt = DateTimeOffset.UtcNow;
+        var summaryTurns = new List<VoiceConversationTurn>();
+        var linkedExamIds = new HashSet<Guid>();
+        int completedTurnsSinceCheckpoint = 0;
+        bool summaryFinalized = false;
+        double? lastSttQueueMs = null;
+        double? lastSttInferMs = null;
+
         using var pcmBuffer = new MemoryStream(capacity: 65536);
 
         async Task SendJsonAsync(object payload, CancellationToken token)
@@ -184,6 +199,92 @@ public static class VoiceWebSocketEndpoint
                     await ws.SendAsync(bytes, WebSocketMessageType.Binary, endOfMessage: true, token);
             }
             finally { sendLock.Release(); }
+        }
+
+        void ScheduleBackgroundSummaryPersist(string status, bool resetAfter = false)
+        {
+            Guid convId;
+            DateTimeOffset startedAt;
+            VoiceConversationTurn[] turnsCopy;
+            Guid[] examIdsCopy;
+            lock (stateLock)
+            {
+                if (summaryTurns.Count == 0 && linkedExamIds.Count == 0) return;
+                if (summaryFinalized && status != "in_progress") return;
+                convId = conversationId;
+                startedAt = conversationStartedAt;
+                turnsCopy = summaryTurns.ToArray();
+                examIdsCopy = linkedExamIds.ToArray();
+                if (status != "in_progress")
+                    summaryFinalized = true;
+                if (resetAfter)
+                {
+                    conversationId = Guid.NewGuid();
+                    conversationStartedAt = DateTimeOffset.UtcNow;
+                    summaryTurns.Clear();
+                    linkedExamIds.Clear();
+                    completedTurnsSinceCheckpoint = 0;
+                    summaryFinalized = false;
+                }
+            }
+
+            _ = Task.Run(() =>
+            {
+                lock (summaryPersistLock)
+                {
+                    try
+                    {
+                        var ended = status == "in_progress" ? (DateTimeOffset?)null : DateTimeOffset.UtcNow;
+                        memory.TryPersistCheckpoint(
+                            ownerUsername,
+                            convId,
+                            startedAt,
+                            ended,
+                            turnsCopy,
+                            examIdsCopy,
+                            status);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger.LogWarning("Background conversation summary persist failed ({Type}).", ex.GetType().Name);
+                    }
+                }
+            }, CancellationToken.None);
+        }
+
+        void PersistSummarySynchronouslyIfPending(string status)
+        {
+            Guid convId;
+            DateTimeOffset startedAt;
+            VoiceConversationTurn[] turnsCopy;
+            Guid[] examIdsCopy;
+            lock (stateLock)
+            {
+                if (summaryFinalized || (summaryTurns.Count == 0 && linkedExamIds.Count == 0)) return;
+                convId = conversationId;
+                startedAt = conversationStartedAt;
+                turnsCopy = summaryTurns.ToArray();
+                examIdsCopy = linkedExamIds.ToArray();
+                summaryFinalized = true;
+            }
+            lock (summaryPersistLock)
+            {
+                try
+                {
+                    memory.TryPersistCheckpoint(
+                        ownerUsername,
+                        convId,
+                        startedAt,
+                        DateTimeOffset.UtcNow,
+                        turnsCopy,
+                        examIdsCopy,
+                        status);
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning("Final conversation summary persist failed ({Type}).", ex.GetType().Name);
+                }
+            }
         }
 
         long CancelActiveTurn()
@@ -268,95 +369,86 @@ public static class VoiceWebSocketEndpoint
             return (nextTurn, nextCts);
         }
 
-        async Task SynthesizeAndStreamAsync(string text, string lang, long turnId, bool allowGroq, CancellationToken turnCt)
+        async Task<(bool Streamed, int SegmentsSent, double? FirstTtsQueueMs, double? FirstTtsInferMs, double? FirstAudioAtMs, string? Provider, string? LastDiag)>
+            SynthesizeSegmentAsync(
+                string segment,
+                int index,
+                string lang,
+                long turnId,
+                bool allowGroq,
+                bool audioStarted,
+                Stopwatch turnSw,
+                CancellationToken turnCt)
         {
-            var cleaned = SpeechTextFormatter.FormatForSpeech(text, lang);
-            if (string.IsNullOrWhiteSpace(cleaned)) return;
-
-            // Split into complete, meaningful sentence segments so segment 0 plays early while
-            // subsequent segments are synthesized and scheduled gaplessly on the client.
-            var segments = SplitMeaningfulSegments(cleaned, maxSegmentChars: 95);
-
-            // 1. Local-first TTS (SILMA / local worker) if available and preference != "groq"
+            // 1. Local-first TTS (SILMA BF16 NFE=12) when configured and preference != "groq"
             if (speechWorker.IsConfigured && !string.Equals(ttsPreference, "groq", StringComparison.OrdinalIgnoreCase))
             {
-                var anyStreamed = false;
-                var sentCount = 0;
-                string? activeProvider = null;
-                string? lastDiag = null;
-                foreach (var segment in segments)
+                SpeechSynthesisOutcome localRes = new(503, DiagnosticCode: "not_attempted");
+                for (int attempt = 0; attempt < 2; attempt++)
                 {
                     turnCt.ThrowIfCancellationRequested();
-                    SpeechSynthesisOutcome localRes = new(503, DiagnosticCode: "not_attempted");
-                    // Bounded single retry on transient local worker errors (500/503/504) so valid replies are never silently dropped.
-                    for (int attempt = 0; attempt < 2; attempt++)
-                    {
-                        turnCt.ThrowIfCancellationRequested();
-                        localRes = await speechWorker.SynthesizeAsync(segment, lang, turnCt);
-                        if (localRes.StatusCode == 200 && localRes.WavBytes is { Length: > 44 })
-                            break;
-                        if (localRes.StatusCode is 400 or 401 or 403 || attempt == 1)
-                            break;
-                        await Task.Delay(250, turnCt);
-                    }
-                    turnCt.ThrowIfCancellationRequested();
+                    localRes = await speechWorker.SynthesizeAsync(segment, lang, turnCt);
                     if (localRes.StatusCode == 200 && localRes.WavBytes is { Length: > 44 })
-                    {
-                        if (!anyStreamed)
-                        {
-                            anyStreamed = true;
-                            activeProvider = localRes.Provider ?? "local-worker";
-                            await SendJsonAsync(new
-                            {
-                                type = "audio_start",
-                                turnId,
-                                format = "wav",
-                                provider = activeProvider,
-                                totalSegments = segments.Count
-                            }, turnCt);
-                        }
-                        await SendBinaryAsync(localRes.WavBytes, turnCt);
-                        sentCount++;
-                    }
-                    else
-                    {
-                        lastDiag = localRes.DiagnosticCode ?? $"worker_http_{localRes.StatusCode}";
-                        logger.LogWarning("Local speech segment {Idx}/{Total} failed after retry ({Diag}).", sentCount + 1, segments.Count, lastDiag);
                         break;
+                    if (localRes.StatusCode is 400 or 401 or 403 || attempt == 1)
+                        break;
+                    await Task.Delay(250, turnCt);
+                }
+                turnCt.ThrowIfCancellationRequested();
+
+                if (localRes.StatusCode == 200 && localRes.WavBytes is { Length: > 44 })
+                {
+                    var prov = localRes.Provider ?? "local-worker";
+                    if (!audioStarted)
+                    {
+                        await SendJsonAsync(new
+                        {
+                            type = "audio_start",
+                            turnId,
+                            format = "wav",
+                            provider = prov,
+                            streaming = true
+                        }, turnCt);
                     }
+                    // Send segment caption metadata right before binary WAV so client syncs text to playback start.
+                    await SendJsonAsync(new
+                    {
+                        type = "audio_segment",
+                        turnId,
+                        index,
+                        text = segment,
+                        provider = prov
+                    }, turnCt);
+                    await SendBinaryAsync(localRes.WavBytes, turnCt);
+                    return (true, 1, localRes.QueueWaitMs, localRes.InferenceMs, turnSw.Elapsed.TotalMilliseconds, prov, null);
                 }
-                if (anyStreamed)
-                {
-                    await SendJsonAsync(new { type = "audio_end", turnId, provider = activeProvider, segmentsSent = sentCount, totalSegments = segments.Count }, turnCt);
-                    return;
-                }
-                // Explicit failure code when local worker failed before segment 0.
+
+                var diag = localRes.DiagnosticCode ?? $"worker_http_{localRes.StatusCode}";
+                logger.LogWarning("Local speech segment {Idx} failed after retry ({Diag}).", index + 1, diag);
                 if (!(allowGroq && cloudSpeechConsent && groqSpeech is not null && string.Equals(lang, "ar", StringComparison.OrdinalIgnoreCase)))
-                {
-                    await SendJsonAsync(new { type = "tts_fallback", turnId, text = cleaned, language = lang, reason = lastDiag ?? "local_tts_unavailable" }, turnCt);
-                    return;
-                }
+                    return (false, 0, localRes.QueueWaitMs, localRes.InferenceMs, null, null, diag);
             }
 
-            // 2. Optional Groq Orpheus (only with explicit consent and when <= 200 chars or chunked by sentence)
+            // 2. Optional Groq Orpheus (only with explicit consent)
             if (allowGroq && cloudSpeechConsent && groqSpeech is not null && string.Equals(lang, "ar", StringComparison.OrdinalIgnoreCase))
             {
-                var chunks = SplitMeaningfulSegments(cleaned, GroqSpeechProvider.MaxTextLength);
-                var anyPlayed = false;
-                var sentCount = 0;
-                foreach (var chunk in chunks)
+                var subChunks = SplitMeaningfulSegments(segment, GroqSpeechProvider.MaxTextLength);
+                var sent = 0;
+                double? firstMs = null;
+                foreach (var sub in subChunks)
                 {
                     turnCt.ThrowIfCancellationRequested();
-                    var (status, wav, diag) = await groqSpeech.SynthesizeWithDiagnosticsAsync(chunk, turnCt);
+                    var (status, wav, diag) = await groqSpeech.SynthesizeWithDiagnosticsAsync(sub, turnCt);
                     if (status == 200 && wav is { Length: > 44 })
                     {
-                        if (!anyPlayed)
+                        if (!audioStarted && sent == 0)
                         {
-                            anyPlayed = true;
-                            await SendJsonAsync(new { type = "audio_start", turnId, format = "wav", provider = "groq-noura", totalSegments = chunks.Count }, turnCt);
+                            await SendJsonAsync(new { type = "audio_start", turnId, format = "wav", provider = "groq-noura", streaming = true }, turnCt);
                         }
+                        await SendJsonAsync(new { type = "audio_segment", turnId, index = index + sent, text = sub, provider = "groq-noura" }, turnCt);
                         await SendBinaryAsync(wav, turnCt);
-                        sentCount++;
+                        firstMs ??= turnSw.Elapsed.TotalMilliseconds;
+                        sent++;
                     }
                     else
                     {
@@ -364,19 +456,86 @@ public static class VoiceWebSocketEndpoint
                         break;
                     }
                 }
-                if (anyPlayed)
+                if (sent > 0)
+                    return (true, sent, 0, null, firstMs, "groq-noura", null);
+            }
+
+            return (false, 0, null, null, null, null, "no_server_tts");
+        }
+
+        async Task SynthesizeAndStreamAsync(string text, string lang, long turnId, bool allowGroq, CancellationToken turnCt)
+        {
+            var cleaned = SpeechTextFormatter.FormatForSpeech(text, lang);
+            if (string.IsNullOrWhiteSpace(cleaned)) return;
+
+            var turnSw = Stopwatch.StartNew();
+            var segments = SplitMeaningfulSegments(cleaned, maxSegmentChars: 95);
+            var audioStarted = false;
+            var sentCount = 0;
+            string? activeProvider = null;
+            string? lastDiag = null;
+
+            for (int i = 0; i < segments.Count; i++)
+            {
+                turnCt.ThrowIfCancellationRequested();
+                var res = await SynthesizeSegmentAsync(segments[i], i, lang, turnId, allowGroq, audioStarted, turnSw, turnCt);
+                if (res.Streamed)
                 {
-                    await SendJsonAsync(new { type = "audio_end", turnId, provider = "groq-noura", segmentsSent = sentCount }, turnCt);
-                    return;
+                    audioStarted = true;
+                    activeProvider ??= res.Provider;
+                    sentCount += res.SegmentsSent;
+                }
+                else
+                {
+                    lastDiag = res.LastDiag;
+                    break;
                 }
             }
 
-            // 3. Explicit fallback signal so client knows server TTS was unavailable (never silent mystery).
-            await SendJsonAsync(new { type = "tts_fallback", turnId, text = cleaned, language = lang, reason = "no_server_tts" }, turnCt);
+            if (audioStarted)
+            {
+                await SendJsonAsync(new { type = "audio_end", turnId, provider = activeProvider, segmentsSent = sentCount, totalSegments = segments.Count }, turnCt);
+                return;
+            }
+
+            await SendJsonAsync(new { type = "tts_fallback", turnId, text = cleaned, language = lang, reason = lastDiag ?? "no_server_tts" }, turnCt);
+        }
+
+        void RecordCompletedTurnAndMaybeCheckpoint(string userText, string assistantText, Guid? examSessionId)
+        {
+            bool shouldCheckpoint;
+            lock (stateLock)
+            {
+                ephemeralHistory.Add(new VoiceConversationTurn("user", userText));
+                var trimmedReply = assistantText.Length > AssistantPolicy.MaxMessageLength
+                    ? assistantText[..AssistantPolicy.MaxMessageLength]
+                    : assistantText;
+                ephemeralHistory.Add(new VoiceConversationTurn("assistant", trimmedReply));
+                if (ephemeralHistory.Count > MaxHistoryMessages)
+                    ephemeralHistory.RemoveRange(0, ephemeralHistory.Count - MaxHistoryMessages);
+
+                summaryTurns.Add(new VoiceConversationTurn("user", userText));
+                summaryTurns.Add(new VoiceConversationTurn("assistant", trimmedReply));
+                if (summaryTurns.Count > MaxSummaryBufferTurns)
+                    summaryTurns.RemoveRange(0, summaryTurns.Count - MaxSummaryBufferTurns);
+
+                if (examSessionId.HasValue)
+                    linkedExamIds.Add(examSessionId.Value);
+
+                completedTurnsSinceCheckpoint++;
+                shouldCheckpoint = completedTurnsSinceCheckpoint >= 2;
+                if (shouldCheckpoint) completedTurnsSinceCheckpoint = 0;
+            }
+
+            if (shouldCheckpoint)
+            {
+                ScheduleBackgroundSummaryPersist("in_progress");
+            }
         }
 
         async Task ProcessTranscriptTurnAsync(string transcript, long turnId, CancellationToken turnCt)
         {
+            var turnSw = Stopwatch.StartNew();
             try
             {
                 if (sessionHash is not null && !auth.IsSessionActive(sessionHash))
@@ -388,66 +547,239 @@ public static class VoiceWebSocketEndpoint
                 await SendJsonAsync(new { type = "state", state = "thinking", turnId }, turnCt);
 
                 Guid? sid;
+                Guid? contId;
                 bool aiConsent;
                 IReadOnlyList<VoiceConversationTurn> histCopy;
+                double? sttQ;
+                double? sttInf;
                 lock (stateLock)
                 {
                     sid = boundSessionId;
+                    contId = continueSummaryId;
                     aiConsent = externalAiConsent;
                     histCopy = ephemeralHistory.ToArray();
+                    sttQ = lastSttQueueMs;
+                    sttInf = lastSttInferMs;
+                    lastSttQueueMs = null;
+                    lastSttInferMs = null;
                 }
 
-                var outcome = await assistant.VoiceAsync(
+                // Selective authorized historical context (max 2 relevant user-owned summaries; never dumps entire history).
+                var historicalContext = memory.SelectHistoricalContext(ownerUsername, transcript, contId);
+                if (contId.HasValue)
+                {
+                    // Use explicit continuation summary on the opening turn cleanly without pinning forever.
+                    lock (stateLock) { if (continueSummaryId == contId) continueSummaryId = null; }
+                }
+
+                var prepared = assistant.PrepareVoiceStream(
                     new VoiceConversationRequest(transcript, sid, aiConsent, histCopy),
-                    turnCt);
+                    historicalContext);
 
                 turnCt.ThrowIfCancellationRequested();
 
-                if (outcome.Status != AssistantChatStatus.Ok || outcome.Response is null)
+                // 1. Immediate outcome: validation error, consent required, rate limit, or deterministic emergency override.
+                if (prepared.ImmediateOutcome is not null)
                 {
+                    var outcome = prepared.ImmediateOutcome;
+                    if (outcome.Status != AssistantChatStatus.Ok || outcome.Response is null)
+                    {
+                        await SendJsonAsync(new
+                        {
+                            type = "error",
+                            turnId,
+                            code = outcome.Status == AssistantChatStatus.ConsentRequired ? "external_ai_consent_required" : outcome.ProviderStatus ?? "assistant_error",
+                            message = outcome.ErrorMessage ?? "تعذر الحصول على رد المساعد.",
+                            recoverable = true
+                        }, turnCt);
+                        await SendJsonAsync(new { type = "state", state = "listening", turnId }, turnCt);
+                        return;
+                    }
+
+                    var resp = outcome.Response;
+                    var isEmergency = resp.SafetyFlags.Contains("emergency_escalation") || resp.ProviderStatus == "emergency_override";
+                    var spoken = string.IsNullOrWhiteSpace(resp.SpokenReply) ? resp.Reply : resp.SpokenReply;
+                    await SendJsonAsync(new
+                    {
+                        type = "reply",
+                        turnId,
+                        reply = resp.Reply,
+                        spokenReply = spoken,
+                        language = resp.Language,
+                        provider = resp.Provider,
+                        isEmergency,
+                        examSnapshot = resp.ExamSnapshot,
+                        syncedWithAudio = true
+                    }, turnCt);
+                    await SendJsonAsync(new { type = "state", state = "speaking", turnId }, turnCt);
+                    await SynthesizeAndStreamAsync(spoken, resp.Language, turnId, allowGroq: !isEmergency, turnCt);
+                    return;
+                }
+
+                // 2. Real-time streaming pipeline: Groq SSE tokens -> incremental safe sentence segmentation -> SILMA TTS WAV chunks.
+                using var lease = prepared.ConcurrencyLease;
+                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(turnCt);
+                timeoutCts.CancelAfter(assistant.ProviderTimeout);
+
+                var segmentChannel = Channel.CreateBounded<string>(new BoundedChannelOptions(12)
+                {
+                    SingleWriter = true,
+                    SingleReader = true,
+                    FullMode = BoundedChannelFullMode.Wait
+                });
+
+                var fullRawReply = new StringBuilder();
+                double? llmTtftMs = null;
+                double? llmTotalMs = null;
+                Exception? producerError = null;
+                var language = prepared.Language;
+
+                var producerTask = Task.Run(async () =>
+                {
+                    var segmenter = new IncrementalSpeechSegmenter(language, maxSegmentChars: 95);
+                    try
+                    {
+                        await foreach (var token in assistant.Provider.StreamReplyTokensAsync(prepared.PromptContext!, timeoutCts.Token))
+                        {
+                            if (string.IsNullOrEmpty(token)) continue;
+                            llmTtftMs ??= turnSw.Elapsed.TotalMilliseconds;
+                            fullRawReply.Append(token);
+                            foreach (var readySegment in segmenter.Append(token))
+                            {
+                                await segmentChannel.Writer.WriteAsync(readySegment, turnCt);
+                            }
+                        }
+                        llmTotalMs = turnSw.Elapsed.TotalMilliseconds;
+                        foreach (var tailSegment in segmenter.Flush())
+                        {
+                            await segmentChannel.Writer.WriteAsync(tailSegment, turnCt);
+                        }
+                        segmentChannel.Writer.TryComplete();
+                    }
+                    catch (Exception ex)
+                    {
+                        producerError = ex;
+                        segmentChannel.Writer.TryComplete();
+                    }
+                }, CancellationToken.None);
+
+                var audioStarted = false;
+                var segmentsSent = 0;
+                var segIndex = 0;
+                double? firstTtsQueueMs = null;
+                double? firstTtsInferMs = null;
+                double? firstAudioMs = null;
+                string? activeTtsProvider = null;
+                string? lastTtsDiag = null;
+                var spokenSegments = new List<string>();
+
+                await foreach (var segment in segmentChannel.Reader.ReadAllAsync(turnCt))
+                {
+                    turnCt.ThrowIfCancellationRequested();
+                    spokenSegments.Add(segment);
+                    if (!audioStarted)
+                    {
+                        await SendJsonAsync(new { type = "state", state = "speaking", turnId }, turnCt);
+                    }
+                    var res = await SynthesizeSegmentAsync(segment, segIndex, language, turnId, allowGroq: true, audioStarted, turnSw, turnCt);
+                    if (res.Streamed)
+                    {
+                        if (!audioStarted)
+                        {
+                            audioStarted = true;
+                            activeTtsProvider = res.Provider;
+                            firstTtsQueueMs = res.FirstTtsQueueMs;
+                            firstTtsInferMs = res.FirstTtsInferMs;
+                            firstAudioMs = res.FirstAudioAtMs;
+                        }
+                        segmentsSent += res.SegmentsSent;
+                        segIndex += res.SegmentsSent;
+                    }
+                    else
+                    {
+                        lastTtsDiag = res.LastDiag;
+                        break;
+                    }
+                }
+
+                await producerTask;
+                turnCt.ThrowIfCancellationRequested();
+
+                if (producerError is not null && !audioStarted)
+                {
+                    if (producerError is OperationCanceledException && turnCt.IsCancellationRequested)
+                        return;
+                    var mapped = assistant.MapStreamingFailure(producerError);
                     await SendJsonAsync(new
                     {
                         type = "error",
                         turnId,
-                        code = outcome.Status == AssistantChatStatus.ConsentRequired ? "external_ai_consent_required" : outcome.ProviderStatus ?? "assistant_error",
-                        message = outcome.ErrorMessage ?? "تعذر الحصول على رد المساعد.",
+                        code = mapped.ProviderStatus ?? "assistant_error",
+                        message = mapped.ErrorMessage ?? "تعذر الحصول على رد المساعد.",
                         recoverable = true
                     }, turnCt);
                     await SendJsonAsync(new { type = "state", state = "listening", turnId }, turnCt);
                     return;
                 }
 
-                var resp = outcome.Response;
-                var isEmergency = resp.SafetyFlags.Contains("emergency_escalation") || resp.ProviderStatus == "emergency_override";
-                if (!isEmergency)
+                var rawReplyText = fullRawReply.ToString().Trim();
+                var fullSpoken = SpeechTextFormatter.FormatForSpeech(rawReplyText, language);
+
+                if (audioStarted)
                 {
-                    lock (stateLock)
+                    await SendJsonAsync(new
                     {
-                        ephemeralHistory.Add(new VoiceConversationTurn("user", transcript));
-                        var trimmedReply = resp.Reply.Length > AssistantPolicy.MaxMessageLength
-                            ? resp.Reply[..AssistantPolicy.MaxMessageLength]
-                            : resp.Reply;
-                        ephemeralHistory.Add(new VoiceConversationTurn("assistant", trimmedReply));
-                        if (ephemeralHistory.Count > MaxHistoryMessages)
-                            ephemeralHistory.RemoveRange(0, ephemeralHistory.Count - MaxHistoryMessages);
-                    }
+                        type = "audio_end",
+                        turnId,
+                        provider = activeTtsProvider,
+                        segmentsSent,
+                        totalSegments = spokenSegments.Count
+                    }, turnCt);
+                }
+                else if (!string.IsNullOrWhiteSpace(fullSpoken))
+                {
+                    await SendJsonAsync(new
+                    {
+                        type = "tts_fallback",
+                        turnId,
+                        text = fullSpoken,
+                        language,
+                        reason = lastTtsDiag ?? "no_server_tts"
+                    }, turnCt);
                 }
 
-                var spoken = string.IsNullOrWhiteSpace(resp.SpokenReply) ? resp.Reply : resp.SpokenReply;
+                if (!string.IsNullOrWhiteSpace(rawReplyText))
+                {
+                    RecordCompletedTurnAndMaybeCheckpoint(transcript, fullSpoken.Length > 0 ? fullSpoken : rawReplyText, prepared.SessionId);
+                }
+
                 await SendJsonAsync(new
                 {
                     type = "reply",
                     turnId,
-                    reply = resp.Reply,
-                    spokenReply = spoken,
-                    language = resp.Language,
-                    provider = resp.Provider,
-                    isEmergency,
-                    examSnapshot = resp.ExamSnapshot
+                    reply = fullSpoken.Length > 0 ? fullSpoken : rawReplyText,
+                    spokenReply = fullSpoken,
+                    language,
+                    provider = assistant.Provider.Name,
+                    isEmergency = false,
+                    examSnapshot = prepared.Snapshot,
+                    syncedWithAudio = true
                 }, turnCt);
 
-                await SendJsonAsync(new { type = "state", state = "speaking", turnId }, turnCt);
-                await SynthesizeAndStreamAsync(spoken, resp.Language, turnId, allowGroq: !isEmergency, turnCt);
+                // Safe performance telemetry (zero private speech content).
+                await SendJsonAsync(new
+                {
+                    type = "metrics",
+                    turnId,
+                    sttQueueMs = sttQ,
+                    sttInferMs = sttInf,
+                    llmTtftMs = llmTtftMs is null ? (double?)null : Math.Round(llmTtftMs.Value, 1),
+                    llmTotalMs = llmTotalMs is null ? (double?)null : Math.Round(llmTotalMs.Value, 1),
+                    ttsQueueMs = firstTtsQueueMs,
+                    ttsFirstInferMs = firstTtsInferMs,
+                    firstAudioMs = firstAudioMs is null ? (double?)null : Math.Round(firstAudioMs.Value, 1),
+                    totalSegments = segmentsSent
+                }, turnCt);
             }
             catch (OperationCanceledException)
             {
@@ -473,15 +805,18 @@ public static class VoiceWebSocketEndpoint
         await SendJsonAsync(new
         {
             type = "ready",
+            conversationId,
             localSpeechAvailable = workerHealth.Available,
             sttEngine = workerHealth.Available ? workerHealth.SttEngine : "browser-fallback",
             ttsEngine = workerHealth.Available && workerHealth.TtsEngine != "disabled" ? workerHealth.TtsEngine : (groqSpeech is not null ? "groq-noura" : "browser-fallback"),
             vadEngine = workerHealth.Available ? workerHealth.VadEngine : "client-fallback",
             cloudSpeechAvailable = groqSpeech is not null,
+            streamingAi = assistant.Provider.SupportsStreaming,
             device = workerHealth.Device
         }, ct);
 
         var recvBuffer = new byte[MaxBinaryFrameBytes];
+        var cleanCloseRequested = false;
         try
         {
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
@@ -508,7 +843,11 @@ public static class VoiceWebSocketEndpoint
                     msgStream.Write(recvBuffer, 0, result.Count);
                 } while (!result.EndOfMessage);
 
-                if (result.MessageType == WebSocketMessageType.Close) break;
+                if (result.MessageType == WebSocketMessageType.Close)
+                {
+                    cleanCloseRequested = true;
+                    break;
+                }
                 if (oversized)
                 {
                     await ws.CloseAsync(WebSocketCloseStatus.MessageTooBig, "Frame exceeds limit", CancellationToken.None);
@@ -517,7 +856,6 @@ public static class VoiceWebSocketEndpoint
 
                 if (result.MessageType == WebSocketMessageType.Binary)
                 {
-                    // Append bounded 16kHz Int16 PCM frame from browser AudioWorklet.
                     var chunk = msgStream.ToArray();
                     if (pcmBuffer.Length + chunk.Length <= MaxPcmUtteranceBytes)
                         pcmBuffer.Write(chunk, 0, chunk.Length);
@@ -537,6 +875,11 @@ public static class VoiceWebSocketEndpoint
                             if (root.TryGetProperty("sessionId", out var sidProp))
                             {
                                 boundSessionId = sidProp.ValueKind == JsonValueKind.String && Guid.TryParse(sidProp.GetString(), out var g) ? g : null;
+                                if (boundSessionId.HasValue) linkedExamIds.Add(boundSessionId.Value);
+                            }
+                            if (root.TryGetProperty("continueSummaryId", out var csidProp))
+                            {
+                                continueSummaryId = csidProp.ValueKind == JsonValueKind.String && Guid.TryParse(csidProp.GetString(), out var cg) ? cg : null;
                             }
                             if (root.TryGetProperty("externalAiConsent", out var aiProp) && aiProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
                                 externalAiConsent = aiProp.GetBoolean();
@@ -550,6 +893,17 @@ public static class VoiceWebSocketEndpoint
                                 clientHandlesTranscript = chProp.GetBoolean();
                         }
                         break;
+
+                    case "end_conversation":
+                    {
+                        var nextTurn = CancelActiveTurn();
+                        pcmBuffer.SetLength(0);
+                        ScheduleBackgroundSummaryPersist("completed", resetAfter: true);
+                        lock (stateLock) ephemeralHistory.Clear();
+                        await SendJsonAsync(new { type = "audio_stop", turnId = nextTurn }, ct);
+                        await SendJsonAsync(new { type = "state", state = "listening", turnId = nextTurn }, ct);
+                        break;
+                    }
 
                     case "barge_in":
                     case "cancel":
@@ -565,6 +919,7 @@ public static class VoiceWebSocketEndpoint
                     {
                         var nextTurn = CancelActiveTurn();
                         pcmBuffer.SetLength(0);
+                        ScheduleBackgroundSummaryPersist("completed", resetAfter: true);
                         lock (stateLock) ephemeralHistory.Clear();
                         await SendJsonAsync(new { type = "audio_stop", turnId = nextTurn }, ct);
                         await SendJsonAsync(new { type = "state", state = "muted", turnId = nextTurn }, ct);
@@ -573,13 +928,9 @@ public static class VoiceWebSocketEndpoint
 
                     case "speech_end":
                     {
-                        // Client VAD detected end-of-utterance on buffered 16kHz PCM -> transcribe locally via Speech Worker.
-                        // CRITICAL (P13-08E): Do NOT cancel an in-flight AI reply / TTS turn BEFORE Faster-Whisper
-                        // confirms the audio actually contains real non-empty speech. Ambient noise returning ""
-                        // must never silently kill an active response!
                         var audioBytes = pcmBuffer.ToArray();
                         pcmBuffer.SetLength(0);
-                        if (audioBytes.Length < 4800) break; // <150ms noise
+                        if (audioBytes.Length < 4800) break;
 
                         var sttCts = StartNewSttAttempt();
                         var hadActiveReply = HasActiveReplyTurn();
@@ -605,9 +956,23 @@ public static class VoiceWebSocketEndpoint
                                     return;
                                 }
 
-                                // Real non-empty speech confirmed: now start a new authoritative turn.
+                                lock (stateLock)
+                                {
+                                    lastSttQueueMs = stt.QueueWaitMs;
+                                    lastSttInferMs = stt.InferenceMs ?? stt.DurationMs;
+                                }
+
                                 var (turnId, turnCts) = StartNewTurn();
-                                await SendJsonAsync(new { type = "transcript", turnId, text = cleanText, language = stt.Language ?? "ar", elapsedMs = stt.DurationMs }, turnCts.Token);
+                                await SendJsonAsync(new
+                                {
+                                    type = "transcript",
+                                    turnId,
+                                    text = cleanText,
+                                    language = stt.Language ?? "ar",
+                                    elapsedMs = stt.DurationMs,
+                                    queueWaitMs = stt.QueueWaitMs,
+                                    inferenceMs = stt.InferenceMs
+                                }, turnCts.Token);
                                 bool delegated;
                                 lock (stateLock) delegated = clientHandlesTranscript;
                                 if (!delegated)
@@ -629,6 +994,7 @@ public static class VoiceWebSocketEndpoint
                             lock (stateLock)
                             {
                                 boundSessionId = sidProp.ValueKind == JsonValueKind.String && Guid.TryParse(sidProp.GetString(), out var g) ? g : null;
+                                if (boundSessionId.HasValue) linkedExamIds.Add(boundSessionId.Value);
                             }
                         }
                         var (turnId, turnCts) = StartNewTurn();
@@ -671,17 +1037,131 @@ public static class VoiceWebSocketEndpoint
         finally
         {
             CancelActiveTurn();
-            lock (stateLock) ephemeralHistory.Clear();
+            // Finalize any unsaved structured summary on close/logout/disconnect (consent-checked inside TryPersistCheckpoint).
+            var finalStatus = cleanCloseRequested ? "completed" : "incomplete";
+            PersistSummarySynchronouslyIfPending(finalStatus);
+            lock (stateLock)
+            {
+                ephemeralHistory.Clear();
+                summaryTurns.Clear();
+                linkedExamIds.Clear();
+            }
             pcmBuffer.SetLength(0);
             sendLock.Dispose();
         }
     }
 
     /// <summary>
-    /// Splits speech into complete, natural sentence/clause segments without breaking mid-word.
-    /// Keeps short sentences together only when very brief (&lt; 18 chars) and splits long clauses cleanly at punctuation.
+    /// Incrementally emits safe, complete, speakable sentence/clause segments from streamed LLM tokens
+    /// so TTS begins synthesizing Segment 0 immediately without cutting off decimal numbers, units,
+    /// or partial medical phrases.
     /// </summary>
-    private static List<string> SplitMeaningfulSegments(string text, int maxSegmentChars)
+    internal sealed class IncrementalSpeechSegmenter(string language, int maxSegmentChars = 95)
+    {
+        private readonly StringBuilder _buf = new();
+        private bool _firstEmitted;
+
+        public IEnumerable<string> Append(string token)
+        {
+            _buf.Append(token);
+            return DrainReady(flushAll: false);
+        }
+
+        public IEnumerable<string> Flush() => DrainReady(flushAll: true);
+
+        private List<string> DrainReady(bool flushAll)
+        {
+            var emitted = new List<string>();
+            while (true)
+            {
+                var current = _buf.ToString();
+                if (string.IsNullOrWhiteSpace(current))
+                {
+                    if (flushAll) _buf.Clear();
+                    break;
+                }
+
+                if (flushAll)
+                {
+                    var cleanedTail = SpeechTextFormatter.FormatForSpeech(current, language);
+                    foreach (var seg in SplitMeaningfulSegments(cleanedTail, maxSegmentChars))
+                    {
+                        if (seg.Any(char.IsLetterOrDigit))
+                            emitted.Add(seg);
+                    }
+                    _buf.Clear();
+                    break;
+                }
+
+                var cutIdx = FindSafeCutIndex(current, _firstEmitted ? 22 : 16, maxSegmentChars);
+                if (cutIdx < 0) break;
+
+                var rawPiece = current[..(cutIdx + 1)].Trim();
+                _buf.Remove(0, cutIdx + 1);
+                while (_buf.Length > 0 && char.IsWhiteSpace(_buf[0])) _buf.Remove(0, 1);
+
+                var cleaned = SpeechTextFormatter.FormatForSpeech(rawPiece, language);
+                if (!string.IsNullOrWhiteSpace(cleaned) && cleaned.Any(char.IsLetterOrDigit))
+                {
+                    emitted.Add(cleaned);
+                    _firstEmitted = true;
+                }
+            }
+            return emitted;
+        }
+
+        private static int FindSafeCutIndex(string text, int minChars, int maxChars)
+        {
+            // Scan for sentence boundaries first (., !, ?, ؟, ؛, \n) while protecting decimals like 36.5.
+            for (int i = minChars; i < text.Length; i++)
+            {
+                char c = text[i];
+                bool isEnd = c is '.' or '!' or '?' or '؟' or '؛' or '\n';
+                if (!isEnd) continue;
+                if (c == '.')
+                {
+                    // Wait for the next char after '.' if it follows a digit so "36." never splits before "5".
+                    if (i > 0 && char.IsDigit(text[i - 1]))
+                    {
+                        if (i + 1 >= text.Length) return -1;
+                        if (char.IsDigit(text[i + 1])) continue;
+                    }
+                }
+                if (EndsWithIncompleteNumberOrUnit(text.AsSpan(0, i + 1))) continue;
+                return i;
+            }
+
+            // If a single sentence is long (>= maxChars), split at natural clause punctuation (، / , / :)
+            // or clean word boundary without cutting a number/unit pair.
+            if (text.Length >= maxChars)
+            {
+                var limit = Math.Min(text.Length - 1, maxChars);
+                for (int i = limit; i >= minChars; i--)
+                {
+                    if (text[i] is '،' or ',' or ':' or '—' && !EndsWithIncompleteNumberOrUnit(text.AsSpan(0, i + 1)))
+                        return i;
+                }
+                for (int i = limit; i >= minChars; i--)
+                {
+                    if (char.IsWhiteSpace(text[i]) && !EndsWithIncompleteNumberOrUnit(text.AsSpan(0, i)))
+                        return i;
+                }
+            }
+
+            return -1;
+        }
+
+        private static bool EndsWithIncompleteNumberOrUnit(ReadOnlySpan<char> slice)
+        {
+            var trimmed = slice.TrimEnd();
+            if (trimmed.Length == 0) return true;
+            char last = trimmed[^1];
+            // Never end a streamed segment on a bare digit, decimal point, or degree/percent prefix without its unit/context.
+            return char.IsDigit(last) || last is '°' or '%' or '/' or '-';
+        }
+    }
+
+    internal static List<string> SplitMeaningfulSegments(string text, int maxSegmentChars)
     {
         var result = new List<string>();
         var rawSentences = new List<string>();
@@ -691,7 +1171,6 @@ public static class VoiceWebSocketEndpoint
             char c = text[i];
             sb.Append(c);
             bool isSentenceEnd = c is '.' or '!' or '?' or '؟' or '؛' or '\n';
-            // Do not split decimal numbers like 26.2
             if (c == '.' && i > 0 && i + 1 < text.Length && char.IsDigit(text[i - 1]) && char.IsDigit(text[i + 1]))
                 isSentenceEnd = false;
             if (isSentenceEnd)
@@ -708,7 +1187,6 @@ public static class VoiceWebSocketEndpoint
         {
             if (sentence.Length <= maxSegmentChars)
             {
-                // Merge brief opening clauses (< 26 chars, e.g. "تم رصد وجودك.") with the next sentence if combined stays within budget.
                 if (result.Count > 0 && (sentence.Length < 26 || result[^1].Length < 26) && result[^1].Length + 1 + sentence.Length <= maxSegmentChars)
                     result[^1] = result[^1] + " " + sentence;
                 else
@@ -716,7 +1194,6 @@ public static class VoiceWebSocketEndpoint
                 continue;
             }
 
-            // Long sentence: split cleanly at clause punctuation (، / ,) or word boundary
             var remaining = sentence;
             while (remaining.Length > maxSegmentChars)
             {
@@ -730,7 +1207,6 @@ public static class VoiceWebSocketEndpoint
             }
             if (remaining.Length > 0) result.Add(remaining);
         }
-        // Filter out any punctuation-only or symbol-only fragments that carry no speakable letters/digits.
         result.RemoveAll(s => !s.Any(char.IsLetterOrDigit));
         return result;
     }

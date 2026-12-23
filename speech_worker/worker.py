@@ -300,8 +300,10 @@ class SpeechEngineState:
         if rms < 0.004:
             return {"text": "", "language": language_hint, "elapsedMs": 0.0}
 
-        t0 = time.perf_counter()
+        t_req = time.perf_counter()
         with self._stt_lock:
+            t_infer = time.perf_counter()
+            queue_wait_ms = (t_infer - t_req) * 1000
             segments, info = self.whisper.transcribe(
                 audio,
                 language="en" if language_hint == "en" else "ar",
@@ -309,7 +311,7 @@ class SpeechEngineState:
                 best_of=1,
                 temperature=0.0,
                 vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 400, "speech_pad_ms": 250},
+                vad_parameters={"min_silence_duration_ms": 380, "speech_pad_ms": 220},
                 condition_on_previous_text=False,
                 no_speech_threshold=0.6,
                 log_prob_threshold=-1.0,
@@ -317,7 +319,8 @@ class SpeechEngineState:
                 without_timestamps=True,
             )
             parts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
-        elapsed_ms = (time.perf_counter() - t0) * 1000
+            infer_ms = (time.perf_counter() - t_infer) * 1000
+        elapsed_ms = (time.perf_counter() - t_req) * 1000
         text = " ".join(parts).strip()
 
         # Filter known Whisper silence hallucinations.
@@ -329,6 +332,8 @@ class SpeechEngineState:
             "text": text,
             "language": getattr(info, "language", language_hint) or language_hint,
             "elapsedMs": round(elapsed_ms, 1),
+            "queueWaitMs": round(queue_wait_ms, 1),
+            "inferenceMs": round(infer_ms, 1),
         }
 
     def _warmup_tts_cache(self) -> None:
@@ -350,7 +355,7 @@ class SpeechEngineState:
             flush=True,
         )
 
-    def synthesize(self, text: str, language: str) -> tuple[bytes, str]:
+    def synthesize(self, text: str, language: str) -> tuple[bytes, str, float, float]:
         if self.silma is None and self.piper is None:
             raise HTTPException(status_code=503, detail="Local TTS engine not active")
 
@@ -361,13 +366,15 @@ class SpeechEngineState:
         cache_key = f"{language}:{clean}"
         if cache_key in self.tts_cache:
             self.tts_cache.move_to_end(cache_key)
-            return self.tts_cache[cache_key], self.tts_name
+            return self.tts_cache[cache_key], self.tts_name, 0.0, 0.0
 
-        t0 = time.perf_counter()
+        t_req = time.perf_counter()
         with self._tts_lock:
+            t_infer = time.perf_counter()
+            queue_wait_ms = (t_infer - t_req) * 1000
             if cache_key in self.tts_cache:
                 self.tts_cache.move_to_end(cache_key)
-                return self.tts_cache[cache_key], self.tts_name
+                return self.tts_cache[cache_key], self.tts_name, round(queue_wait_ms, 1), 0.0
             if self.silma is not None and self.silma_ref_audio:
                 import torch
 
@@ -408,17 +415,17 @@ class SpeechEngineState:
                     wf.setframerate(int(sr))
                     wf.writeframes(pcm)
                 wav_bytes = buf.getvalue()
+            infer_ms = (time.perf_counter() - t_infer) * 1000
             if len(clean) <= 180:
                 self.tts_cache[cache_key] = wav_bytes
                 while len(self.tts_cache) > STATIC_CACHE_MAX_ITEMS:
                     self.tts_cache.popitem(last=False)
-        elapsed_ms = (time.perf_counter() - t0) * 1000
         print(
-            f"[speech-worker] TTS generated {len(wav_bytes)} bytes in {elapsed_ms:.0f} ms",
+            f"[speech-worker] TTS generated {len(wav_bytes)} bytes (queue={queue_wait_ms:.0f}ms, infer={infer_ms:.0f}ms)",
             flush=True,
         )
 
-        return wav_bytes, self.tts_name
+        return wav_bytes, self.tts_name, round(queue_wait_ms, 1), round(infer_ms, 1)
 
 
 def _float_audio_to_wav_bytes(samples: np.ndarray, sample_rate: int) -> bytes:
@@ -467,11 +474,16 @@ async def stt_endpoint(request: Request, lang: str = Query(default="ar")) -> dic
 
 @app.post("/tts")
 def tts_endpoint(req: TtsRequest) -> Response:
-    wav_bytes, provider = state.synthesize(req.text, req.language)
+    wav_bytes, provider, queue_wait_ms, infer_ms = state.synthesize(req.text, req.language)
     return Response(
         content=wav_bytes,
         media_type="audio/wav",
-        headers={"Cache-Control": "no-store", "X-Speech-Provider": provider},
+        headers={
+            "Cache-Control": "no-store",
+            "X-Speech-Provider": provider,
+            "X-Queue-Wait-Ms": f"{queue_wait_ms:.1f}",
+            "X-Inference-Ms": f"{infer_ms:.1f}",
+        },
     )
 
 

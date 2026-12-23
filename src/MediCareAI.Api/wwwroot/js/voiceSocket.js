@@ -14,11 +14,14 @@
 
 const TARGET_SAMPLE_RATE = 16000;
 const PRE_ROLL_MS = 700;
-const ENDPOINT_SILENCE_MS = 580;
+const ENDPOINT_SILENCE_FAST_MS = 430;
+const ENDPOINT_SILENCE_PAUSE_MS = 560;
+const BRIEF_SPEECH_THRESHOLD_MS = 420;
+const IDLE_ONSET_FRAMES = 2; // ~42ms @ 1024 samples / 48kHz — fast onset without click triggers
 const MAX_UTTERANCE_MS = 22000;
-const PLAYBACK_GRACE_MS = 240;
-const POST_PLAYBACK_TAIL_MS = 380;
-const BARGE_IN_SUSTAIN_MS = 180;
+const PLAYBACK_GRACE_MS = 220;
+const POST_PLAYBACK_TAIL_MS = 320;
+const BARGE_IN_SUSTAIN_MS = 160;
 const MAX_RECONNECT_ATTEMPTS = 5;
 
 function downsampleTo16kInt16(floatSamples, inputRate) {
@@ -73,6 +76,7 @@ export function createVoiceSocketClient(host = globalThis) {
   let userSpeaking = false;
   let speechStartedAt = 0;
   let lastVoiceAt = 0;
+  let idleOnsetFrames = 0;
   let bargeInCandidateSince = 0;
   let noiseFloor = 0.012;
   let activeAudioTurnId = null;
@@ -118,6 +122,7 @@ export function createVoiceSocketClient(host = globalThis) {
 
   function stopMicCapture() {
     userSpeaking = false;
+    idleOnsetFrames = 0;
     bargeInCandidateSince = 0;
     preRollChunks = [];
     preRollSamples = 0;
@@ -163,7 +168,8 @@ export function createVoiceSocketClient(host = globalThis) {
       await micContext.resume();
       const src = micContext.createMediaStreamSource(micStream);
       const inputRate = micContext.sampleRate || 48000;
-      const proc = micContext.createScriptProcessor(2048, 1, 1);
+      // 1024 samples (~21.3ms @ 48kHz) cuts capture & VAD onset/endpoint granularity in half.
+      const proc = micContext.createScriptProcessor(1024, 1, 1);
       const zeroGain = micContext.createGain();
       zeroGain.gain.value = 0;
       src.connect(proc);
@@ -216,6 +222,7 @@ export function createVoiceSocketClient(host = globalThis) {
 
           // Ignore residual speaker room tail immediately after robot stops speaking.
           if (robotEndedAt > 0 && now - robotEndedAt < POST_PLAYBACK_TAIL_MS) {
+            idleOnsetFrames = 0;
             return;
           }
 
@@ -223,23 +230,33 @@ export function createVoiceSocketClient(host = globalThis) {
           if (rms < 0.06) {
             noiseFloor = noiseFloor * 0.96 + rms * 0.04;
           }
-          const onsetThreshold = Math.max(0.020, noiseFloor * 2.4);
+          const onsetThreshold = Math.max(0.019, noiseFloor * 2.35);
           if (rms >= onsetThreshold) {
-            userSpeaking = true;
-            speechStartedAt = now;
-            lastVoiceAt = now;
-            activeCallbacks?.onUserSpeechStart?.();
-            for (const c of preRollChunks) sendBinary(c);
-            preRollChunks = [];
-            preRollSamples = 0;
+            idleOnsetFrames += 1;
+            if (idleOnsetFrames >= IDLE_ONSET_FRAMES) {
+              idleOnsetFrames = 0;
+              userSpeaking = true;
+              speechStartedAt = now;
+              lastVoiceAt = now;
+              activeCallbacks?.onUserSpeechStart?.();
+              for (const c of preRollChunks) sendBinary(c);
+              preRollChunks = [];
+              preRollSamples = 0;
+            }
+          } else {
+            idleOnsetFrames = 0;
           }
         } else {
           sendBinary(pcm16);
-          const sustainThreshold = Math.max(0.015, noiseFloor * 1.85);
+          const sustainThreshold = Math.max(0.014, noiseFloor * 1.8);
           if (rms >= sustainThreshold) {
             lastVoiceAt = now;
           }
-          const silentLongEnough = now - lastVoiceAt >= ENDPOINT_SILENCE_MS;
+          // Adaptive endpointing: 430ms after substantive speech (>= 420ms) for snappy replies,
+          // 560ms after very brief opening words so natural Arabic pauses are never cut off.
+          const speechDur = lastVoiceAt - speechStartedAt;
+          const endpointMs = speechDur >= BRIEF_SPEECH_THRESHOLD_MS ? ENDPOINT_SILENCE_FAST_MS : ENDPOINT_SILENCE_PAUSE_MS;
+          const silentLongEnough = now - lastVoiceAt >= endpointMs;
           const hitMaxCap = now - speechStartedAt >= MAX_UTTERANCE_MS;
           if (silentLongEnough || hitMaxCap) {
             userSpeaking = false;
@@ -325,6 +342,11 @@ export function createVoiceSocketClient(host = globalThis) {
             activeAudioTurnId = msg.turnId;
             activeCallbacks?.onAudioStart?.(msg);
             break;
+          case 'audio_segment':
+            if (msg.turnId === activeAudioTurnId) {
+              activeCallbacks?.onAudioSegment?.(msg);
+            }
+            break;
           case 'audio_end':
             if (msg.turnId === activeAudioTurnId) {
               activeAudioTurnId = null;
@@ -334,6 +356,9 @@ export function createVoiceSocketClient(host = globalThis) {
           case 'audio_stop':
             activeAudioTurnId = null;
             activeCallbacks?.onAudioStop?.(msg.turnId);
+            break;
+          case 'metrics':
+            activeCallbacks?.onMetrics?.(msg);
             break;
           case 'tts_fallback':
             activeAudioTurnId = null;
@@ -416,6 +441,7 @@ export function createVoiceSocketClient(host = globalThis) {
     },
     sendUtteranceText: (text, sessionId) => sendJson({ type: 'utterance_text', text, sessionId }),
     speakLocal: (text, allowGroq = true) => sendJson({ type: 'speak_local', text, allowGroq }),
+    endConversation: () => sendJson({ type: 'end_conversation' }),
     bargeIn: () => sendJson({ type: 'barge_in' }),
     cancel: () => sendJson({ type: 'cancel' }),
     setRobotBusy: (v) => {

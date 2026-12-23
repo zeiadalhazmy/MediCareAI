@@ -174,6 +174,7 @@ jobs:
           kill "$pub_pid"
           wait "$pub_pid" || true
           pub_pid=
+          /tmp/medicare-test-venv/bin/python scripts/conversation_memory_smoke.py "$pub_dir/MediCareAI.Api.dll"
       - name: R05 SQLite backward compatibility from R01 (0558fa9b) to published Clean Architecture build
         shell: bash
         run: |

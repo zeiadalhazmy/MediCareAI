@@ -63,6 +63,11 @@ public sealed record AssistantChatResponse(
     string Channel = "text",
     ExamResultSnapshot? ExamSnapshot = null);
 
+public sealed record UserPreferencesUpdateRequest(
+    bool? AutoSaveVoiceSummaries = null,
+    bool? ExternalAiConsentDefault = null,
+    bool? VoicePrivacyPromptCompleted = null);
+
 public sealed record AiPromptContext(
     ExamSession? Session,
     Reading? LatestReading,
@@ -71,7 +76,8 @@ public sealed record AiPromptContext(
     string UserMessage,
     IReadOnlyList<string> SafetyFlags,
     string Channel = "text",
-    ExamResultSnapshot? Snapshot = null);
+    ExamResultSnapshot? Snapshot = null,
+    IReadOnlyList<HistoricalSummarySnippet>? HistoricalContext = null);
 
 public sealed record AiProviderResult(
     string Reply,
@@ -110,7 +116,17 @@ public interface IAiProvider
     string Mode { get; }
     string? Model => null;
     bool RequiresExternalConsent => false;
+    bool SupportsStreaming => false;
     Task<AiProviderResult> GenerateReplyAsync(AiPromptContext context, CancellationToken cancellationToken);
+
+    async IAsyncEnumerable<string> StreamReplyTokensAsync(
+        AiPromptContext context,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken)
+    {
+        var result = await GenerateReplyAsync(context, cancellationToken);
+        if (!string.IsNullOrEmpty(result.Reply))
+            yield return result.Reply;
+    }
 }
 
 public sealed record SpeechWorkerHealth(
@@ -124,14 +140,18 @@ public sealed record SpeechSynthesisOutcome(
     int StatusCode,
     byte[]? WavBytes = null,
     string? Provider = null,
-    string? DiagnosticCode = null);
+    string? DiagnosticCode = null,
+    double? QueueWaitMs = null,
+    double? InferenceMs = null);
 
 public sealed record SpeechTranscriptionOutcome(
     int StatusCode,
     string? Text = null,
     string? Language = null,
     double? DurationMs = null,
-    string? DiagnosticCode = null);
+    string? DiagnosticCode = null,
+    double? QueueWaitMs = null,
+    double? InferenceMs = null);
 
 public interface ISpeechWorkerClient
 {
@@ -177,4 +197,11 @@ public interface ISimulationStore
         string channel = "text");
     IReadOnlyList<AssistantMessageRecord> RecentAssistantMessages(Guid sessionId, int limit, string channel = "text");
     IReadOnlyList<AssistantMessageRecord> AllAssistantMessages(Guid sessionId, string channel = "text");
+
+    UserPreferencesRecord GetUserPreferences(string username);
+    UserPreferencesRecord SaveUserPreferences(UserPreferencesRecord preferences);
+    VoiceConversationSummary UpsertConversationSummary(VoiceConversationSummary summary);
+    IReadOnlyList<VoiceConversationSummary> ListConversationSummaries(string ownerUsername, string? query = null, int limit = 50);
+    VoiceConversationSummary? GetConversationSummary(string ownerUsername, Guid id);
+    bool DeleteConversationSummary(string ownerUsername, Guid id);
 }

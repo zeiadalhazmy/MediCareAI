@@ -437,6 +437,132 @@
   gap: 10px;
 }
 
+/* Conversation memory & history UX inside Results tab */
+.summary-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.summary-search-input {
+  flex: 1 1 220px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  border: 1px solid #cde2df;
+  background: #f9fdfc;
+  font: inherit;
+  font-size: 14px;
+}
+.summary-grid {
+  display: grid;
+  grid-template-columns: minmax(250px, 1fr) minmax(280px, 1.35fr);
+  gap: 14px;
+  align-items: start;
+}
+.summary-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 8px;
+}
+.summary-card-btn {
+  width: 100%;
+  text-align: right;
+  font: inherit;
+  background: #fff;
+  border: 1px solid #d9eae7;
+  border-radius: 14px;
+  padding: 12px;
+  display: grid;
+  gap: 6px;
+  cursor: pointer;
+}
+.summary-card-btn:hover { border-color: #84c5be; background: #f6fcfb; }
+.summary-card-selected { border-color: #087a7a; background: #eaf7f4; }
+.summary-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.summary-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: #547279;
+}
+.summary-detail-card {
+  background: #f9fdfc;
+  border: 1px solid #d5e8e5;
+  border-radius: 16px;
+  padding: 16px;
+  display: grid;
+  gap: 12px;
+}
+.summary-detail-section {
+  display: grid;
+  gap: 4px;
+}
+.summary-detail-section h4 {
+  margin: 0;
+  font-size: 13px;
+  color: #0a686b;
+}
+.summary-detail-section p,
+.summary-detail-section ul {
+  margin: 0;
+  font-size: 14px;
+  line-height: 1.55;
+  color: #1f444b;
+}
+.summary-detail-section ul { padding-right: 18px; }
+.summary-symptom-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.summary-exam-box {
+  background: #fff;
+  border: 1px solid #dcebe8;
+  border-radius: 12px;
+  padding: 10px 12px;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}
+.summary-detail-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #e1efec;
+}
+.consent-option-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: #264c53;
+}
+.product-continue-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: #eaf7f4;
+  border: 1px solid #bce0da;
+  color: #0b6568;
+  border-radius: 99px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+@media (max-width: 780px) {
+  .summary-grid { grid-template-columns: 1fr; }
+}
+
 /* Home & service cards */
 .product-home-hero {
   padding: 24px;

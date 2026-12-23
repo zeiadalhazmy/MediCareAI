@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -106,7 +107,9 @@ public sealed class SpeechWorkerClient : ISpeechWorkerClient, IDisposable
             var text = root.TryGetProperty("text", out var txt) ? txt.GetString() ?? "" : "";
             var detectedLang = root.TryGetProperty("language", out var l) ? l.GetString() ?? lang : lang;
             double? dur = root.TryGetProperty("elapsedMs", out var ms) && ms.TryGetDouble(out var v) ? v : null;
-            return new SpeechTranscriptionOutcome(200, text, detectedLang, dur);
+            double? qMs = root.TryGetProperty("queueWaitMs", out var q) && q.TryGetDouble(out var qv) ? qv : null;
+            double? infMs = root.TryGetProperty("inferenceMs", out var inf) && inf.TryGetDouble(out var iv) ? iv : null;
+            return new SpeechTranscriptionOutcome(200, text, detectedLang, dur, QueueWaitMs: qMs, InferenceMs: infMs);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -158,7 +161,9 @@ public sealed class SpeechWorkerClient : ISpeechWorkerClient, IDisposable
                 return new SpeechSynthesisOutcome(502, DiagnosticCode: "invalid_wav");
 
             var providerHeader = resp.Headers.TryGetValues("X-Speech-Provider", out var vals) ? vals.FirstOrDefault() : "local-worker";
-            return new SpeechSynthesisOutcome(200, bytes, providerHeader);
+            double? qMs = TryParseHeaderDouble(resp, "X-Queue-Wait-Ms");
+            double? infMs = TryParseHeaderDouble(resp, "X-Inference-Ms");
+            return new SpeechSynthesisOutcome(200, bytes, providerHeader, QueueWaitMs: qMs, InferenceMs: infMs);
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -169,6 +174,12 @@ public sealed class SpeechWorkerClient : ISpeechWorkerClient, IDisposable
             return new SpeechSynthesisOutcome(503, DiagnosticCode: "worker_unreachable");
         }
     }
+
+    private static double? TryParseHeaderDouble(HttpResponseMessage resp, string name) =>
+        resp.Headers.TryGetValues(name, out var vals) &&
+        double.TryParse(vals.FirstOrDefault(), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsed)
+            ? parsed
+            : null;
 
     public void Dispose() => _http.Dispose();
 }

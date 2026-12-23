@@ -142,6 +142,7 @@ def mqtt_publish_qos1(
 ) -> int:
     connected = threading.Event()
     published = threading.Event()
+    disconnected = threading.Event()
     ack_code: list[int] = []
 
     def on_connect(_c, _u, _f, reason_code, _props):
@@ -152,10 +153,14 @@ def mqtt_publish_qos1(
         ack_code.append(int(reason_code.value))
         published.set()
 
+    def on_disconnect(_c, _u, _f, _reason_code, _props):
+        disconnected.set()
+
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=device_id, protocol=mqtt.MQTTv5)
     client.username_pw_set(device_id, device_key)
     client.on_connect = on_connect
     client.on_publish = on_publish
+    client.on_disconnect = on_disconnect
     client.connect(host, port, keepalive=15)
     client.loop_start()
     try:
@@ -171,7 +176,10 @@ def mqtt_publish_qos1(
             assert code != 0, f"Expected MQTT PUBACK rejection (!= 0), got Success (0)"
         return code
     finally:
+        # Flush DISCONNECT cleanly before loop_stop so MQTTnet tears down the client_id session
+        # deterministically before the next test call reconnects with the same client_id.
         client.disconnect()
+        disconnected.wait(2)
         client.loop_stop()
 
 

@@ -135,21 +135,41 @@ export function mountApp(root, deps = {}) {
       vadEngine: 'client-fallback',
       device: 'none',
       lastFallbackReason: null,
+      lastMetrics: null,
     },
     voiceExamStep: null,
     lastCompletedSnapshot: null,
     showHistoricalResults: false,
+
+    // Persistent user preferences & structured conversation summaries (opt-in, user-isolated)
+    userPreferences: {
+      autoSaveVoiceSummaries: false,
+      externalAiConsentDefault: false,
+      voicePrivacyPromptCompleted: false,
+    },
+    preferencesLoaded: false,
+    historySection: 'exams', // 'summaries' | 'exams'
+    conversationSummaries: [],
+    conversationSummaryQuery: '',
+    selectedSummaryId: null,
+    selectedSummaryDetail: null,
+    summaryLoading: false,
+    summaryError: null,
+    continueSummaryId: null,
+    continueSummaryTitle: null,
   };
 
   let authEpoch = 0;
   let deviceLoadSeq = 0;
   let sessionLoadSeq = 0;
+  let summaryLoadSeq = 0;
   let sttSeq = 0;
   let ttsSeq = 0;
   let activeSttOp = null;
   let activeTtsOp = null;
   let activeWsTurnId = null;
   let wsStreamToken = null;
+  let pendingSegmentMeta = [];
   let voiceInitInFlight = false;
   let voiceModeSeq = 0;
   let voiceResumeTimerId = null;
@@ -327,6 +347,7 @@ export function mountApp(root, deps = {}) {
     const ctxSession = voiceContextSession();
     voiceSocket.updateConfig({
       sessionId: ctxSession?.id ?? null,
+      continueSummaryId: state.continueSummaryId ?? null,
       externalAiConsent: Boolean(state.voiceExternalAiConsent),
       cloudSpeechConsent: Boolean(state.cloudSpeechConsent),
       ttsPreference: state.localSpeechReady ? 'local' : 'auto',
@@ -355,6 +376,7 @@ export function mountApp(root, deps = {}) {
     voiceRequest = null;
     activeWsTurnId = null;
     wsStreamToken = null;
+    pendingSegmentMeta = [];
     if (nextStatus === 'inactive' || nextStatus === 'muted') {
       ephemeralVoiceHistory = [];
       lastVoiceSubmission = { key: '', atMs: 0 };
@@ -593,7 +615,6 @@ export function mountApp(root, deps = {}) {
     { resumeAfter = true, allowCloud = false, priority = SPEECH_PRIORITY.USER_REPLY, cacheable = false } = {},
   ) {
     if (!state.voiceAssistantActive || destroyed) return;
-    state.voiceCaption = text;
     const opEpoch = authEpoch;
     const modeSeq = ++voiceModeSeq;
     clearVoiceResumeTimer();
@@ -601,6 +622,7 @@ export function mountApp(root, deps = {}) {
     stopTtsOps();
 
     if (state.voiceAssistantMuted) {
+      state.voiceCaption = text;
       coordinator.setState('muted');
       state.voiceAssistantStatus = 'muted';
       render();
@@ -608,6 +630,7 @@ export function mountApp(root, deps = {}) {
     }
 
     // Unified WSS streaming pipeline (same local SILMA female voice for greetings, guidance, commands & replies).
+    // Caption updates synchronously when audio_segment playback starts rather than dumping full text early.
     const isArabic = detectSpokenLang(text) === 'ar-SA';
     if (productExperience && voiceSocket.isConnected() && state.localSpeechReady && isArabic) {
       coordinator.setState('speaking', priority);
@@ -625,6 +648,7 @@ export function mountApp(root, deps = {}) {
     const useCloud = !useLocalWorkerTts && productExperience && allowCloud && state.cloudSpeechConsent &&
       state.capabilities?.cloudSpeechAvailable && isArabic;
     if (!voiceCaps.ttsSupported && !useCloud && !useLocalWorkerTts) {
+      state.voiceCaption = text;
       coordinator.setState('ready');
       state.voiceAssistantStatus = 'ready';
       state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا.';
@@ -638,6 +662,7 @@ export function mountApp(root, deps = {}) {
     coordinator.setState('speaking', priority);
     state.voiceAssistantStatus = 'speaking';
     state.voiceAssistantError = null;
+    if (!useLocalWorkerTts && !useCloud) state.voiceCaption = text;
     voiceSocket.setRobotSpeaking(true);
     render();
 
@@ -651,6 +676,13 @@ export function mountApp(root, deps = {}) {
         if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
         state.voiceAssistantStatus = 'speaking';
         render();
+      },
+      onSegmentStart: (_idx, segText) => {
+        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+        if (segText) {
+          state.voiceCaption = segText;
+          updateProductRobot();
+        }
       },
       onEnd: finishSpeaking,
       onError: (err) => {
@@ -1037,6 +1069,7 @@ export function mountApp(root, deps = {}) {
       const ctxSession = voiceContextSession();
       state.voiceAssistantError = null;
       state.voiceAssistantStatus = 'processing';
+      state.voiceCaption = 'أفكر في الإجابة...';
       coordinator.setState('thinking');
       voiceSocket.setRobotBusy?.(true);
       syncVoiceSocketConfig();
@@ -1165,6 +1198,7 @@ export function mountApp(root, deps = {}) {
           } else if (nextSt === 'thinking') {
             voiceSocket.setRobotBusy?.(true);
             state.voiceAssistantStatus = 'processing';
+            state.voiceCaption = 'أفكر في الإجابة...';
             coordinator.setState('thinking');
             render();
           } else if (nextSt === 'listening' && state.voiceAssistantStatus !== 'speaking') {
@@ -1183,7 +1217,7 @@ export function mountApp(root, deps = {}) {
         },
         onBargeIn: () => {
           if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
-          // Immediate local acoustic stop (< 5 ms) and stale audio invalidation.
+          // Immediate local acoustic stop (< 5 ms) and stale audio/caption invalidation.
           localSpeech.stop();
           cloudSpeech.stop();
           voice.stopSpeaking();
@@ -1191,6 +1225,7 @@ export function mountApp(root, deps = {}) {
           voiceSocket.setRobotBusy?.(false);
           activeWsTurnId = null;
           wsStreamToken = null;
+          pendingSegmentMeta = [];
           activeTtsOp = null;
           voiceModeSeq += 1;
           state.voiceAssistantStatus = 'user_speaking';
@@ -1211,9 +1246,17 @@ export function mountApp(root, deps = {}) {
           if (msg.examSnapshot && msg.examSnapshot.hasAnyAcceptedMeasurement) {
             state.lastCompletedSnapshot = msg.examSnapshot;
           }
+          // When continuing a prior summary, clear the continuation indicator once the opening reply completes.
+          if (state.continueSummaryId) {
+            state.continueSummaryId = null;
+            state.continueSummaryTitle = null;
+          }
           voiceSocket.setRobotBusy?.(true);
-          state.voiceCaption = msg.spokenReply || msg.reply || state.voiceCaption;
-          state.voiceAssistantStatus = 'speaking';
+          // Do NOT dump full reply text before audio begins when syncedWithAudio is active;
+          // captions follow actual spoken audio segments via onSegmentStart.
+          if (!msg.syncedWithAudio || state.voiceAssistantMuted) {
+            state.voiceCaption = msg.spokenReply || msg.reply || state.voiceCaption;
+          }
           coordinator.setState('speaking', msg.isEmergency ? SPEECH_PRIORITY.EMERGENCY : SPEECH_PRIORITY.USER_REPLY);
           render();
         },
@@ -1223,6 +1266,7 @@ export function mountApp(root, deps = {}) {
             return;
           }
           activeWsTurnId = msg.turnId;
+          pendingSegmentMeta = [];
           const myTurn = msg.turnId;
           const mySeq = voiceModeSeq;
           refreshSpeechDiagnostics({ ttsEngine: msg.provider ?? state.speechDiagnostics.ttsEngine, lastFallbackReason: null });
@@ -1234,16 +1278,25 @@ export function mountApp(root, deps = {}) {
               coordinator.setState('speaking', SPEECH_PRIORITY.USER_REPLY);
               render();
             },
+            onSegmentStart: (_idx, segText) => {
+              if (destroyed || opEpoch !== authEpoch || activeWsTurnId !== myTurn) return;
+              if (segText) {
+                state.voiceCaption = segText;
+                updateProductRobot();
+              }
+            },
             onEnd: () => {
               if (destroyed || opEpoch !== authEpoch) return;
               if (activeWsTurnId === myTurn) activeWsTurnId = null;
               wsStreamToken = null;
+              pendingSegmentMeta = [];
               finishVoiceSpeakingCycle(opEpoch, mySeq, true);
             },
             onError: (err) => {
               if (destroyed || opEpoch !== authEpoch) return;
               if (activeWsTurnId === myTurn) activeWsTurnId = null;
               wsStreamToken = null;
+              pendingSegmentMeta = [];
               voiceSocket.setRobotSpeaking(false);
               if (err?.message === 'audio_context_suspended') {
                 state.voiceNeedsGesture = true;
@@ -1253,9 +1306,14 @@ export function mountApp(root, deps = {}) {
             },
           });
         },
+        onAudioSegment: (msg) => {
+          if (destroyed || opEpoch !== authEpoch || msg.turnId !== activeWsTurnId) return;
+          pendingSegmentMeta.push({ index: msg.index ?? 0, text: msg.text ?? '' });
+        },
         onAudioChunk: (buf, turnId) => {
           if (destroyed || opEpoch !== authEpoch || turnId !== activeWsTurnId || wsStreamToken === null) return;
-          localSpeech.enqueueWavBuffer(buf, wsStreamToken);
+          const meta = pendingSegmentMeta.length > 0 ? pendingSegmentMeta.shift() : null;
+          localSpeech.enqueueWavBuffer(buf, wsStreamToken, meta);
         },
         onAudioEnd: (msg) => {
           if (destroyed || opEpoch !== authEpoch || msg.turnId !== activeWsTurnId || wsStreamToken === null) return;
@@ -1268,9 +1326,15 @@ export function mountApp(root, deps = {}) {
           voiceSocket.setRobotBusy?.(false);
           activeWsTurnId = null;
           wsStreamToken = null;
+          pendingSegmentMeta = [];
+        },
+        onMetrics: (msg) => {
+          if (destroyed || opEpoch !== authEpoch) return;
+          refreshSpeechDiagnostics({ lastMetrics: msg });
         },
         onTtsFallback: (text, lang, turnId, reason) => {
           if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          state.voiceCaption = text;
           const voiceCaps = voice.getCapabilities();
           const mySeq = voiceModeSeq;
           handleSafeTtsFallback(
@@ -1356,12 +1420,14 @@ export function mountApp(root, deps = {}) {
         }
       }
 
-      // 2. If Groq requires consent and this was an explicit activation gesture, show clean one-time sheet.
+      // 2. Show the one-time privacy preference sheet ONLY once per user account (persisted server-side)
+      // when explicit consent is needed — never nag repeatedly.
       if (
         fromUserGesture &&
         !skipConsentPrompt &&
         Boolean(state.capabilities?.aiExternalConsentRequired) &&
         !state.voiceExternalAiConsent &&
+        !state.userPreferences.voicePrivacyPromptCompleted &&
         readSessionFlag('medicare_voice_consent_prompted') !== '1'
       ) {
         writeSessionFlag('medicare_voice_consent_prompted', '1');
@@ -1713,6 +1779,123 @@ export function mountApp(root, deps = {}) {
     });
   }
 
+  async function loadUserPreferencesAndSummaries(opEpoch = authEpoch) {
+    if (!state.auth || destroyed || opEpoch !== authEpoch) return;
+    try {
+      if (typeof api.getPreferences === 'function') {
+        const prefs = await api.getPreferences();
+        if (destroyed || opEpoch !== authEpoch) return;
+        if (prefs) {
+          state.userPreferences = {
+            autoSaveVoiceSummaries: Boolean(prefs.autoSaveVoiceSummaries),
+            externalAiConsentDefault: Boolean(prefs.externalAiConsentDefault),
+            voicePrivacyPromptCompleted: Boolean(prefs.voicePrivacyPromptCompleted),
+          };
+          state.preferencesLoaded = true;
+          if (prefs.externalAiConsentDefault) {
+            state.voiceExternalAiConsent = true;
+            state.externalAiConsent = true;
+          }
+          syncVoiceSocketConfig();
+        }
+      }
+    } catch {
+      // Keep safe privacy-by-default false preferences if unavailable.
+    }
+    await loadConversationSummaries(state.conversationSummaryQuery, opEpoch);
+  }
+
+  async function saveUserPreferencesPatch(patch, opEpoch = authEpoch) {
+    if (!state.auth || destroyed || opEpoch !== authEpoch) return;
+    state.userPreferences = { ...state.userPreferences, ...patch };
+    if (typeof api.updatePreferences !== 'function') {
+      render();
+      return;
+    }
+    try {
+      const saved = await api.updatePreferences(patch);
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (saved) {
+        state.userPreferences = {
+          autoSaveVoiceSummaries: Boolean(saved.autoSaveVoiceSummaries),
+          externalAiConsentDefault: Boolean(saved.externalAiConsentDefault),
+          voicePrivacyPromptCompleted: Boolean(saved.voicePrivacyPromptCompleted),
+        };
+      }
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.summaryError = err instanceof Error ? err.message : 'تعذر حفظ تفضيلات الخصوصية.';
+    }
+    render();
+  }
+
+  async function loadConversationSummaries(query = '', opEpoch = authEpoch) {
+    if (!state.auth || destroyed || opEpoch !== authEpoch || typeof api.listConversationSummaries !== 'function') return;
+    const seq = ++summaryLoadSeq;
+    state.summaryLoading = true;
+    state.summaryError = null;
+    try {
+      const list = await api.listConversationSummaries(query, 50);
+      if (destroyed || opEpoch !== authEpoch || seq !== summaryLoadSeq) return;
+      state.conversationSummaries = Array.isArray(list) ? list : [];
+      if (state.selectedSummaryId && !state.conversationSummaries.some((s) => s.id === state.selectedSummaryId)) {
+        state.selectedSummaryId = null;
+        state.selectedSummaryDetail = null;
+      }
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch || seq !== summaryLoadSeq) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.summaryError = err instanceof Error ? err.message : 'تعذر تحميل ملخصات المحادثات.';
+    } finally {
+      if (!destroyed && opEpoch === authEpoch && seq === summaryLoadSeq) {
+        state.summaryLoading = false;
+        render();
+      }
+    }
+  }
+
+  async function openConversationSummaryDetail(id, opEpoch = authEpoch) {
+    if (!state.auth || !id || typeof api.getConversationSummary !== 'function') return;
+    state.selectedSummaryId = id;
+    state.summaryError = null;
+    render();
+    try {
+      const detail = await api.getConversationSummary(id);
+      if (destroyed || opEpoch !== authEpoch || state.selectedSummaryId !== id) return;
+      state.selectedSummaryDetail = detail ?? null;
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.summaryError = err instanceof Error ? err.message : 'تعذر فتح تفاصيل الملخص.';
+    }
+    if (!destroyed && opEpoch === authEpoch) render();
+  }
+
+  async function deleteConversationSummaryById(id, opEpoch = authEpoch) {
+    if (!state.auth || !id || typeof api.deleteConversationSummary !== 'function') return;
+    state.summaryError = null;
+    try {
+      await api.deleteConversationSummary(id);
+      if (destroyed || opEpoch !== authEpoch) return;
+      state.conversationSummaries = state.conversationSummaries.filter((s) => s.id !== id);
+      if (state.selectedSummaryId === id) {
+        state.selectedSummaryId = null;
+        state.selectedSummaryDetail = null;
+      }
+      if (state.continueSummaryId === id) {
+        state.continueSummaryId = null;
+        state.continueSummaryTitle = null;
+        syncVoiceSocketConfig();
+      }
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.summaryError = err instanceof Error ? err.message : 'تعذر حذف ملخص المحادثة.';
+    }
+    if (!destroyed && opEpoch === authEpoch) render();
+  }
+
   function clearSignedInState() {
     stopConnectivityTimer();
     resetSessionVoiceAndErrors();
@@ -1758,11 +1941,29 @@ export function mountApp(root, deps = {}) {
       vadEngine: 'client-fallback',
       device: 'none',
       lastFallbackReason: null,
+      lastMetrics: null,
     };
     writeSessionFlag('medicare_voice_session_greeted', null);
+    writeSessionFlag('medicare_voice_consent_prompted', null);
     state.voiceExamStep = null;
     state.lastCompletedSnapshot = null;
     state.showHistoricalResults = false;
+    state.userPreferences = {
+      autoSaveVoiceSummaries: false,
+      externalAiConsentDefault: false,
+      voicePrivacyPromptCompleted: false,
+    };
+    state.preferencesLoaded = false;
+    state.historySection = 'exams';
+    state.conversationSummaries = [];
+    state.conversationSummaryQuery = '';
+    state.selectedSummaryId = null;
+    state.selectedSummaryDetail = null;
+    state.summaryLoading = false;
+    state.summaryError = null;
+    state.continueSummaryId = null;
+    state.continueSummaryTitle = null;
+    pendingSegmentMeta = [];
     cloudSpeech.dispose();
     localSpeech.dispose();
     voiceSocket.disconnect();
@@ -1835,7 +2036,10 @@ export function mountApp(root, deps = {}) {
         : deviceList.find((d) => d.active)?.deviceId ?? deviceList[0]?.deviceId ?? null;
 
       state.selectedDeviceId = nextDeviceId;
-      await loadDeviceContext(nextDeviceId, opEpoch);
+      await Promise.all([
+        loadDeviceContext(nextDeviceId, opEpoch),
+        loadUserPreferencesAndSummaries(opEpoch),
+      ]);
       if (destroyed || opEpoch !== authEpoch) return;
       startRealtimeIfNeeded();
       if (productExperience && state.mobileTab === 'voice' && !state.voiceAssistantActive && !state.voiceUserStopped && !state.voiceAssistantMuted) {
@@ -2850,31 +3054,222 @@ export function mountApp(root, deps = {}) {
     `;
   }
 
+  function formatSummaryStatus(status) {
+    if (status === 'completed') return { text: 'مكتمل', cls: 'pill-ok' };
+    if (status === 'in_progress') return { text: 'جارٍ التحديث', cls: 'pill-info' };
+    return { text: 'غير مكتمل', cls: 'pill-warn' };
+  }
+
+  function formatDurationArabic(seconds) {
+    const s = Math.max(0, Number(seconds) || 0);
+    if (s < 60) return `${s} ث`;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return rem > 0 ? `${m} د ${rem} ث` : `${m} دقيقة`;
+  }
+
+  function renderSummariesSection() {
+    const list = state.conversationSummaries ?? [];
+    const detail = state.selectedSummaryDetail;
+    const autoSaveOn = Boolean(state.userPreferences?.autoSaveVoiceSummaries);
+
+    return `
+      <div class="summary-toolbar">
+        <input
+          type="search"
+          id="summary-search-input"
+          class="summary-search-input"
+          placeholder="ابحث في ملخصات محادثاتك السابقة..."
+          value="${escapeHtml(state.conversationSummaryQuery)}"
+          aria-label="البحث في ملخصات المحادثات"
+        />
+        <button type="button" class="btn btn-secondary btn-sm" data-action="refresh-summaries" ${state.summaryLoading ? 'disabled' : ''}>
+          ${state.summaryLoading ? 'جارٍ التحديث...' : 'تحديث'}
+        </button>
+      </div>
+
+      ${
+        !autoSaveOn
+          ? `<div class="alert alert-info" role="status">
+              الحفظ التلقائي لملخصات المحادثات الصوتية غير مفعّل حاليًا. يمكنك تفعيله في أي وقت من الإعدادات للاحتفاظ بملخصات منظمة دون حفظ الصوت أو النص الحرفي.
+            </div>`
+          : ''
+      }
+      ${
+        state.summaryError
+          ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.summaryError)}</div>`
+          : ''
+      }
+
+      ${
+        list.length === 0
+          ? `<div class="empty-state">${
+              state.conversationSummaryQuery
+                ? 'لا توجد ملخصات مطابقة لعبارة البحث.'
+                : 'لا توجد ملخصات محادثات محفوظة بعد.'
+            }</div>`
+          : `<div class="summary-grid">
+              <ul class="summary-list" aria-label="قائمة ملخصات المحادثات">
+                ${list
+                  .map((item) => {
+                    const isSelected = item.id === state.selectedSummaryId;
+                    const st = formatSummaryStatus(item.status);
+                    return `
+                      <li>
+                        <button
+                          type="button"
+                          class="summary-card-btn ${isSelected ? 'summary-card-selected' : ''}"
+                          data-action="select-summary"
+                          data-summary-id="${escapeHtml(item.id)}"
+                          aria-pressed="${isSelected}"
+                        >
+                          <div class="summary-card-top">
+                            <strong>${escapeHtml(item.title)}</strong>
+                            <span class="pill ${st.cls}">${escapeHtml(st.text)}</span>
+                          </div>
+                          <div class="summary-card-meta">
+                            <span>${escapeHtml(formatUtcTimestamp(item.startedAtUtc))}</span>
+                            <span>المدة: ${escapeHtml(formatDurationArabic(item.durationSeconds))}</span>
+                            ${item.linkedExamIds?.length ? `<span>فحوصات مرتبطة: ${item.linkedExamIds.length}</span>` : ''}
+                          </div>
+                          <span class="muted-text">${escapeHtml(item.conciseSummary)}</span>
+                        </button>
+                      </li>
+                    `;
+                  })
+                  .join('')}
+              </ul>
+
+              <div>
+                ${
+                  !detail
+                    ? `<div class="empty-state">اختر ملخص محادثة من القائمة لعرض تفاصيله أو متابعة الحديث مع الروبوت.</div>`
+                    : `<article class="summary-detail-card" aria-label="تفاصيل ملخص المحادثة">
+                        <div class="summary-card-top">
+                          <div>
+                            <h3>${escapeHtml(detail.summary.title)}</h3>
+                            <span class="muted-text">${escapeHtml(detail.summary.topic)} • ${escapeHtml(formatUtcTimestamp(detail.summary.startedAtUtc))} • المدة ${escapeHtml(formatDurationArabic(detail.summary.durationSeconds))}</span>
+                          </div>
+                          <span class="pill ${formatSummaryStatus(detail.summary.status).cls}">${escapeHtml(formatSummaryStatus(detail.summary.status).text)}</span>
+                        </div>
+
+                        <div class="summary-detail-section">
+                          <h4>ملخص المحادثة</h4>
+                          <p>${escapeHtml(detail.summary.conciseSummary)}</p>
+                        </div>
+
+                        ${
+                          detail.summary.reportedSymptoms?.length
+                            ? `<div class="summary-detail-section">
+                                <h4>أعراض ذكرتها أثناء الحديث (غير مؤكدة سريريًا)</h4>
+                                <div class="summary-symptom-chips">
+                                  ${detail.summary.reportedSymptoms.map((s) => `<span class="pill pill-warn">${escapeHtml(s)}</span>`).join('')}
+                                </div>
+                              </div>`
+                            : ''
+                        }
+
+                        <div class="summary-detail-section">
+                          <h4>التوجيه التوعوي المقدم</h4>
+                          <p>${escapeHtml(detail.summary.guidanceProvided)}</p>
+                        </div>
+
+                        ${
+                          detail.summary.followUpRecommendations?.length
+                            ? `<div class="summary-detail-section">
+                                <h4>توصيات المتابعة</h4>
+                                <ul>
+                                  ${detail.summary.followUpRecommendations.map((r) => `<li>${escapeHtml(r)}</li>`).join('')}
+                                </ul>
+                              </div>`
+                            : ''
+                        }
+
+                        ${
+                          detail.linkedExams?.length
+                            ? `<div class="summary-detail-section">
+                                <h4>نتائج الفحص المرتبطة (سجل تاريخي)</h4>
+                                ${detail.linkedExams
+                                  .map(
+                                    (ex) => `
+                                      <div class="summary-exam-box">
+                                        <div><strong>${escapeHtml(formatUtcTimestamp(ex.startedAtUtc))}</strong> • ${escapeHtml(formatSessionStatus(ex.sessionStatus))}</div>
+                                        <div>
+                                          ${ex.surfaceTemperatureC ? `حرارة السطح: <strong dir="ltr">${escapeHtml(formatMetricValue(ex.surfaceTemperatureC.value, '°C', 1))}</strong>` : ''}
+                                          ${ex.heartRateBpm ? ` • النبض: <strong>${escapeHtml(formatMetricValue(ex.heartRateBpm.value, 'نبضة/د'))}</strong>` : ''}
+                                          ${ex.spo2Percent ? ` • الأكسجين: <strong dir="ltr">${escapeHtml(formatMetricValue(ex.spo2Percent.value, '%'))}</strong>` : ''}
+                                          ${!ex.hasAnyAcceptedMeasurement ? 'لا توجد قياسات مقبولة في هذه الجلسة.' : ''}
+                                        </div>
+                                      </div>
+                                    `,
+                                  )
+                                  .join('')}
+                              </div>`
+                            : ''
+                        }
+
+                        <div class="summary-detail-actions">
+                          <button type="button" class="btn btn-primary btn-sm" data-action="continue-summary" data-summary-id="${escapeHtml(detail.summary.id)}">
+                            متابعة المحادثة مع الروبوت
+                          </button>
+                          <button type="button" class="btn btn-outline-danger btn-sm" data-action="delete-summary" data-summary-id="${escapeHtml(detail.summary.id)}">
+                            حذف الملخص
+                          </button>
+                        </div>
+                      </article>`
+                }
+              </div>
+            </div>`
+      }
+    `;
+  }
+
   function renderHistoryPanel() {
     const sess = selectedSession();
     const sessionReadings = state.selectedSessionDetails?.readings ?? [];
     const activeReadings =
       state.historyView === 'session' ? sessionReadings : state.deviceReadingsHistory;
+    const showingSummaries = state.historySection === 'summaries';
 
     return `
       <section class="card" aria-labelledby="history-heading">
         <div class="card-header">
           <div>
-            <h2 id="history-heading">سجل الجلسات والقياسات</h2>
-            <p class="muted-text">أرشيف جلسات الفحص مستقل عن آخر 100 قراءة عامة للجهاز.</p>
+            <h2 id="history-heading">${showingSummaries ? 'ملخصات المحادثات السابقة' : 'سجل الجلسات والقياسات'}</h2>
+            <p class="muted-text">${
+              showingSummaries
+                ? 'ملخصات منظمة لمحادثاتك الصوتية ونتائج الفحوصات المرتبطة بها (دون تسجيلات صوتية).'
+                : 'أرشيف جلسات الفحص مستقل عن آخر 100 قراءة عامة للجهاز.'
+            }</p>
           </div>
-          <div class="segmented" role="tablist" aria-label="نوع السجل">
-            <button type="button" role="tab" aria-selected="${state.historyView === 'session'}" class="seg-btn ${
-              state.historyView === 'session' ? 'seg-btn-active' : ''
-            }" data-action="history-view" data-view="session">
-              قراءات الجلسة المحددة (${sessionReadings.length})
+          <div class="segmented" role="tablist" aria-label="أقسام السجل">
+            <button type="button" role="tab" aria-selected="${showingSummaries}" class="seg-btn ${
+              showingSummaries ? 'seg-btn-active' : ''
+            }" data-action="history-section" data-section="summaries">
+              ملخصات المحادثات (${state.conversationSummaries.length})
             </button>
-            <button type="button" role="tab" aria-selected="${state.historyView === 'device'}" class="seg-btn ${
-              state.historyView === 'device' ? 'seg-btn-active' : ''
-            }" data-action="history-view" data-view="device">
-              سجل الجهاز العام (${state.deviceReadingsHistory.length})
+            <button type="button" role="tab" aria-selected="${!showingSummaries}" class="seg-btn ${
+              !showingSummaries ? 'seg-btn-active' : ''
+            }" data-action="history-section" data-section="exams">
+              نتائج الفحوصات (${state.sessions.length})
             </button>
           </div>
+        </div>
+        ${
+          showingSummaries
+            ? renderSummariesSection()
+            : `
+        <div class="segmented" role="tablist" aria-label="نوع سجل القياسات" style="margin-bottom:10px">
+          <button type="button" role="tab" aria-selected="${state.historyView === 'session'}" class="seg-btn ${
+            state.historyView === 'session' ? 'seg-btn-active' : ''
+          }" data-action="history-view" data-view="session">
+            قراءات الجلسة المحددة (${sessionReadings.length})
+          </button>
+          <button type="button" role="tab" aria-selected="${state.historyView === 'device'}" class="seg-btn ${
+            state.historyView === 'device' ? 'seg-btn-active' : ''
+          }" data-action="history-view" data-view="device">
+            سجل الجهاز العام (${state.deviceReadingsHistory.length})
+          </button>
         </div>
 
         <div class="history-layout">
@@ -2966,7 +3361,8 @@ export function mountApp(root, deps = {}) {
                   </div>`
             }
           </div>
-        </div>
+        </div>`
+        }
       </section>
     `;
   }
@@ -2976,6 +3372,10 @@ export function mountApp(root, deps = {}) {
       <label class="voice-toggle" id="slot-voice-consent-wrap" hidden>
         <input type="checkbox" id="voice-external-ai-consent-toggle" />
         <span>السماح بإرسال نص كلامي وملخص القياسات التجريبية (دون بيانات شخصية) إلى مزود الذكاء الاصطناعي (Groq).</span>
+      </label>
+      <label class="voice-toggle" id="slot-auto-save-summaries-wrap">
+        <input type="checkbox" id="auto-save-summaries-toggle" />
+        <span>حفظ ملخصات منظمة لمحادثاتي الصوتية للرجوع إليها لاحقًا (لا يُحفظ الصوت أو النص الحرفي).</span>
       </label>
       ${productExperience ? '<label class="voice-toggle" id="slot-cloud-speech-wrap" hidden><input type="checkbox" id="cloud-speech-consent-toggle" /> <span>استخدام صوت نورة العربي من Groq كخيار صوتي (قد تُحتسب تكلفة؛ الصوت المحلي بديل).</span></label>' : ''}
     `;
@@ -2996,10 +3396,18 @@ export function mountApp(root, deps = {}) {
         </section>
         <div class="product-consent-sheet" id="product-consent-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="consent-sheet-title">
           <div class="product-consent-dialog">
-            <h3 id="consent-sheet-title">إعدادات الخصوصية والصوت</h3>
-            <p>المحادثة الصوتية هنا مؤقتة ولا تُحفظ في قاعدة البيانات. يمكنك تفعيل الذكاء الاصطناعي أو تعديل هذه الخيارات لاحقًا من الإعدادات.</p>
+            <h3 id="consent-sheet-title">تفضيلات الخصوصية والمحادثة</h3>
+            <p>يمكنك اختيار تفضيلاتك مرة واحدة هنا وتعديلها لاحقًا في أي وقت من الإعدادات. لا يُحفظ أي تسجيل صوتي أو نص حرفي كامل لمحادثاتك.</p>
+            <label class="consent-option-row">
+              <input type="checkbox" id="consent-sheet-ai-check" checked />
+              <span>تفعيل الردود الذكية عبر المساعد السحابي (دون بيانات شخصية).</span>
+            </label>
+            <label class="consent-option-row">
+              <input type="checkbox" id="consent-sheet-summary-check" />
+              <span>حفظ ملخصات منظمة لمحادثاتي الصوتية للرجوع إليها في قسم «النتائج».</span>
+            </label>
             <div class="chat-form-actions">
-              <button type="button" class="btn btn-primary" data-action="accept-voice-consent">موافق ومتابعة بالصوت</button>
+              <button type="button" class="btn btn-primary" data-action="accept-voice-consent">حفظ التفضيلات والبدء</button>
               <button type="button" class="btn btn-secondary" data-action="dismiss-voice-consent">المتابعة محليًا فقط</button>
             </div>
           </div>
@@ -3110,6 +3518,9 @@ export function mountApp(root, deps = {}) {
     const consentInput = root.querySelector('#voice-external-ai-consent-toggle');
     if (consentWrap) consentWrap.hidden = !externalConsentRequired;
     if (consentInput) consentInput.checked = productExperience ? state.voiceExternalAiConsent : state.externalAiConsent;
+
+    const autoSaveInput = root.querySelector('#auto-save-summaries-toggle');
+    if (autoSaveInput) autoSaveInput.checked = Boolean(state.userPreferences.autoSaveVoiceSummaries);
 
     const cloudWrap = root.querySelector('#slot-cloud-speech-wrap');
     const cloudInput = root.querySelector('#cloud-speech-consent-toggle');
@@ -3594,19 +4005,24 @@ export function mountApp(root, deps = {}) {
     const diagEl = root.querySelector('#product-speech-diagnostics');
     if (diagEl) {
       const d = state.speechDiagnostics;
+      const m = d.lastMetrics;
       setHtmlIfChanged(diagEl, `
         <strong>محرك الصوت الفعلي (تشخيص آمن)</strong>
         <div>WSS: <code>${d.wssConnected ? 'connected' : 'inactive'}</code> • Mic: <code>${d.micActive ? 'active' : 'off'}</code> • Device: <code>${escapeHtml(d.device)}</code></div>
         <div>STT: <code>${escapeHtml(d.sttEngine)}</code></div>
         <div>TTS: <code>${escapeHtml(d.ttsEngine)}</code></div>
+        ${m ? `<div>Latency: <code>TTFT=${m.llmTtftMs ?? '-'}ms | TTS1=${m.ttsFirstInferMs ?? '-'}ms | FirstAudio=${m.firstAudioMs ?? '-'}ms</code></div>` : ''}
         ${d.lastFallbackReason ? `<div>Fallback: <code>${escapeHtml(d.lastFallbackReason)}</code></div>` : ''}
       `);
     }
     const consentSheet = root.querySelector('#product-consent-sheet');
     if (consentSheet) consentSheet.hidden = !state.voiceConsentModalOpen;
-    setHtmlIfChanged(root.querySelector('#product-exam-links'), active
+    const continueChipHtml = state.continueSummaryTitle
+      ? `<span class="product-continue-chip">متابعة: ${escapeHtml(state.continueSummaryTitle)} <button type="button" class="product-result-close" data-action="clear-continue-summary" aria-label="إلغاء المتابعة">×</button></span>`
+      : '';
+    setHtmlIfChanged(root.querySelector('#product-exam-links'), continueChipHtml + (active
       ? '<button type="button" class="btn btn-secondary" data-action="mobile-tab" data-tab="exam">عرض الفحص</button>'
-      : `<button type="button" class="btn btn-primary" data-action="start-session" ${!online || state.busyAction !== null?'disabled':''}>بدء فحص</button>`);
+      : `<button type="button" class="btn btn-primary" data-action="start-session" ${!online || state.busyAction !== null?'disabled':''}>بدء فحص</button>`));
   }
 
   function ensureShell(targetMode) {
@@ -3633,7 +4049,7 @@ export function mountApp(root, deps = {}) {
             <div class="panel-slot" id="panel-slot-chat">${buildChatShellHtml()}</div>
           </div>
           <div class="col-secondary">
-            <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro"><h2>الإعدادات والخصوصية</h2><div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}<p class="muted-text">المحادثات الصوتية مع الروبوت مؤقتة ولا تُحفظ في قاعدة البيانات.</p><div id="product-speech-diagnostics" class="product-speech-diag"></div></div><a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a></div>` : ''}${buildDevicesShellHtml(canManage)}</div>
+            <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro"><h2>الإعدادات والخصوصية</h2><div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}<p class="muted-text">لا تُحفظ التسجيلات الصوتية أو النصوص الحرفية الكاملة أبدًا؛ تُحفظ ملخصات منظمة فقط عند تفعيل الخيار أعلاه.</p><div id="product-speech-diagnostics" class="product-speech-diag"></div></div><a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a></div>` : ''}${buildDevicesShellHtml(canManage)}</div>
             <div class="panel-slot" id="panel-slot-history"><div id="slot-history"></div></div>
           </div>
         </main>
@@ -3680,7 +4096,17 @@ export function mountApp(root, deps = {}) {
       updateMobileTabsAndSlots();
       setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
       updateReadingAge();
+      const activeSearch = typeof document !== 'undefined' && document.activeElement?.id === 'summary-search-input'
+        ? { start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
+        : null;
       setHtmlIfChanged(root.querySelector('#slot-history'), renderHistoryPanel());
+      if (activeSearch) {
+        const searchEl = root.querySelector('#summary-search-input');
+        if (searchEl) {
+          searchEl.focus();
+          try { searchEl.setSelectionRange(activeSearch.start, activeSearch.end); } catch {}
+        }
+      }
       updateDevicesPanel();
       updateVoiceAssistantPanel();
       updateChatPanel();
@@ -3726,18 +4152,75 @@ export function mountApp(root, deps = {}) {
       case 'voice-toggle-active':
         handleActivateVoiceAssistant();
         break;
-      case 'accept-voice-consent':
-        state.voiceExternalAiConsent = true;
-        if (state.capabilities?.cloudSpeechAvailable) state.cloudSpeechConsent = true;
+      case 'accept-voice-consent': {
+        const aiChecked = root.querySelector('#consent-sheet-ai-check')?.checked ?? true;
+        const summaryChecked = root.querySelector('#consent-sheet-summary-check')?.checked ?? false;
+        state.voiceExternalAiConsent = Boolean(aiChecked);
+        if (aiChecked) state.externalAiConsent = true;
+        if (aiChecked && state.capabilities?.cloudSpeechAvailable) state.cloudSpeechConsent = true;
         state.voiceConsentModalOpen = false;
+        void saveUserPreferencesPatch({
+          externalAiConsentDefault: Boolean(aiChecked),
+          autoSaveVoiceSummaries: Boolean(summaryChecked),
+          voicePrivacyPromptCompleted: true,
+        });
         syncVoiceSocketConfig();
         if (!state.voiceAssistantActive) handleActivateVoiceAssistant(true);
         else render();
         break;
+      }
       case 'dismiss-voice-consent':
         state.voiceConsentModalOpen = false;
+        void saveUserPreferencesPatch({
+          externalAiConsentDefault: false,
+          autoSaveVoiceSummaries: false,
+          voicePrivacyPromptCompleted: true,
+        });
         if (!state.voiceAssistantActive) handleActivateVoiceAssistant(true);
         else render();
+        break;
+      case 'history-section':
+        if (target.dataset.section === 'summaries' || target.dataset.section === 'exams') {
+          state.historySection = target.dataset.section;
+          if (state.historySection === 'summaries') {
+            void loadConversationSummaries(state.conversationSummaryQuery);
+          }
+          render();
+        }
+        break;
+      case 'refresh-summaries':
+        void loadConversationSummaries(state.conversationSummaryQuery);
+        break;
+      case 'select-summary':
+        if (target.dataset.summaryId) {
+          void openConversationSummaryDetail(target.dataset.summaryId);
+        }
+        break;
+      case 'continue-summary': {
+        const sid = target.dataset.summaryId;
+        const matched = state.conversationSummaries.find((s) => s.id === sid);
+        if (sid) {
+          state.continueSummaryId = sid;
+          state.continueSummaryTitle = matched?.title ?? 'محادثة سابقة';
+          state.mobileTab = 'voice';
+          syncVoiceSocketConfig();
+          render();
+          if (productExperience && !state.voiceAssistantActive && !state.voiceUserStopped && !state.voiceAssistantMuted) {
+            void autoInitializeVoiceExperience(authEpoch, { fromUserGesture: true });
+          }
+        }
+        break;
+      }
+      case 'clear-continue-summary':
+        state.continueSummaryId = null;
+        state.continueSummaryTitle = null;
+        syncVoiceSocketConfig();
+        updateProductRobot();
+        break;
+      case 'delete-summary':
+        if (target.dataset.summaryId) {
+          void deleteConversationSummaryById(target.dataset.summaryId);
+        }
         break;
       case 'toggle-captions':
         state.showVoiceCaptions = !state.showVoiceCaptions;
@@ -3904,6 +4387,9 @@ export function mountApp(root, deps = {}) {
       state.newDeviceId = target.value;
     } else if (target.id === 'login-username') {
       state.loginUsername = target.value;
+    } else if (target.id === 'summary-search-input') {
+      state.conversationSummaryQuery = target.value;
+      void loadConversationSummaries(target.value);
     } else if (target.id === 'assistant-message-input') {
       const sid = currentSessionId();
       if (sid) {
@@ -3926,13 +4412,19 @@ export function mountApp(root, deps = {}) {
       render();
     } else if (event.target.id === 'auto-speak-toggle') {
       state.autoSpeakReplies = Boolean(event.target.checked);
+    } else if (event.target.id === 'auto-save-summaries-toggle') {
+      void saveUserPreferencesPatch({ autoSaveVoiceSummaries: Boolean(event.target.checked) });
     } else if (
       event.target.id === 'external-ai-consent-toggle' ||
       event.target.id === 'voice-external-ai-consent-toggle'
     ) {
       const voiceConsent = productExperience && event.target.id === 'voice-external-ai-consent-toggle';
-      if (voiceConsent) state.voiceExternalAiConsent = Boolean(event.target.checked);
-      else state.externalAiConsent = Boolean(event.target.checked);
+      if (voiceConsent) {
+        state.voiceExternalAiConsent = Boolean(event.target.checked);
+        void saveUserPreferencesPatch({ externalAiConsentDefault: state.voiceExternalAiConsent });
+      } else {
+        state.externalAiConsent = Boolean(event.target.checked);
+      }
       if (voiceConsent && !state.voiceExternalAiConsent) {
         ephemeralVoiceHistory = [];
         if (state.voiceAssistantActive) { stopVoiceAssistantActivity('ready'); scheduleVoiceAutoResume(authEpoch, voiceModeSeq); }

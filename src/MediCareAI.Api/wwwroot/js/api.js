@@ -167,5 +167,22 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
         method: 'POST',
         body: JSON.stringify(payload),
       }),
+    getPreferences: () => request('/api/v1/preferences'),
+    updatePreferences: (payload) =>
+      request('/api/v1/preferences', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    listConversationSummaries: (q = '', limit = 50) => {
+      const params = new URLSearchParams({ limit: String(limit) });
+      if (q && q.trim()) params.set('q', q.trim());
+      return request(`/api/v1/conversations/summaries?${params.toString()}`);
+    },
+    getConversationSummary: (id) =>
+      request(`/api/v1/conversations/summaries/${encodeURIComponent(id)}`),
+    deleteConversationSummary: (id) =>
+      request(`/api/v1/conversations/summaries/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
   };
 }

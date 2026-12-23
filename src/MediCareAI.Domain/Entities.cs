@@ -124,3 +124,42 @@ public sealed record SessionContextSummary(
     bool IsStale,
     IReadOnlyList<string> MissingFields,
     IReadOnlyList<string> UnreliableFields);
+
+public sealed record UserPreferencesRecord(
+    string Username,
+    bool AutoSaveVoiceSummaries,
+    bool ExternalAiConsentDefault,
+    bool VoicePrivacyPromptCompleted,
+    DateTimeOffset UpdatedAtUtc);
+
+public sealed record VoiceConversationSummary(
+    Guid Id,
+    string OwnerUsername,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? EndedAtUtc,
+    int DurationSeconds,
+    int TurnCount,
+    string Title,
+    string Topic,
+    string ConciseSummary,
+    IReadOnlyList<string> ReportedSymptoms,
+    IReadOnlyList<Guid> LinkedExamIds,
+    string GuidanceProvided,
+    IReadOnlyList<string> FollowUpRecommendations,
+    string Status,
+    DateTimeOffset UpdatedAtUtc);
+
+public sealed record VoiceConversationSummaryDetail(
+    VoiceConversationSummary Summary,
+    IReadOnlyList<ExamResultSnapshot> LinkedExams);
+
+public sealed record HistoricalSummarySnippet(
+    Guid SummaryId,
+    DateTimeOffset StartedAtUtc,
+    string Title,
+    string Topic,
+    string ConciseSummary,
+    IReadOnlyList<string> ReportedSymptoms,
+    string GuidanceProvided,
+    IReadOnlyList<string> FollowUpRecommendations,
+    IReadOnlyList<ExamResultSnapshot> LinkedExams);
