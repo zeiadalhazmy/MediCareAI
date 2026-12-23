@@ -1439,3 +1439,39 @@ test('P14: centralized Yaraani identity is consistent across identity.js, index.
     assert.equal(PRODUCT_IDENTITY.identityQuestionPattern.test(nonId), false, `Must not hijack health query: ${nonId}`);
   }
 });
+
+test('P15: robotStateMachine resolves all 11 interaction states with strict priority and adaptive render tiers', async () => {
+  const { ROBOT_STATES, resolveRobotAnimationState, detectRenderTier } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/robotStateMachine.js'
+  );
+
+  // Verify all 11 required interaction states are distinct and reachable
+  const allStates = Object.values(ROBOT_STATES);
+  assert.equal(allStates.length, 11);
+
+  assert.equal(resolveRobotAnimationState({}), ROBOT_STATES.IDLE);
+  assert.equal(resolveRobotAnimationState({ examStep: 'greeting' }), ROBOT_STATES.GREETING);
+  assert.equal(resolveRobotAnimationState({ voiceStatus: 'listening' }), ROBOT_STATES.LISTENING);
+  assert.equal(resolveRobotAnimationState({ voiceStatus: 'processing' }), ROBOT_STATES.THINKING);
+  assert.equal(resolveRobotAnimationState({ voiceStatus: 'speaking' }), ROBOT_STATES.SPEAKING);
+  assert.equal(resolveRobotAnimationState({ isInterrupted: true, voiceStatus: 'speaking' }), ROBOT_STATES.INTERRUPTED);
+  assert.equal(resolveRobotAnimationState({ hasActiveExam: true, examStep: 'presence' }), ROBOT_STATES.GUIDING_EXAM);
+  assert.equal(resolveRobotAnimationState({ hasActiveExam: true, examStep: 'pulse' }), ROBOT_STATES.WAITING_MEASUREMENTS);
+  assert.equal(resolveRobotAnimationState({ hasResults: true, hasActiveExam: false }), ROBOT_STATES.PRESENTING_RESULTS);
+  assert.equal(resolveRobotAnimationState({ isConnectionRecovering: true, voiceStatus: 'listening' }), ROBOT_STATES.CONNECTION_RECOVERY);
+  // Emergency overrides every other active state
+  assert.equal(
+    resolveRobotAnimationState({ isEmergency: true, isInterrupted: true, isConnectionRecovering: true, voiceStatus: 'speaking' }),
+    ROBOT_STATES.EMERGENCY,
+  );
+
+  // Adaptive render tiers for weak / mobile / desktop hardware
+  assert.equal(detectRenderTier({ navigator: { deviceMemory: 2, hardwareConcurrency: 2, userAgent: 'Mobile' }, innerWidth: 390, devicePixelRatio: 3 }).tier, 'low');
+  assert.equal(detectRenderTier({ navigator: { deviceMemory: 4, hardwareConcurrency: 4, userAgent: 'Android Mobile' }, innerWidth: 390, devicePixelRatio: 3 }).tier, 'balanced');
+  assert.equal(detectRenderTier({ navigator: { deviceMemory: 8, hardwareConcurrency: 8, userAgent: 'Windows Chrome' }, innerWidth: 1280, devicePixelRatio: 2 }).tier, 'high');
+
+  // Verify offline design tokens stylesheet exists with zero external CDN URLs
+  const tokensCss = fs.readFileSync(path.join(WWWROOT, 'css/tokens.css'), 'utf8');
+  assert.ok(tokensCss.includes('--yr-teal-600') && tokensCss.includes('prefers-reduced-motion'));
+  assert.equal(/https?:\/\//i.test(tokensCss), false, 'tokens.css must have zero external URLs');
+});

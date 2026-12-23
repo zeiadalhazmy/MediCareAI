@@ -820,6 +820,8 @@ def main() -> int:
         view.on("request", lambda req: external_requests.append(req.url)
                 if not req.url.startswith(base_url) and not req.url.startswith("data:") else None)
         view.goto(base_url, wait_until="networkidle")
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15-login-desktop.png"))
         view.fill("#login-username", args.admin_user)
         view.fill("#login-password", args.admin_password)
         view.locator("#login-form button[type='submit']").click()
@@ -832,10 +834,32 @@ def main() -> int:
         renderer = view.locator("#product-avatar").get_attribute("data-renderer")
         assert renderer == "webgl", "Product must render the articulated WebGL robot in Chromium"
         assert view.locator("#product-avatar canvas").count() == 1
+        # P15: Verify real WebGL performance stats and zero horizontal overflow on desktop
+        view.wait_for_timeout(200)
+        stats_active = view.evaluate("() => window.__yaraaniRobotStats?.() ?? null")
+        assert stats_active and stats_active["framesRendered"] >= 1, f"Expected WebGL frames rendered: {stats_active}"
+        print(f"P15 WebGL stats (desktop active): {stats_active}")
+        assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Desktop Robot horizontal overflow"
+
         view.locator("[data-tab='home']").click()
         view.locator(".product-home").wait_for(state="visible")
+        # P15: Switching away from Robot tab MUST pause WebGL RAF loop (zero background rendering!)
+        stats_hidden = view.evaluate("() => window.__yaraaniRobotStats?.() ?? null")
+        assert stats_hidden and stats_hidden["active"] is False, f"WebGL loop must pause when Robot tab hidden: {stats_hidden}"
+        assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Desktop Home horizontal overflow"
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15-home-desktop.png"))
+
         view.locator(".product-service[data-tab='exam']").click()
         view.locator("#panel-slot-exam").wait_for(state="visible")
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15-exam-desktop.png"))
+
+        view.locator(".product-nav-chat").click()
+        view.locator("#panel-slot-chat").wait_for(state="visible")
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15-chat-desktop.png"))
+
         view.locator(".product-nav-voice").click()
         view.locator("#product-avatar").wait_for(state="visible")
         # P13-08D: Robot screen auto-activates & auto-greets without manual activation click.
@@ -850,6 +874,8 @@ def main() -> int:
         assert voice_response.value.status == 200
         assert voice_response.value.json()["persisted"] is False
         assert voice_response.value.json()["provider"] == "policy"
+        # P15: Emergency reply must drive the robot state machine into 'emergency'
+        wait_until(view, lambda: view.locator("#product-avatar").get_attribute("data-robot-state") == "emergency")
         # Explicit Stop must pause voice and NOT auto-restart when navigating away and back.
         view.locator("#voice-activate-btn").click()
         assert "ابدأ المحادثة" in view.locator("#voice-activate-btn").inner_text()
@@ -867,28 +893,60 @@ def main() -> int:
         assert view.locator("#product-spoken-caption").is_visible()
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-robot-product-desktop.png"))
-        # P13-09: Verify persistent preferences in Settings & Conversation Summaries History UX (no extra bottom tabs)
+        # P15: Verify reduced-motion accessibility disables continuous RAF loop cleanly
+        view.emulate_media(reduced_motion="reduce")
+        view.wait_for_timeout(120)
+        stats_reduced = view.evaluate("() => window.__yaraaniRobotStats?.() ?? null")
+        assert stats_reduced and stats_reduced["reducedMotion"] is True and stats_reduced["active"] is False, (
+            f"Reduced-motion must stop continuous WebGL RAF loop: {stats_reduced}"
+        )
+        view.emulate_media(reduced_motion="no-preference")
+
+        # P13-09 / P15: Verify persistent preferences in Settings (grouped & collapsible diagnostics) & Results/Summaries UX
         view.locator(".product-nav-devices").click()
         view.locator("#auto-save-summaries-toggle").wait_for(state="visible", timeout=5000)
+        assert view.locator(".settings-advanced-details").count() == 1
         with view.expect_response(lambda r: "/api/v1/preferences" in r.url and r.request.method == "PUT") as pref_resp:
             view.locator("#auto-save-summaries-toggle").check()
         assert pref_resp.value.status == 200
         assert pref_resp.value.json()["autoSaveVoiceSummaries"] is True
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15-settings-desktop.png"))
+
         view.locator(".product-nav-history").click()
         view.locator("[data-action='history-section'][data-section='summaries']").wait_for(state="visible", timeout=5000)
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15-results-desktop.png"))
         view.locator("[data-action='history-section'][data-section='summaries']").click()
         view.locator("#summary-search-input").wait_for(state="visible", timeout=5000)
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-09-summaries-desktop.png"))
+
+        # Tablet viewport (768x1024) verification
         view.locator(".product-nav-voice").click()
         view.locator("#product-avatar").wait_for(state="visible")
+        view.set_viewport_size({"width": 768, "height": 1024})
+        view.wait_for_timeout(120)
+        assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Tablet Robot horizontal overflow"
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15-robot-tablet.png"))
+
+        # Mobile viewport (390x844) verification
         view.set_viewport_size({"width": 390, "height": 844})
+        view.wait_for_timeout(120)
         mobile_overflow = view.evaluate("() => document.documentElement.scrollHeight - document.documentElement.clientHeight")
         assert mobile_overflow <= 12, f"Expected zero-scroll mobile Robot layout, got overflow={mobile_overflow}px"
+        assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Robot horizontal overflow"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-robot-product-mobile.png"))
+        view.locator(".product-nav-home").click()
+        view.locator(".product-home").wait_for(state="visible")
+        assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Home horizontal overflow"
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15-home-mobile.png"))
         view.locator(".product-nav-history").click()
         view.locator("#summary-search-input").wait_for(state="visible", timeout=5000)
+        assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Summaries horizontal overflow"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-09-summaries-mobile.png"))
         product.close()

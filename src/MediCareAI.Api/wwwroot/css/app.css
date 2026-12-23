@@ -26,11 +26,12 @@
 
 body {
   margin: 0;
-  font-family: 'Segoe UI', 'Tahoma', 'Arial', system-ui, sans-serif;
-  background: var(--bg);
-  color: var(--text);
-  line-height: 1.55;
+  font-family: var(--yr-font-sans);
+  background: var(--yr-bg);
+  color: var(--yr-text);
+  line-height: 1.6;
   direction: rtl;
+  -webkit-font-smoothing: antialiased;
 }
 
 .sr-only {
@@ -495,7 +496,8 @@ textarea:focus-visible,
 .metric-value {
   font-size: 1.55rem;
   font-weight: 700;
-  color: var(--text);
+  color: var(--yr-navy-900);
+  font-variant-numeric: tabular-nums;
 }
 
 .metric-hint {

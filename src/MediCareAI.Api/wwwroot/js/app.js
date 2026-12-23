@@ -1,5 +1,6 @@
 import { PRODUCT_IDENTITY } from './identity.js';
-import { productNav, productHome, productAbout, robotStage } from './productExperience.js';
+import { productNav, productHome, productAbout, productLoginEmblem, robotStage } from './productExperience.js';
+import { resolveRobotAnimationState } from './robotStateMachine.js';
 import { ApiError, createApiClient } from './api.js';
 import {
   escapeHtml,
@@ -139,6 +140,8 @@ export function mountApp(root, deps = {}) {
       lastMetrics: null,
     },
     voiceExamStep: null,
+    voiceEmergencyActive: false,
+    voiceInterruptedUntilMs: 0,
     lastCompletedSnapshot: null,
     showHistoricalResults: false,
 
@@ -384,6 +387,8 @@ export function mountApp(root, deps = {}) {
       lastVoiceSubmission = { key: '', atMs: 0 };
       state.voiceCaption = '';
       state.voiceExamStep = null;
+      state.voiceEmergencyActive = false;
+      state.voiceInterruptedUntilMs = 0;
       if (nextStatus === 'inactive') {
         voiceSocket.disconnect();
         coordinator.reset();
@@ -751,6 +756,8 @@ export function mountApp(root, deps = {}) {
       lease?.release();
       return;
     }
+    state.voiceEmergencyActive = false;
+    state.voiceInterruptedUntilMs = serverNowMs() + 900;
     stopVoiceAssistantActivity('ready');
     state.voiceCaption = 'تفضل، أستمع إليك.';
     render();
@@ -1141,6 +1148,7 @@ export function mountApp(root, deps = {}) {
       }
       const isEmergency = (response.safetyFlags ?? []).includes('emergency_escalation') ||
         response.providerStatus === 'emergency_override';
+      state.voiceEmergencyActive = Boolean(isEmergency);
       const spokenText = response.spokenReply || response.reply;
       speakVoiceAssistant(spokenText, {
         resumeAfter: true,
@@ -1229,6 +1237,8 @@ export function mountApp(root, deps = {}) {
           pendingSegmentMeta = [];
           activeTtsOp = null;
           voiceModeSeq += 1;
+          state.voiceEmergencyActive = false;
+          state.voiceInterruptedUntilMs = serverNowMs() + 900;
           state.voiceAssistantStatus = 'user_speaking';
           state.voiceCaption = 'أستمع إليك...';
           coordinator.setState('user_speaking');
@@ -1244,6 +1254,7 @@ export function mountApp(root, deps = {}) {
         },
         onReply: (msg) => {
           if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          state.voiceEmergencyActive = Boolean(msg.isEmergency);
           if (msg.examSnapshot && msg.examSnapshot.hasAnyAcceptedMeasurement) {
             state.lastCompletedSnapshot = msg.examSnapshot;
           }
@@ -1955,6 +1966,8 @@ export function mountApp(root, deps = {}) {
     writeSessionFlag('medicare_voice_session_greeted', null);
     writeSessionFlag('medicare_voice_consent_prompted', null);
     state.voiceExamStep = null;
+    state.voiceEmergencyActive = false;
+    state.voiceInterruptedUntilMs = 0;
     state.lastCompletedSnapshot = null;
     state.showHistoricalResults = false;
     state.userPreferences = {
@@ -2648,9 +2661,15 @@ export function mountApp(root, deps = {}) {
       <section class="card login-card" aria-labelledby="login-heading">
         <div class="card-header">
           <div>
-            <h2 id="login-heading">تسجيل الدخول إلى ${PRODUCT_IDENTITY.publicNameAr}</h2>
+            <div class="product-login-brand">
+              ${productLoginEmblem()}
+              <div>
+                <h2 id="login-heading">تسجيل الدخول إلى ${PRODUCT_IDENTITY.publicNameAr}</h2>
+                <p class="muted-text">${PRODUCT_IDENTITY.sloganAr}</p>
+              </div>
+            </div>
             <p class="muted-text">
-              ${PRODUCT_IDENTITY.sloganAr} — تُدار جلسة الدخول بملف تعريف ارتباط آمن (HttpOnly, SameSite=Strict) دون حفظ أي مفاتيح سرية في المتصفح.
+              تُدار جلسة الدخول بملف تعريف ارتباط آمن (HttpOnly, SameSite=Strict) دون حفظ أي مفاتيح سرية في المتصفح.
             </p>
           </div>
           <span class="pill pill-info" id="slot-login-network-pill"></span>
@@ -2926,6 +2945,13 @@ export function mountApp(root, deps = {}) {
           ? 'pill-danger'
           : 'pill-warn';
 
+    const examSnap = active && state.selectedSessionDetails?.session.id === active.id
+      ? state.selectedSessionDetails.snapshot
+      : null;
+    const step1Done = Boolean(active && (displayedReading?.objectDetected === true || examSnap?.surfaceTemperatureC || examSnap?.heartRateBpm));
+    const step2Done = Boolean(active && (examSnap?.surfaceTemperatureC || (displayedReading?.temperatureC != null && !assessment.unreliableFields.includes('temperatureC'))));
+    const step3Done = Boolean(active && ((examSnap?.heartRateBpm && examSnap?.spo2Percent) || (displayedReading?.heartRateBpm != null && displayedReading?.spo2Percent != null && !assessment.unreliableFields.includes('heartRateBpm') && !assessment.unreliableFields.includes('spo2Percent'))));
+
     return `
       <section class="card" aria-labelledby="exam-dashboard-heading">
         <div class="card-header">
@@ -2962,6 +2988,16 @@ export function mountApp(root, deps = {}) {
             }
           </div>
         </div>
+
+        ${
+          active
+            ? `<div class="product-exam-stepper" aria-label="خطوات الفحص التجريبي">
+                <div class="product-exam-step ${step1Done ? 'is-done' : 'is-active'}"><span class="product-exam-step-num">1</span><span>كشف وجود الهدف</span></div>
+                <div class="product-exam-step ${step2Done ? 'is-done' : step1Done ? 'is-active' : ''}"><span class="product-exam-step-num">2</span><span>قياس حرارة السطح</span></div>
+                <div class="product-exam-step ${step3Done ? 'is-done' : step2Done ? 'is-active' : ''}"><span class="product-exam-step-num">3</span><span>قياس النبض والأكسجين</span></div>
+              </div>`
+            : ''
+        }
 
         ${
           state.sessionError
@@ -3772,6 +3808,11 @@ export function mountApp(root, deps = {}) {
           : ''
       }
       ${
+        isSending
+          ? `<div class="chat-typing-status" role="status" aria-live="polite">جارٍ إعداد رد ${PRODUCT_IDENTITY.publicNameAr}...</div>`
+          : ''
+      }
+      ${
         state.chatError
           ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.chatError)}</div>`
           : ''
@@ -3899,6 +3940,9 @@ export function mountApp(root, deps = {}) {
     avatarLoading = false;
     avatarScene?.dispose();
     avatarScene = null;
+    if (typeof window !== 'undefined' && '__yaraaniRobotStats' in window) {
+      delete window.__yaraaniRobotStats;
+    }
   }
 
   function updateProductRobot() {
@@ -3912,6 +3956,9 @@ export function mountApp(root, deps = {}) {
       import('./robotScene.js').then(({ mountRobotScene }) => {
         if (destroyed || generation !== avatarMountGeneration || !host.isConnected) return;
         avatarScene = mountRobotScene(host);
+        if (typeof window !== 'undefined') {
+          window.__yaraaniRobotStats = () => avatarScene?.getPerformanceStats?.() ?? null;
+        }
         avatarLoading = false;
         updateProductRobot();
       }).catch(() => {
@@ -3994,8 +4041,23 @@ export function mountApp(root, deps = {}) {
           : results.length > 0
             ? 'complete'
             : null;
-    avatarScene?.setState(state.voiceAssistantStatus, results.length > 0);
+    const isConnectionRecovering =
+      state.realtimeStatus === 'reconnecting' ||
+      Boolean(active && !online);
+    const resolvedAnimState = resolveRobotAnimationState({
+      voiceStatus: state.voiceAssistantStatus,
+      examStep: activeExamStepKey,
+      hasActiveExam: Boolean(showLiveExam),
+      hasResults: results.length > 0,
+      isEmergency: Boolean(state.voiceEmergencyActive),
+      isInterrupted: serverNowMs() < state.voiceInterruptedUntilMs,
+      isConnectionRecovering,
+    });
     avatarScene?.setExamStep?.(activeExamStepKey);
+    avatarScene?.setAnimationState?.(resolvedAnimState, state.voiceAssistantStatus);
+    if (!avatarScene?.setAnimationState) {
+      avatarScene?.setState(state.voiceAssistantStatus, results.length > 0);
+    }
     avatarScene?.setSpeechLevelSource(() => localSpeech.level() ?? cloudSpeech.level() ?? voice.getSpeechLevel?.() ?? 0);
     avatarScene?.setVisible(visible);
     setHtmlIfChanged(root.querySelector('#product-device-state'), `<span class="product-status ${online?'on':''}"><i></i>${online?'الجهاز متصل':'الجهاز غير متصل'}</span>`);
@@ -4061,7 +4123,28 @@ export function mountApp(root, deps = {}) {
             <div class="panel-slot" id="panel-slot-chat">${buildChatShellHtml()}</div>
           </div>
           <div class="col-secondary">
-            <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro"><h2>الإعدادات والخصوصية</h2><div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}<p class="muted-text">لا تُحفظ التسجيلات الصوتية أو النصوص الحرفية الكاملة أبدًا؛ تُحفظ ملخصات منظمة فقط عند تفعيل الخيار أعلاه.</p><div id="product-speech-diagnostics" class="product-speech-diag"></div></div><a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a></div>` : ''}${buildDevicesShellHtml(canManage)}</div>
+            <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro">
+              <h2>الإعدادات والخصوصية</h2>
+              <div class="product-settings-section">
+                <h3>الخصوصية والملخصات</h3>
+                <div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}</div>
+                <p class="muted-text">لا تُحفظ التسجيلات الصوتية أو النصوص الحرفية الكاملة أبدًا؛ تُحفظ ملخصات منظمة فقط عند تفعيل الخيار أعلاه.</p>
+              </div>
+              <div class="product-settings-section">
+                <h3>تفضيلات العرض والصوت</h3>
+                <label class="voice-toggle">
+                  <input type="checkbox" id="settings-captions-toggle" />
+                  <span>إظهار النص المرافق لصوت ${PRODUCT_IDENTITY.publicNameAr} أثناء المحادثة.</span>
+                </label>
+              </div>
+              <details class="settings-advanced-details">
+                <summary>خيارات متقدمة وتشخيص تقني</summary>
+                <div class="settings-advanced-body">
+                  <div id="product-speech-diagnostics" class="product-speech-diag"></div>
+                  <a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a>
+                </div>
+              </details>
+            </div>` : ''}${buildDevicesShellHtml(canManage)}</div>
             <div class="panel-slot" id="panel-slot-history"><div id="slot-history"></div></div>
           </div>
         </main>
@@ -4106,6 +4189,20 @@ export function mountApp(root, deps = {}) {
       updateLoginPanel();
     } else if (targetMode.startsWith('dashboard:')) {
       updateMobileTabsAndSlots();
+      if (productExperience) {
+        const dev = selectedDevice();
+        setHtmlIfChanged(
+          root.querySelector('#panel-slot-home'),
+          productHome({
+            username: state.auth?.username ?? '',
+            deviceOnline: Boolean(dev?.active && dev.connectionStatus === 'online'),
+            activeExam: Boolean(activeSession()),
+            summariesCount: state.conversationSummaries.length,
+          }),
+        );
+        const capSettingsInput = root.querySelector('#settings-captions-toggle');
+        if (capSettingsInput) capSettingsInput.checked = Boolean(state.showVoiceCaptions);
+      }
       setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
       updateReadingAge();
       const activeSearch = typeof document !== 'undefined' && document.activeElement?.id === 'summary-search-input'
@@ -4432,6 +4529,9 @@ export function mountApp(root, deps = {}) {
       render();
     } else if (event.target.id === 'auto-speak-toggle') {
       state.autoSpeakReplies = Boolean(event.target.checked);
+    } else if (event.target.id === 'settings-captions-toggle') {
+      state.showVoiceCaptions = Boolean(event.target.checked);
+      updateProductRobot();
     } else if (event.target.id === 'auto-save-summaries-toggle') {
       void saveUserPreferencesPatch({ autoSaveVoiceSummaries: Boolean(event.target.checked) });
     } else if (

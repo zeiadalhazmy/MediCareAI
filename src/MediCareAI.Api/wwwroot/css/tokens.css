@@ -1,0 +1,121 @@
+/*
+ * Yaraani (يرعاني — نرعاك بين أهلك) Design System Tokens
+ * Healthcare-oriented palette: Teal, Deep Navy, Soft Mint, Warm White & Accessible Neutrals.
+ * Offline-only (zero CDN), strict CSP (style-src 'self'), RTL-first.
+ */
+:root {
+  /* Brand & palette */
+  --yr-teal-700: #07595d;
+  --yr-teal-600: #0a7478;
+  --yr-teal-500: #119194;
+  --yr-teal-100: #d4ece8;
+  --yr-teal-50: #ebf7f5;
+
+  --yr-navy-900: #0d2230;
+  --yr-navy-800: #163447;
+  --yr-navy-700: #254b60;
+
+  --yr-mint-500: #1db496;
+  --yr-mint-300: #7be2cc;
+  --yr-mint-100: #def6f0;
+  --yr-mint-50: #f2fbf8;
+
+  --yr-bg: #f5f9f9;
+  --yr-surface: #ffffff;
+  --yr-surface-warm: #fafcfc;
+  --yr-surface-subtle: #f1f7f7;
+  --yr-border: #d5e3e6;
+  --yr-border-strong: #b6ced3;
+
+  --yr-text: #0f2533;
+  --yr-text-secondary: #456070;
+  --yr-text-muted: #5a7382;
+
+  /* Semantic healthcare states (WCAG AA+ contrast) */
+  --yr-ok: #0e6f4a;
+  --yr-ok-bg: #e6f6ef;
+  --yr-ok-border: #b3e1cd;
+
+  --yr-info: #0b5a68;
+  --yr-info-bg: #e6f4f7;
+  --yr-info-border: #b5dfe7;
+
+  --yr-warn: #8c4a08;
+  --yr-warn-bg: #fef5e1;
+  --yr-warn-border: #f3d48c;
+
+  --yr-danger: #9e1c20;
+  --yr-danger-bg: #fdebec;
+  --yr-danger-border: #f5b9bc;
+
+  /* Typography */
+  --yr-font-sans: 'Tajawal', 'Cairo', 'Segoe UI', 'Tahoma', 'Arial', system-ui, sans-serif;
+  --yr-font-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  --yr-text-xs: 0.75rem;
+  --yr-text-sm: 0.85rem;
+  --yr-text-base: 0.94rem;
+  --yr-text-lg: 1.12rem;
+  --yr-text-xl: 1.38rem;
+  --yr-text-2xl: 1.65rem;
+
+  /* Spacing & radii */
+  --yr-space-1: 4px;
+  --yr-space-2: 8px;
+  --yr-space-3: 12px;
+  --yr-space-4: 16px;
+  --yr-space-5: 20px;
+  --yr-space-6: 24px;
+
+  --yr-radius-sm: 8px;
+  --yr-radius-md: 12px;
+  --yr-radius-lg: 18px;
+  --yr-radius-xl: 24px;
+  --yr-radius-pill: 999px;
+
+  /* Subtle accessible elevation */
+  --yr-shadow-sm: 0 2px 8px rgba(13, 34, 48, 0.05);
+  --yr-shadow-md: 0 8px 24px rgba(13, 34, 48, 0.08);
+  --yr-shadow-lg: 0 16px 40px rgba(13, 34, 48, 0.14);
+
+  /* Motion */
+  --yr-dur-fast: 140ms;
+  --yr-dur-base: 220ms;
+  --yr-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Legacy variable aliases for backward compatibility with management view */
+  --bg: var(--yr-bg);
+  --surface: var(--yr-surface);
+  --surface-subtle: var(--yr-surface-warm);
+  --border: var(--yr-border);
+  --text: var(--yr-text);
+  --muted: var(--yr-text-secondary);
+  --primary: var(--yr-teal-600);
+  --primary-hover: var(--yr-teal-700);
+  --success: var(--yr-ok);
+  --success-bg: var(--yr-ok-bg);
+  --info: var(--yr-info);
+  --info-bg: var(--yr-info-bg);
+  --warn: var(--yr-warn);
+  --warn-bg: var(--yr-warn-bg);
+  --danger: var(--yr-danger);
+  --danger-bg: var(--yr-danger-bg);
+  --neutral-bg: var(--yr-surface-subtle);
+  --radius: var(--yr-radius-md);
+  --shadow: var(--yr-shadow-sm);
+}
+
+html,
+body {
+  overflow-x: clip;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

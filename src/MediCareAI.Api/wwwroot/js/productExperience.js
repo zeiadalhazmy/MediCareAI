@@ -1,3 +1,4 @@
+import { escapeHtml } from './format.js';
 import { PRODUCT_IDENTITY } from './identity.js';
 
 const icons = {
@@ -14,6 +15,10 @@ const icon = (name) =>
   icons[name] +
   '</svg>';
 
+export function productLoginEmblem() {
+  return `<span class="product-login-emblem" aria-hidden="true">${icon('voice')}</span>`;
+}
+
 export function productNav(active) {
   return [
     ['home', 'الرئيسية'],
@@ -29,22 +34,28 @@ export function productNav(active) {
     .join('');
 }
 
-export function productHome() {
+export function productHome({ username = '', deviceOnline = false, activeExam = false, summariesCount = 0 } = {}) {
+  const greetingName = username ? `مرحبًا، ${escapeHtml(username)}` : 'مرحبًا بك';
   return `<section class="product-home">
     <div class="product-home-hero">
       <div>
         <span class="product-home-slogan">${PRODUCT_IDENTITY.publicNameAr} • ${PRODUCT_IDENTITY.sloganAr}</span>
-        <h2>كيف يمكنني مساعدتك اليوم؟</h2>
-        <p>تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو اختر الخدمة المطلوبة.</p>
-        <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">العودة إلى الروبوت</button>
+        <h2>${greetingName} — كيف يمكنني مساعدتك اليوم؟</h2>
+        <p>تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو اختر الخدمة المتاحة أدناه.</p>
+        <div class="product-home-stats" aria-label="ملخص الحالة الحالية">
+          <span class="product-home-stat"><i class="product-home-stat-dot ${deviceOnline ? 'online' : ''}"></i>${deviceOnline ? 'جهاز الفحص متصل' : 'جهاز الفحص غير متصل'}</span>
+          <span class="product-home-stat">${activeExam ? 'توجد جلسة فحص نشطة' : 'لا توجد جلسة فحص نشطة'}</span>
+          <span class="product-home-stat">الملخصات المحفوظة: ${Number(summariesCount) || 0}</span>
+        </div>
+        <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">التحدث مع ${PRODUCT_IDENTITY.publicNameAr}</button>
       </div>
       <span class="product-home-mark" aria-hidden="true">${icon('voice')}</span>
     </div>
     <div class="product-service-grid">
       ${[
-        ['exam', 'جلسة الفحص', 'ابدأ فحصًا تجريبيًا خطوة بخطوة'],
-        ['chat', 'الدردشة الكتابية', 'اطرح سؤالك الصحي كتابيًا'],
-        ['history', 'النتائج والملخصات', 'استعرض قياساتك وملخصات محادثاتك'],
+        ['exam', 'جلسة الفحص', 'ابدأ فحصًا تجريبيًا خطوة بخطوة مع توجيه مباشر'],
+        ['chat', 'الدردشة الكتابية', 'اطرح سؤالك الصحي كتابيًا ضمن سجل منفصل'],
+        ['history', 'النتائج والملخصات', 'استعرض قياساتك وملخصات محادثاتك السابقة'],
         ['about', `عن ${PRODUCT_IDENTITY.publicNameAr}`, 'التعرف على الرفيق الصحي ونطاقه التعليمي'],
       ]
         .map(
