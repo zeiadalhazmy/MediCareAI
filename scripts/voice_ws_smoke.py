@@ -167,33 +167,41 @@ def main() -> int:
     op_a, payload_a = ws_a.recv_frame()
     assert op_a == 1 and json.loads(payload_a.decode("utf-8")).get("type") == "ready"
 
-    # 4. Control frames (set_context + barge_in) handled cleanly
-    ws_u.send_text(json.dumps({"type": "set_context", "language": "ar", "allowExternalAi": False}))
+    # 4. Control frames (config + barge_in) handled cleanly and return audio_stop + listening state
+    ws_u.send_text(json.dumps({"type": "config", "language": "ar", "externalAiConsent": False}))
     ws_u.send_text(json.dumps({"type": "barge_in"}))
-    time.sleep(0.15)
-    print("[PASS] 4. set_context and barge_in accepted cleanly")
+    op1, p1 = ws_u.recv_frame(timeout=3.0)
+    op2, p2 = ws_u.recv_frame(timeout=3.0)
+    m1 = json.loads(p1.decode("utf-8"))
+    m2 = json.loads(p2.decode("utf-8"))
+    assert op1 == 1 and m1.get("type") == "audio_stop", f"Expected audio_stop, got {m1}"
+    assert op2 == 1 and m2.get("type") == "state" and m2.get("state") == "listening", f"Expected listening state, got {m2}"
+    print("[PASS] 4. config and barge_in returned audio_stop + listening state")
 
     # 5. Logout revokes user's active /ws/voice socket immediately
     st_out, _, _ = http_post_json(base_url, "/api/v1/auth/logout", {}, cookie=cookie_u)
     assert st_out in (200, 204), f"Logout failed: {st_out}"
     closed = False
-    try:
-        op_close, _ = ws_u.recv_frame(timeout=4.0)
-        if op_close == 8:
+    deadline = time.monotonic() + 4.0
+    while time.monotonic() < deadline:
+        try:
+            op_close, _ = ws_u.recv_frame(timeout=max(0.2, deadline - time.monotonic()))
+            if op_close == 8:
+                closed = True
+                break
+        except (EOFError, ConnectionResetError, ConnectionAbortedError, OSError):
             closed = True
-    except (EOFError, ConnectionResetError, ConnectionAbortedError, OSError):
-        closed = True
+            break
     ws_u.close()
     assert closed, "User /ws/voice socket remained open after logout!"
     print("[PASS] 5. Logout immediately revoked open /ws/voice socket")
 
     # 6. Admin's /ws/voice socket remains alive after user logout
     ws_a.send_text(json.dumps({"type": "barge_in"}))
-    try:
-        op_chk, _ = ws_a.recv_frame(timeout=0.5)
-        assert op_chk != 8, "Admin /ws/voice socket was unexpectedly closed!"
-    except socket.timeout:
-        pass
+    op_a1, pa1 = ws_a.recv_frame(timeout=3.0)
+    op_a2, pa2 = ws_a.recv_frame(timeout=3.0)
+    assert op_a1 == 1 and json.loads(pa1.decode("utf-8")).get("type") == "audio_stop"
+    assert op_a2 == 1 and json.loads(pa2.decode("utf-8")).get("type") == "state"
     ws_a.close()
     print("[PASS] 6. Other authenticated user /ws/voice socket remained unaffected")
     return 0
