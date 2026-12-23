@@ -41,7 +41,59 @@ def http_post_json(base_url: str, path: str, payload: dict, cookie: str | None =
         return e.code, (json.loads(raw) if raw.startswith("{") else {"raw": raw}), ""
 
 
-def ws_upgrade(host: str, port: int, path: str, origin: str | None, cookie: str | None) -> tuple[int, socket.socket]:
+class WsConn:
+    def __init__(self, sock: socket.socket, leftover: bytes) -> None:
+        self.sock = sock
+        self.buf = bytearray(leftover)
+
+    def recv_exact(self, n: int, timeout: float = 5.0) -> bytes:
+        self.sock.settimeout(timeout)
+        while len(self.buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self.buf)))
+            if not chunk:
+                raise EOFError("WebSocket closed")
+            self.buf.extend(chunk)
+        out = bytes(self.buf[:n])
+        del self.buf[:n]
+        return out
+
+    def send_text(self, text: str) -> None:
+        payload = text.encode("utf-8")
+        mask = os.urandom(4)
+        header = bytearray([0x81])
+        length = len(payload)
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask)
+        masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(bytes(header) + masked)
+
+    def recv_frame(self, timeout: float = 5.0) -> tuple[int, bytes]:
+        head = self.recv_exact(2, timeout=timeout)
+        opcode = head[0] & 0x0F
+        masked = (head[1] & 0x80) != 0
+        length = head[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self.recv_exact(2, timeout=timeout))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self.recv_exact(8, timeout=timeout))[0]
+        mask = self.recv_exact(4, timeout=timeout) if masked else b""
+        payload = self.recv_exact(length, timeout=timeout) if length else b""
+        if masked:
+            payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        return opcode, payload
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def ws_upgrade(host: str, port: int, path: str, origin: str | None, cookie: str | None) -> tuple[int, WsConn]:
     sock = socket.create_connection((host, port), timeout=10)
     key = base64.b64encode(os.urandom(16)).decode("ascii")
     lines = [
@@ -65,55 +117,11 @@ def ws_upgrade(host: str, port: int, path: str, origin: str | None, cookie: str 
         if not chunk:
             break
         buf += chunk
-    status_line = buf.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
+    head_bytes, _, leftover = buf.partition(b"\r\n\r\n")
+    status_line = head_bytes.split(b"\r\n", 1)[0].decode("ascii", errors="replace")
     parts = status_line.split(" ")
     status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
-    return status, sock
-
-
-def ws_send_text(sock: socket.socket, text: str) -> None:
-    payload = text.encode("utf-8")
-    mask = os.urandom(4)
-    header = bytearray([0x81])  # FIN + text opcode
-    length = len(payload)
-    if length < 126:
-        header.append(0x80 | length)
-    elif length < 65536:
-        header.append(0x80 | 126)
-        header.extend(struct.pack("!H", length))
-    else:
-        header.append(0x80 | 127)
-        header.extend(struct.pack("!Q", length))
-    header.extend(mask)
-    masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    sock.sendall(bytes(header) + masked)
-
-
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
-    buf = b""
-    while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
-        if not chunk:
-            raise EOFError("WebSocket closed")
-        buf += chunk
-    return buf
-
-
-def ws_recv_frame(sock: socket.socket, timeout: float = 5.0) -> tuple[int, bytes]:
-    sock.settimeout(timeout)
-    head = _recv_exact(sock, 2)
-    opcode = head[0] & 0x0F
-    masked = (head[1] & 0x80) != 0
-    length = head[1] & 0x7F
-    if length == 126:
-        length = struct.unpack("!H", _recv_exact(sock, 2))[0]
-    elif length == 127:
-        length = struct.unpack("!Q", _recv_exact(sock, 8))[0]
-    mask = _recv_exact(sock, 4) if masked else b""
-    payload = _recv_exact(sock, length) if length else b""
-    if masked:
-        payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-    return opcode, payload
+    return status, WsConn(sock, leftover)
 
 
 def main() -> int:
@@ -128,8 +136,8 @@ def main() -> int:
     port = int(port_s)
 
     # 1. Unauthenticated /ws/voice must fail with 401
-    status, sock = ws_upgrade(host, port, "/ws/voice", base_url, None)
-    sock.close()
+    status, conn = ws_upgrade(host, port, "/ws/voice", base_url, None)
+    conn.close()
     assert status == 401, f"Expected 401 for unauthenticated /ws/voice, got {status}"
     print("[PASS] 1. Unauthenticated /ws/voice rejected with 401")
 
@@ -140,15 +148,15 @@ def main() -> int:
     assert st_a == 200 and cookie_a, f"Admin login failed: {st_a}"
 
     # 2. Cross-origin /ws/voice with valid cookie must fail with 403
-    status, sock = ws_upgrade(host, port, "/ws/voice", "https://evil.example", cookie_u)
-    sock.close()
+    status, conn = ws_upgrade(host, port, "/ws/voice", "https://evil.example", cookie_u)
+    conn.close()
     assert status == 403, f"Expected 403 for cross-origin /ws/voice, got {status}"
     print("[PASS] 2. Cross-origin /ws/voice rejected with 403")
 
     # 3. Authenticated Same-Origin /ws/voice for user & admin
     status_u, ws_u = ws_upgrade(host, port, "/ws/voice", base_url, cookie_u)
     assert status_u == 101, f"Expected 101 for authenticated user /ws/voice, got {status_u}"
-    op, payload = ws_recv_frame(ws_u)
+    op, payload = ws_u.recv_frame()
     assert op == 1, f"Expected text frame, got opcode {op}"
     ready_msg = json.loads(payload.decode("utf-8"))
     assert ready_msg.get("type") == "ready", f"Expected ready message, got {ready_msg}"
@@ -156,12 +164,12 @@ def main() -> int:
 
     status_a, ws_a = ws_upgrade(host, port, "/ws/voice", base_url, cookie_a)
     assert status_a == 101, f"Expected 101 for admin /ws/voice, got {status_a}"
-    op_a, payload_a = ws_recv_frame(ws_a)
+    op_a, payload_a = ws_a.recv_frame()
     assert op_a == 1 and json.loads(payload_a.decode("utf-8")).get("type") == "ready"
 
     # 4. Control frames (set_context + barge_in) handled cleanly
-    ws_send_text(ws_u, json.dumps({"type": "set_context", "language": "ar", "allowExternalAi": False}))
-    ws_send_text(ws_u, json.dumps({"type": "barge_in"}))
+    ws_u.send_text(json.dumps({"type": "set_context", "language": "ar", "allowExternalAi": False}))
+    ws_u.send_text(json.dumps({"type": "barge_in"}))
     time.sleep(0.15)
     print("[PASS] 4. set_context and barge_in accepted cleanly")
 
@@ -170,7 +178,7 @@ def main() -> int:
     assert st_out in (200, 204), f"Logout failed: {st_out}"
     closed = False
     try:
-        op_close, _ = ws_recv_frame(ws_u, timeout=4.0)
+        op_close, _ = ws_u.recv_frame(timeout=4.0)
         if op_close == 8:
             closed = True
     except (EOFError, ConnectionResetError, ConnectionAbortedError, OSError):
@@ -180,10 +188,9 @@ def main() -> int:
     print("[PASS] 5. Logout immediately revoked open /ws/voice socket")
 
     # 6. Admin's /ws/voice socket remains alive after user logout
-    ws_send_text(ws_a, json.dumps({"type": "barge_in"}))
-    # Verify no close frame arrives for admin
+    ws_a.send_text(json.dumps({"type": "barge_in"}))
     try:
-        op_chk, _ = ws_recv_frame(ws_a, timeout=0.5)
+        op_chk, _ = ws_a.recv_frame(timeout=0.5)
         assert op_chk != 8, "Admin /ws/voice socket was unexpectedly closed!"
     except socket.timeout:
         pass
