@@ -75,7 +75,7 @@
 - Replaced repeated prompts with a single persisted plain-Arabic consent sheet (no database jargon) and persistent toggle in Settings.
 
 ### F. Independent MQTT PUBACK CI Flake Fix
-- **`scripts/idempotency_smoke.py`**: Added `on_disconnect` event wait (`disconnected.wait(2)`) between `client.disconnect()` and `client.loop_stop()` in `mqtt_publish_qos1()`. Zero assertions weakened.
+- **`scripts/idempotency_smoke.py`**: Root cause confirmed in CI run `51382697341` — `mqtt_publish_qos1` opened a brand new MQTTv5 client with the identical `client_id="idem-dev-a"` without `clean_start=True` or `reconnect_on_failure=False` 4–7 times back-to-back within milliseconds, triggering an MQTTnet same-`client_id` session-takeover disconnect race on 2-core Linux runners right before `PUBACK`. Refactored to a persistent `MqttDeviceClient` context manager (`clean_start=True, reconnect_on_failure=False`, matching `mqtt_smoke.py` which has 0% flake rate). Zero assertions weakened.
 
 ---
 
