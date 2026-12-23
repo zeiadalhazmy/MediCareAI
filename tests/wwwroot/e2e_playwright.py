@@ -866,13 +866,13 @@ def main() -> int:
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-robot-product-desktop.png"))
         # P13-09: Verify persistent preferences in Settings & Conversation Summaries History UX (no extra bottom tabs)
-        view.locator("[data-tab='devices']").click()
+        view.locator(".product-nav-devices").click()
         view.locator("#auto-save-summaries-toggle").wait_for(state="visible", timeout=5000)
         with view.expect_response(lambda r: "/api/v1/preferences" in r.url and r.request.method == "PUT") as pref_resp:
             view.locator("#auto-save-summaries-toggle").check()
         assert pref_resp.value.status == 200
         assert pref_resp.value.json()["autoSaveVoiceSummaries"] is True
-        view.locator("[data-tab='history']").click()
+        view.locator(".product-nav-history").click()
         view.locator("[data-action='history-section'][data-section='summaries']").wait_for(state="visible", timeout=5000)
         view.locator("[data-action='history-section'][data-section='summaries']").click()
         view.locator("#summary-search-input").wait_for(state="visible", timeout=5000)
@@ -885,7 +885,7 @@ def main() -> int:
         assert mobile_overflow <= 12, f"Expected zero-scroll mobile Robot layout, got overflow={mobile_overflow}px"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-robot-product-mobile.png"))
-        view.locator("[data-tab='history']").click()
+        view.locator(".product-nav-history").click()
         view.locator("#summary-search-input").wait_for(state="visible", timeout=5000)
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-09-summaries-mobile.png"))
