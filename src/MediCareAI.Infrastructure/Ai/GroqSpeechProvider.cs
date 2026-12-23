@@ -36,18 +36,18 @@ public sealed class GroqSpeechProvider : IDisposable
         endpoint = uri;
     }
 
-    public async Task<(int Status, byte[]? Audio)> SynthesizeAsync(string input, CancellationToken cancelled)
+    public async Task<(int Status, byte[]? Audio, string? DiagnosticCode)> SynthesizeWithDiagnosticsAsync(string input, CancellationToken cancelled)
     {
         if (string.IsNullOrWhiteSpace(input) || input.Length > MaxTextLength || input.Any(char.IsControl))
-            return (400, null);
-        if (!concurrency.Wait(0)) return (429, null);
+            return (400, null, "invalid_input");
+        if (!concurrency.Wait(0)) return (429, null, "local_concurrency_limit");
         try
         {
             lock (budgetGate)
             {
                 var now = DateTimeOffset.UtcNow;
                 if (now - window >= TimeSpan.FromMinutes(1)) { window = now; used = 0; }
-                if (used >= 24) return (429, null);
+                if (used >= 24) return (429, null, "local_rpm_budget");
                 used++;
             }
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancelled);
@@ -58,26 +58,59 @@ public sealed class GroqSpeechProvider : IDisposable
             };
             request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
             using var response = await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            if (!response.IsSuccessStatusCode) return (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests ? 429 : 503, null);
-            if (response.Content.Headers.ContentLength > MaxBytes) return (502, null);
+            if (!response.IsSuccessStatusCode)
+            {
+                var diag = await ReadSafeErrorCodeAsync(response, timeout.Token);
+                return (response.StatusCode == System.Net.HttpStatusCode.TooManyRequests ? 429 : 503, null, diag);
+            }
+            if (response.Content.Headers.ContentLength > MaxBytes) return (502, null, "response_too_large");
             using var data = new MemoryStream();
             await using var audio = await response.Content.ReadAsStreamAsync(timeout.Token);
             var buffer = new byte[8192];
             int read;
             while ((read = await audio.ReadAsync(buffer, timeout.Token)) > 0)
             {
-                if (data.Length + read > MaxBytes) return (502, null);
+                if (data.Length + read > MaxBytes) return (502, null, "response_too_large");
                 data.Write(buffer, 0, read);
             }
             var bytes = data.ToArray();
             if (bytes.Length < 44 || !bytes.AsSpan(0, 4).SequenceEqual("RIFF"u8) ||
-                !bytes.AsSpan(8, 4).SequenceEqual("WAVE"u8)) return (502, null);
-            return (200, bytes);
+                !bytes.AsSpan(8, 4).SequenceEqual("WAVE"u8)) return (502, null, "invalid_wav");
+            return (200, bytes, null);
         }
-        catch (OperationCanceledException) when (!cancelled.IsCancellationRequested) { return (504, null); }
-        catch (HttpRequestException) { return (503, null); }
-        catch (IOException) { return (503, null); }
+        catch (OperationCanceledException) when (!cancelled.IsCancellationRequested) { return (504, null, "upstream_timeout"); }
+        catch (HttpRequestException) { return (503, null, "network_error"); }
+        catch (IOException) { return (503, null, "io_error"); }
         finally { concurrency.Release(); }
+    }
+
+    public async Task<(int Status, byte[]? Audio)> SynthesizeAsync(string input, CancellationToken cancelled)
+    {
+        var (status, audio, _) = await SynthesizeWithDiagnosticsAsync(input, cancelled);
+        return (status, audio);
+    }
+
+    private static async Task<string> ReadSafeErrorCodeAsync(HttpResponseMessage response, CancellationToken ct)
+    {
+        var status = (int)response.StatusCode;
+        try
+        {
+            var raw = await response.Content.ReadAsStringAsync(ct);
+            if (raw.Length > 2048) raw = raw[..2048];
+            using var doc = JsonDocument.Parse(raw);
+            if (doc.RootElement.TryGetProperty("error", out var err) && err.ValueKind == JsonValueKind.Object)
+            {
+                var code = err.TryGetProperty("code", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() : null;
+                var type = err.TryGetProperty("type", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
+                if (!string.IsNullOrWhiteSpace(code)) return $"http_{status}:{code}";
+                if (!string.IsNullOrWhiteSpace(type)) return $"http_{status}:{type}";
+            }
+        }
+        catch
+        {
+            // Never fail or log raw upstream text; return status code only.
+        }
+        return $"http_{status}";
     }
 
     public void Dispose() => http.Dispose();

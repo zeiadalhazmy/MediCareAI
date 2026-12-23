@@ -37,6 +37,9 @@ export function mapSttError(rawCode) {
   }
 }
 
+const FEMALE_ARABIC_VOICE_RE = /(?:zariyah|zariy?ah|laila|layla|salma|fatima|noura|lulwa|aisha|reem|amira|mariam|hoda|female|زهرة|ليلى|سلمى|نورة|لولوة|عائشة|هدى)/i;
+const MALE_ARABIC_VOICE_RE = /(?:hamed|naayf|maged|majed|tarik|tariq|bassel|shakir|fahad|sultan|abdullah|male|نايف|حامد|ماجد|طارق)/i;
+
 export function selectPreferredVoice(voices, preferredLang = 'ar-SA') {
   if (!Array.isArray(voices) || voices.length === 0) return null;
   const target = String(preferredLang ?? 'ar-SA').toLowerCase();
@@ -51,13 +54,18 @@ export function selectPreferredVoice(voices, preferredLang = 'ar-SA') {
     let s = 0;
     if (lang === target) s += 40;
     if (name.includes('neural') || name.includes('natural') || name.includes('online')) s += 30;
-    if (baseLang === 'ar' && /(?:zariyah|zariy?ah|laila|layla|salma|fatima|noura|reem|female|زهرة|ليلى|سلمى)/i.test(name)) s += 90;
-    if (name.includes('hamed') || name.includes('maged')) s += 10;
+    if (baseLang === 'ar' && FEMALE_ARABIC_VOICE_RE.test(name)) s += 120;
+    if (baseLang === 'ar' && MALE_ARABIC_VOICE_RE.test(name)) s -= 40;
     if (voice.localService) s += 5;
     return s;
   };
 
   return [...matching].sort((a, b) => score(b) - score(a))[0] ?? null;
+}
+
+export function isKnownFemaleArabicVoice(voice) {
+  if (!voice) return false;
+  return FEMALE_ARABIC_VOICE_RE.test(String(voice.name ?? ''));
 }
 
 /**
@@ -118,11 +126,14 @@ export function createBrowserVoiceAdapter(
     const sttSupported = getRecognitionCtor() !== null;
     const ttsSupported = Boolean(host.speechSynthesis && host.SpeechSynthesisUtterance);
     let hasArabicVoice = false;
+    let hasFemaleArabicVoice = false;
     if (ttsSupported) {
       const voices = refreshVoices();
-      hasArabicVoice = selectPreferredVoice(voices, 'ar-SA') !== null;
+      const preferred = selectPreferredVoice(voices, 'ar-SA');
+      hasArabicVoice = preferred !== null;
+      hasFemaleArabicVoice = isKnownFemaleArabicVoice(preferred);
     }
-    return { sttSupported, ttsSupported, hasArabicVoice };
+    return { sttSupported, ttsSupported, hasArabicVoice, hasFemaleArabicVoice };
   }
 
   function stopSpeaking() {
@@ -303,7 +314,7 @@ export function createBrowserVoiceAdapter(
 
       const utterance = new UtteranceCtor(chunks[chunkIndex]);
       utterance.lang = resolvedLang;
-      utterance.rate = resolvedLang.startsWith("ar") ? 0.95 : 1;
+      utterance.rate = 1;
       if (preferredVoice) utterance.voice = preferredVoice;
 
       utterance.onstart = () => {
@@ -373,7 +384,16 @@ export function createBrowserVoiceAdapter(
 
   return {
     getCapabilities,
-    getSpeechLevel: () => speaking && wordPulseAt ? Math.max(0, 0.7 * (1 - (now() - wordPulseAt) / 260)) : 0,
+    getSpeechLevel: () => {
+      if (!speaking) return 0;
+      const t = now();
+      if (wordPulseAt && t - wordPulseAt < 260) {
+        return Math.max(0, 0.72 * (1 - (t - wordPulseAt) / 260));
+      }
+      // Natural syllable-cadence envelope fallback when browser Arabic voices omit onboundary.
+      const s = t / 1000;
+      return Math.max(0.08, 0.28 + 0.24 * Math.sin(s * 14.5) * Math.sin(s * 5.3 + 0.7));
+    },
     startListening,
     stopListening,
     cancelListening,

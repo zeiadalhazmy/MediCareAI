@@ -60,7 +60,8 @@ public sealed record AssistantChatResponse(
     string? Model = null,
     AiTokenUsage? Usage = null,
     string? SpokenReply = null,
-    string Channel = "text");
+    string Channel = "text",
+    ExamResultSnapshot? ExamSnapshot = null);
 
 public sealed record AiPromptContext(
     ExamSession? Session,
@@ -69,7 +70,8 @@ public sealed record AiPromptContext(
     IReadOnlyList<AssistantMessageRecord> RecentHistory,
     string UserMessage,
     IReadOnlyList<string> SafetyFlags,
-    string Channel = "text");
+    string Channel = "text",
+    ExamResultSnapshot? Snapshot = null);
 
 public sealed record AiProviderResult(
     string Reply,
@@ -109,6 +111,35 @@ public interface IAiProvider
     string? Model => null;
     bool RequiresExternalConsent => false;
     Task<AiProviderResult> GenerateReplyAsync(AiPromptContext context, CancellationToken cancellationToken);
+}
+
+public sealed record SpeechWorkerHealth(
+    bool Available,
+    string SttEngine,
+    string TtsEngine,
+    string VadEngine,
+    string Device);
+
+public sealed record SpeechSynthesisOutcome(
+    int StatusCode,
+    byte[]? WavBytes = null,
+    string? Provider = null,
+    string? DiagnosticCode = null);
+
+public sealed record SpeechTranscriptionOutcome(
+    int StatusCode,
+    string? Text = null,
+    string? Language = null,
+    double? DurationMs = null,
+    string? DiagnosticCode = null);
+
+public interface ISpeechWorkerClient
+{
+    bool IsConfigured { get; }
+    Uri? BaseUri { get; }
+    Task<SpeechWorkerHealth> GetHealthAsync(CancellationToken cancellationToken);
+    Task<SpeechTranscriptionOutcome> TranscribePcm16Async(byte[] pcm16Bytes, string languageHint, CancellationToken cancellationToken);
+    Task<SpeechSynthesisOutcome> SynthesizeAsync(string text, string language, CancellationToken cancellationToken);
 }
 
 public interface IRealtimeEventBus

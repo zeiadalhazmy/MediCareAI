@@ -147,7 +147,8 @@ test('reliability: mirrors backend domain assessment for missing, unreliable, st
     now,
   );
   assert.equal(noObject.reliability, 'unreliable');
-  assert.deepEqual(noObject.unreliableFields, ['temperatureC', 'heartRateBpm', 'spo2Percent']);
+  // HW-511 binary IR presence gates MLX90614 surface temperature ONLY; MAX30100 pulse/SpO2 are independent.
+  assert.deepEqual(noObject.unreliableFields, ['temperatureC']);
   assert.match(noObject.reason ?? '', /عدم وجود جسم/);
 
   const implausibleZero = assessReading(
@@ -961,4 +962,107 @@ test('recognition consumes a live delayed track and releases it on cancel or err
   assert.deepEqual(errors,['track-unavailable','track-unavailable']);
   assert.equal(releases,3);
   adapter.dispose();
+});
+
+test('P13-08C: cloudSpeech awaits async AudioContext.resume() and caches static prompts in RAM', async () => {
+  const { createCloudSpeechPlayer } = await import('../../src/MediCareAI.Api/wwwroot/js/cloudSpeech.js');
+  let fetches = 0;
+  let started = 0;
+  let ended = 0;
+  let fallbacks = 0;
+  const sources = [];
+  class AsyncResumeContext {
+    state = 'suspended';
+    destination = {};
+    resume() {
+      return Promise.resolve().then(() => { this.state = 'running'; });
+    }
+    close() { this.state = 'closed'; return Promise.resolve(); }
+    decodeAudioData(buf) { return Promise.resolve({ duration: 0.5, buf }); }
+    createAnalyser() { return { fftSize: 512, connect() {}, disconnect() {}, getFloatTimeDomainData(a) { a.fill(0.08); } }; }
+    createBufferSource() {
+      const s = { connect() {}, disconnect() {}, start() { setTimeout(() => s.onended?.(), 0); }, stop() {} };
+      sources.push(s);
+      return s;
+    }
+  }
+  const player = createCloudSpeechPlayer(async () => {
+    fetches++;
+    return new ArrayBuffer(64);
+  }, { AudioContext: AsyncResumeContext });
+
+  player.prepare(); // intentionally not awaited — mimics synchronous click handler
+  await player.speak('مرحبًا بك في المساعد الصوتي.', {
+    onStart: () => started++,
+    onEnd: () => ended++,
+    onFallback: () => fallbacks++,
+  }, { cacheable: true });
+  assert.equal(fallbacks, 0, 'Must await async AudioContext.resume() instead of falling back immediately');
+  assert.equal(started, 1);
+  assert.equal(ended, 1);
+  assert.equal(fetches, 1);
+
+  // Second playback of identical static prompt must hit RAM cache (0 extra network fetches)
+  await player.speak('مرحبًا بك في المساعد الصوتي.', {
+    onStart: () => started++,
+    onEnd: () => ended++,
+    onFallback: () => fallbacks++,
+  }, { cacheable: true });
+  assert.equal(fetches, 1, 'Static prompt should be served from RAM cache');
+  assert.equal(ended, 2);
+
+  player.dispose(); // clears RAM cache cleanly
+});
+
+test('P13-08C: guidedExam Step 3 accepts valid MAX30100 pulse/SpO2 independently of binary IR sensor', async () => {
+  const { createGuidedExamController } = await import('../../src/MediCareAI.Api/wwwroot/js/guidedExam.js');
+  const exam = createGuidedExamController({ cooldownMs: 15000 });
+  const dev = { deviceId: 'esp32-01', active: true, connectionStatus: 'online' };
+  const sess = { id: 's-1', deviceId: 'esp32-01', status: 'active' };
+  let t = 1_700_000_000_000;
+  const iso = (ms) => new Date(ms).toISOString();
+
+  exam.evaluate({ device: dev, session: sess, latestReading: null, nowMs: t });
+  t += 1000;
+  exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r1', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: true, temperatureC: null, heartRateBpm: null, spo2Percent: null }, nowMs: t });
+  t += 1000;
+  assert.equal(exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r2', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: true, temperatureC: null, heartRateBpm: null, spo2Percent: null }, nowMs: t })?.key, 'temperature');
+  t += 1000;
+  exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r3', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: true, temperatureC: 26.23001, heartRateBpm: null, spo2Percent: null }, nowMs: t });
+  t += 1000;
+  assert.equal(exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r4', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: true, temperatureC: 26.23001, heartRateBpm: null, spo2Percent: null }, nowMs: t })?.key, 'pulse');
+
+  // Step 3: finger on MAX30100 with separate HW-511 IR sensor unblocked (objectDetected: false)
+  t += 1000;
+  exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r5', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: false, temperatureC: null, heartRateBpm: 76, spo2Percent: 98 }, nowMs: t });
+  t += 1000;
+  const doneCue = exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r6', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: false, temperatureC: null, heartRateBpm: 76, spo2Percent: 98 }, nowMs: t });
+  assert.equal(doneCue?.key, 'complete');
+  assert.equal(exam.progress().results.heartRateBpm, 76);
+  assert.equal(exam.progress().results.spo2Percent, 98);
+  assert.equal(formatMetricValue(exam.progress().results.temperatureC, '°C', 1), '26.2 °C');
+});
+
+test('P13-08C: conversationCoordinator enforces priority, blocks reminders during user speech, and recovers STT errors', async () => {
+  const { createConversationCoordinator, SPEECH_PRIORITY } = await import('../../src/MediCareAI.Api/wwwroot/js/conversationCoordinator.js');
+  const coord = createConversationCoordinator({ reminderSilenceMs: 5000, maxConsecutiveSttRetries: 2 });
+  coord.setState('listening');
+  coord.noteUserActivity(10_000);
+
+  // Reminder blocked during active user speech grace window
+  assert.equal(coord.requestSpeech({ priority: SPEECH_PRIORITY.REMINDER, text: 'تذكير', nowMs: 12_000, isListeningActive: true }).action, 'drop');
+  // Allowed once user has been silent >= 5s
+  assert.equal(coord.requestSpeech({ priority: SPEECH_PRIORITY.REMINDER, text: 'تذكير', nowMs: 16_000, isListeningActive: true }).action, 'speak');
+  // Emergency preempts even active speaking
+  coord.setState('speaking', SPEECH_PRIORITY.USER_REPLY);
+  assert.equal(coord.requestSpeech({ priority: SPEECH_PRIORITY.EMERGENCY, text: 'طوارئ', nowMs: 16_500 }).action, 'speak');
+  // New exam stage queues politely while user is thinking
+  coord.setState('thinking');
+  assert.equal(coord.requestSpeech({ priority: SPEECH_PRIORITY.EXAM_STAGE, text: 'الخطوة التالية', key: 'pulse', nowMs: 17_000 }).action, 'queue');
+  assert.equal(coord.consumeQueuedCue()?.key, 'pulse');
+  // Transient STT errors retry cleanly before pausing; permission-denied deactivates
+  assert.equal(coord.handleSttError('network').action, 'retry');
+  assert.equal(coord.handleSttError('network').action, 'retry');
+  assert.equal(coord.handleSttError('network').action, 'pause_ready');
+  assert.equal(coord.handleSttError('permission-denied').action, 'deactivate');
 });

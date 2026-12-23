@@ -194,7 +194,7 @@ def main():
     )
     r3 = req(f"{API}/assistant/chat", {"sessionId": s_a, "message": "هل القراءات طبيعية الآن؟"}, ADMIN, expected=200)
     assert r3["contextSummary"]["reliability"] == "unreliable"
-    assert set(r3["contextSummary"]["unreliableFields"]) == {"temperatureC", "heartRateBpm", "spo2Percent"}
+    assert set(r3["contextSummary"]["unreliableFields"]) == {"temperatureC"}
     assert "غير موثوقة" in r3["reply"] and "إعادة القياس" in r3["reply"]
 
     # 6. Unreliable reading: implausible sensor artifact values (0 bpm, 12C, 30% SpO2).
@@ -309,6 +309,30 @@ def main():
     text_history = req(f"{API}/assistant/sessions/{s_a}/messages?channel=text", headers=ADMIN, expected=200)
     assert voice_history["channel"] == "voice" and len(voice_history["messages"]) == 4
     assert text_history["channel"] == "text" and len(text_history["messages"]) == 40
+
+    # 13. P13-08C regression: Server-authoritative ExamResultSnapshot preserves accepted sequential
+    #     measurements after finger removal AND after session completion (fixes "AI claims no measurements").
+    dev_snap, key_snap = register_device("ai-snap")
+    snap_hdr = {"X-Device-Key": key_snap}
+    s_snap = req(f"{API}/simulation/sessions", {"deviceId": dev_snap}, ADMIN, expected=201)["id"]
+    req(f"{API}/simulation/readings", {"deviceId": dev_snap, "sessionId": s_snap, "temperatureC": 36.74, "objectDetected": True}, snap_hdr, expected=200)
+    req(f"{API}/simulation/readings", {"deviceId": dev_snap, "sessionId": s_snap, "temperatureC": 36.71, "objectDetected": True}, snap_hdr, expected=200)
+    req(f"{API}/simulation/readings", {"deviceId": dev_snap, "sessionId": s_snap, "heartRateBpm": 76, "spo2Percent": 98, "objectDetected": False}, snap_hdr, expected=200)
+    req(f"{API}/simulation/readings", {"deviceId": dev_snap, "sessionId": s_snap, "heartRateBpm": 77, "spo2Percent": 98, "objectDetected": False}, snap_hdr, expected=200)
+    # Finger lifted: trailing raw frame has null vitals!
+    req(f"{API}/simulation/readings", {"deviceId": dev_snap, "sessionId": s_snap, "objectDetected": False}, snap_hdr, expected=200)
+    req(f"{API}/simulation/sessions/{s_snap}/finish", {}, ADMIN, expected=200)
+
+    snap_res = req(f"{API}/simulation/sessions/{s_snap}/snapshot", headers=ADMIN, expected=200)
+    assert snap_res["hasAnyAcceptedMeasurement"] is True
+    assert snap_res["sessionStatus"] == "completed"
+    assert snap_res["surfaceTemperatureC"]["value"] == 36.7
+    assert snap_res["heartRateBpm"]["value"] == 77
+    assert snap_res["spo2Percent"]["value"] == 98
+
+    after_finish_reply = req(f"{API}/assistant/chat", {"sessionId": s_snap, "message": "اشرح قياساتي"}, ADMIN, expected=200)
+    assert after_finish_reply["examSnapshot"]["hasAnyAcceptedMeasurement"] is True
+    assert "36.7°C" in after_finish_reply["reply"] and "77" in after_finish_reply["reply"] and "98%" in after_finish_reply["reply"], after_finish_reply
 
     statefile.write_text(
         json.dumps({

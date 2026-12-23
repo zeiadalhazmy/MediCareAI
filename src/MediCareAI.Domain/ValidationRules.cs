@@ -87,14 +87,17 @@ public static class SessionContextEvaluator
         if (latest.ObjectDetected is null) missing.Add("objectDetected");
 
         var noObject = latest.ObjectDetected == false;
+        // HW-511 binary IR presence gates non-contact MLX90614 surface temperature ONLY.
+        // MAX30100 finger pulse oximeter is physically independent and validated on its own signal bounds.
         if (latest.TemperatureC is not null && (noObject || latest.TemperatureC < 25m || latest.TemperatureC > 45m))
             unreliable.Add("temperatureC");
-        if (latest.HeartRateBpm is not null && (noObject || latest.HeartRateBpm < 30 || latest.HeartRateBpm > 220))
+        if (latest.HeartRateBpm is not null && (latest.HeartRateBpm < 30 || latest.HeartRateBpm > 220))
             unreliable.Add("heartRateBpm");
-        if (latest.Spo2Percent is not null && (noObject || latest.Spo2Percent < 50m))
+        if (latest.Spo2Percent is not null && (latest.Spo2Percent < 50m || latest.Spo2Percent > 100m))
             unreliable.Add("spo2Percent");
 
-        var isStale = (nowUtc - latest.ReceivedAtUtc) > staleThreshold;
+        var isCompleted = string.Equals(details.Session.Status, "completed", StringComparison.OrdinalIgnoreCase);
+        var isStale = !isCompleted && (nowUtc - latest.ReceivedAtUtc) > staleThreshold;
         var reliability = isStale || unreliable.Count > 0
             ? "unreliable"
             : missing.Count > 0
@@ -110,5 +113,107 @@ public static class SessionContextEvaluator
             isStale,
             missing,
             unreliable);
+    }
+}
+
+public static class ExamResultSnapshotEvaluator
+{
+    public static ExamResultSnapshot Build(ExamDetails details, DateTimeOffset nowUtc, TimeSpan staleThreshold)
+    {
+        var session = details.Session;
+        CapturedMetric? singleTemp = null, confirmedTemp = null;
+        CapturedMetric? singleHr = null, confirmedHr = null;
+        CapturedMetric? singleSpo2 = null, confirmedSpo2 = null;
+
+        decimal? prevTemp = null;
+        int? prevHr = null;
+        decimal? prevSpo2 = null;
+        bool? latestObject = null;
+        DateTimeOffset? latestReadingAt = null;
+        int validOwnedCount = 0;
+
+        foreach (var r in details.Readings)
+        {
+            if (!string.Equals(r.DeviceId, session.DeviceId, StringComparison.Ordinal) || r.SessionId != session.Id)
+                continue;
+
+            validOwnedCount++;
+            latestReadingAt = r.ReceivedAtUtc;
+            if (r.ObjectDetected is not null)
+                latestObject = r.ObjectDetected;
+
+            // Surface temperature requires MLX90614 plausibility AND binary IR presence (HW-511).
+            if (r.TemperatureC is >= 25m and <= 45m && r.ObjectDetected == true)
+            {
+                var rounded = Math.Round(r.TemperatureC.Value, 1, MidpointRounding.AwayFromZero);
+                var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading");
+                singleTemp = metric;
+                if (prevTemp is not null && Math.Abs(r.TemperatureC.Value - prevTemp.Value) <= 1.5m)
+                    confirmedTemp = metric with { Provenance = "confirmed_stable" };
+                prevTemp = r.TemperatureC.Value;
+            }
+            else
+            {
+                prevTemp = null;
+            }
+
+            // MAX30100 optical pulse is physically independent of the separate HW-511 IR sensor.
+            if (r.HeartRateBpm is >= 30 and <= 220)
+            {
+                var metric = new CapturedMetric(r.HeartRateBpm.Value, r.Id, r.ReceivedAtUtc, "single_reading");
+                singleHr = metric;
+                if (prevHr is not null && Math.Abs(r.HeartRateBpm.Value - prevHr.Value) <= 15)
+                    confirmedHr = metric with { Provenance = "confirmed_stable" };
+                prevHr = r.HeartRateBpm.Value;
+            }
+            else
+            {
+                prevHr = null;
+            }
+
+            // MAX30100 optical SpO2 estimate is physically independent of HW-511 IR sensor.
+            if (r.Spo2Percent is >= 50m and <= 100m)
+            {
+                var rounded = Math.Round(r.Spo2Percent.Value, 0, MidpointRounding.AwayFromZero);
+                var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading");
+                singleSpo2 = metric;
+                if (prevSpo2 is not null && Math.Abs(r.Spo2Percent.Value - prevSpo2.Value) <= 4m)
+                    confirmedSpo2 = metric with { Provenance = "confirmed_stable" };
+                prevSpo2 = r.Spo2Percent.Value;
+            }
+            else
+            {
+                prevSpo2 = null;
+            }
+        }
+
+        var temp = confirmedTemp ?? singleTemp;
+        var hr = confirmedHr ?? singleHr;
+        var spo2 = confirmedSpo2 ?? singleSpo2;
+
+        var missing = new List<string>(3);
+        if (temp is null) missing.Add("temperatureC");
+        if (hr is null) missing.Add("heartRateBpm");
+        if (spo2 is null) missing.Add("spo2Percent");
+
+        var isActive = string.Equals(session.Status, "active", StringComparison.OrdinalIgnoreCase);
+        var isLiveCurrent = isActive && latestReadingAt is not null && (nowUtc - latestReadingAt.Value) <= staleThreshold;
+        var hasAny = temp is not null || hr is not null || spo2 is not null;
+
+        return new ExamResultSnapshot(
+            session.Id,
+            session.DeviceId,
+            session.Status,
+            session.StartedAtUtc,
+            session.EndedAtUtc,
+            validOwnedCount,
+            temp,
+            hr,
+            spo2,
+            latestObject,
+            latestReadingAt,
+            isLiveCurrent,
+            hasAny,
+            missing);
     }
 }

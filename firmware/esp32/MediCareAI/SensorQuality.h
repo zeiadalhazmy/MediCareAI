@@ -70,11 +70,19 @@ class PulseWindow {
   void clear() { bpm_.clear(); spo2_.clear(); lastBeat_ = 0; seen_ = false; }
   void onBeat(uint32_t now, float bpm, uint8_t spo2) {
     if (seen_ && elapsed(now, lastBeat_, 3000)) clear();
-    if (!isfinite(bpm) || bpm < 30 || bpm > 220 || spo2 < 50 || spo2 > 100) {
+    // Total signal loss or implausible heart rate invalidates the entire window.
+    if (!isfinite(bpm) || bpm < 30 || bpm > 220) {
+      clear(); return;
+    }
+    // Non-zero implausible SpO2 invalidates the window; preliminary spo2==0 during
+    // initial MAX30100 beat lock-in preserves valid bpm beats while still requiring
+    // three consistent valid SpO2 samples before estimate() returns true.
+    if (spo2 > 100 || (spo2 > 0 && spo2 < 50)) {
       clear(); return;
     }
     lastBeat_ = now; seen_ = true;
-    bpm_.push(bpm); spo2_.push(float(spo2));
+    bpm_.push(bpm);
+    if (spo2 >= 50) spo2_.push(float(spo2));
   }
   bool estimate(uint32_t now, float& bpm, uint8_t& spo2) {
     if (!seen_ || elapsed(now, lastBeat_, 3000)) { clear(); return false; }

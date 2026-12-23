@@ -33,8 +33,10 @@ import {
 } from './state.js';
 import { createCloudSpeechPlayer } from './cloudSpeech.js';
 import { createBargeInMonitor } from './bargeIn.js';
+import { createConversationCoordinator, SPEECH_PRIORITY } from './conversationCoordinator.js';
 import { createBrowserVoiceAdapter } from './voice.js';
 import { createConfirmationGuard, parseVoiceCommand } from './voiceCommands.js';
+import { createVoiceSocketClient } from './voiceSocket.js';
 
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_MESSAGE_LENGTH = 1000;
@@ -51,6 +53,9 @@ export function mountApp(root, deps = {}) {
   const voice = deps.voiceAdapter ?? createBrowserVoiceAdapter();
   const bargeIn = deps.bargeInMonitor ?? createBargeInMonitor();
   const cloudSpeech = deps.cloudSpeechPlayer ?? createCloudSpeechPlayer((text, signal) => api.synthesizeSpeech(text, signal));
+  const localSpeech = deps.localSpeechPlayer ?? createCloudSpeechPlayer((text, signal) => api.synthesizeLocalSpeech(text, 'ar', signal), globalThis, { maxChunkChars: 650 });
+  const coordinator = createConversationCoordinator();
+  const voiceSocket = deps.voiceSocketClient ?? createVoiceSocketClient();
   let ephemeralVoiceHistory = [];
   let voiceRequest = null;
   const voiceResumeDelayMs = deps.voiceResumeDelayMs ?? 400;
@@ -117,6 +122,11 @@ export function mountApp(root, deps = {}) {
     busyAction: null,
     mobileTab: productExperience ? 'voice' : 'exam',
     voiceCaption: '',
+    showVoiceCaptions: true,
+    voiceConsentModalOpen: false,
+    localSpeechReady: false,
+    voiceExamStep: null,
+    lastCompletedSnapshot: null,
   };
 
   let authEpoch = 0;
@@ -227,6 +237,16 @@ export function mountApp(root, deps = {}) {
     );
   }
 
+  function voiceContextSession() {
+    const dev = selectedDevice();
+    if (!dev) return null;
+    const act = activeSession();
+    if (act && act.deviceId === dev.deviceId) return act;
+    const sel = selectedSession();
+    if (sel && sel.deviceId === dev.deviceId) return sel;
+    return state.sessions.find((s) => s.deviceId === dev.deviceId && s.status === 'completed') ?? null;
+  }
+
   function currentSessionId() {
     return selectedSession()?.id ?? null;
   }
@@ -247,6 +267,8 @@ export function mountApp(root, deps = {}) {
   function stopTtsOps() {
     bargeIn.stop();
     cloudSpeech.stop();
+    localSpeech.stop();
+    voiceSocket.setRobotSpeaking(false);
     ttsSeq += 1;
     activeTtsOp = null;
     voice.stopSpeaking();
@@ -286,6 +308,17 @@ export function mountApp(root, deps = {}) {
       ephemeralVoiceHistory = [];
       lastVoiceSubmission = { key: '', atMs: 0 };
       state.voiceCaption = '';
+      state.voiceExamStep = null;
+      if (nextStatus === 'inactive') {
+        voiceSocket.disconnect();
+        coordinator.reset();
+      } else {
+        voiceSocket.setMuted(true);
+        coordinator.setState('muted');
+      }
+    } else {
+      voiceSocket.cancel();
+      coordinator.setState(nextStatus ?? 'ready');
     }
     clearVoiceResumeTimer();
     voiceModeSeq += 1;
@@ -327,7 +360,13 @@ export function mountApp(root, deps = {}) {
     const greeting =
       'مرحبًا بك في المساعد الصوتي لـ MediCareAI. جهاز الفحص متصل وجاهز الآن. يمكنك قول ابدأ الفحص أو طرح أي سؤال صحي توعوي.';
     state.voiceLastGuidance = greeting;
-    speakVoiceAssistant(greeting, { resumeAfter: true, allowCloud: productExperience });
+    state.voiceExamStep = 'greeting';
+    speakVoiceAssistant(greeting, {
+      resumeAfter: true,
+      allowCloud: productExperience,
+      priority: SPEECH_PRIORITY.GREETING,
+      cacheable: true,
+    });
     return true;
   }
 
@@ -341,7 +380,7 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantStatus === 'speaking' ||
       state.voiceAssistantStatus === 'processing' ||
       state.voiceAssistantStatus === 'confirming' ||
-      (activeSttOp?.owner === 'voice-assistant' && (!productExperience || state.voiceInterimTranscript.trim()))
+      activeSttOp?.owner === 'voice-assistant'
     ) {
       return;
     }
@@ -351,6 +390,7 @@ export function mountApp(root, deps = {}) {
       ? state.selectedSessionDetails.readings
       : [];
     const latestReading = readings.length > 0 ? readings[readings.length - 1] : null;
+    const prevStep = examGuidance.progress?.()?.step ?? 0;
     const cue = examGuidance.evaluate({
       device: dev,
       session: sess,
@@ -358,8 +398,27 @@ export function mountApp(root, deps = {}) {
       nowMs: serverNowMs(),
     });
     if (!cue) return;
+    const nextStep = examGuidance.progress?.()?.step ?? prevStep;
+    const isReminder = cue.key !== 'complete' && cue.key !== 'offline' && nextStep === prevStep && state.voiceLastGuidance !== null;
+    const priority = isReminder ? SPEECH_PRIORITY.REMINDER : SPEECH_PRIORITY.EXAM_STAGE;
+    const decision = coordinator.requestSpeech({
+      priority,
+      text: cue.text,
+      key: cue.key,
+      nowMs: serverNowMs(),
+      isListeningActive: activeSttOp?.owner === 'voice-assistant',
+      hasInterimSpeech: Boolean(state.voiceInterimTranscript.trim()),
+    });
+    if (decision.action !== 'speak') return;
+
     state.voiceLastGuidance = cue.text;
-    speakVoiceAssistant(cue.text, { resumeAfter: true, allowCloud: productExperience && cue.key !== 'offline' });
+    state.voiceExamStep = cue.key;
+    speakVoiceAssistant(cue.text, {
+      resumeAfter: true,
+      allowCloud: productExperience && cue.key !== 'offline',
+      priority,
+      cacheable: true,
+    });
   }
 
   function scheduleVoiceAutoResume(opEpoch, expectedModeSeq, delay = voiceResumeDelayMs) {
@@ -397,7 +456,10 @@ export function mountApp(root, deps = {}) {
     }, delay);
   }
 
-  function speakVoiceAssistant(text, { resumeAfter = true, allowCloud = false } = {}) {
+  function speakVoiceAssistant(
+    text,
+    { resumeAfter = true, allowCloud = false, priority = SPEECH_PRIORITY.USER_REPLY, cacheable = false } = {},
+  ) {
     if (!state.voiceAssistantActive || destroyed) return;
     state.voiceCaption = text;
     const opEpoch = authEpoch;
@@ -407,15 +469,19 @@ export function mountApp(root, deps = {}) {
     stopTtsOps();
 
     if (state.voiceAssistantMuted) {
+      coordinator.setState('muted');
       state.voiceAssistantStatus = 'muted';
       render();
       return;
     }
 
     const voiceCaps = voice.getCapabilities();
-    const useCloud = productExperience && allowCloud && state.cloudSpeechConsent &&
-      state.capabilities?.cloudSpeechAvailable && detectSpokenLang(text) === 'ar-SA';
-    if (!voiceCaps.ttsSupported && !useCloud) {
+    const isArabic = detectSpokenLang(text) === 'ar-SA';
+    const useLocalWorkerTts = productExperience && state.localSpeechReady && isArabic;
+    const useCloud = !useLocalWorkerTts && productExperience && allowCloud && state.cloudSpeechConsent &&
+      state.capabilities?.cloudSpeechAvailable && isArabic;
+    if (!voiceCaps.ttsSupported && !useCloud && !useLocalWorkerTts) {
+      coordinator.setState('ready');
       state.voiceAssistantStatus = 'ready';
       state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا.';
       render();
@@ -425,61 +491,112 @@ export function mountApp(root, deps = {}) {
 
     const opId = ++ttsSeq;
     activeTtsOp = { opId, authEpoch: opEpoch, owner: 'voice-assistant' };
+    coordinator.setState('speaking', priority);
     state.voiceAssistantStatus = 'speaking';
     state.voiceAssistantError = null;
+    voiceSocket.setRobotSpeaking(true);
     render();
 
-    const callbacks = {
-        onStart: () => {
-          if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-          state.voiceAssistantStatus = 'speaking';
-          render();
+    const finishSpeaking = () => {
+      if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+      bargeIn.stop();
+      voiceSocket.setRobotSpeaking(false);
+      activeTtsOp = null;
+      if (state.voiceExamStep === 'greeting') state.voiceExamStep = null;
 
-        },
-        onEnd: () => {
-          if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-          bargeIn.stop();
-          activeTtsOp = null;
-          const pending = voiceConfirm.getPending(serverNowMs());
-          state.voicePendingConfirmation = pending;
-          state.voiceAssistantStatus = state.voiceAssistantMuted
-            ? 'muted'
-            : pending
-              ? 'confirming'
-              : 'ready';
-          render();
-          if (resumeAfter && state.voiceAssistantActive && !state.voiceAssistantMuted) {
-            scheduleVoiceAutoResume(opEpoch, modeSeq);
-          }
-        },
-        onError: (err) => {
-          if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-          bargeIn.stop();
-          activeTtsOp = null;
-          state.voiceAssistantError = err.message;
-          state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
-          render();
-          if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
-        },
-      };
-    if (productExperience) void bargeIn.start(lease => {
-      if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || !state.voiceAssistantActive) {
-        lease?.release();
+      // Drain any deferred exam-stage cue queued while user or higher-priority speech was active.
+      const queued = coordinator.consumeQueuedCue();
+      if (queued && state.voiceAssistantActive && !state.voiceAssistantMuted) {
+        state.voiceLastGuidance = queued.text;
+        state.voiceExamStep = queued.key;
+        speakVoiceAssistant(queued.text, {
+          resumeAfter: true,
+          allowCloud: productExperience && queued.key !== 'offline',
+          priority: queued.priority,
+          cacheable: true,
+        });
         return;
       }
-      interruptVoiceReply(lease);
-    });
-    if (useCloud) {
-      state.voiceAssistantStatus = 'processing';
+
+      const pending = voiceConfirm.getPending(serverNowMs());
+      state.voicePendingConfirmation = pending;
+      const nextSt = state.voiceAssistantMuted ? 'muted' : pending ? 'confirming' : 'ready';
+      coordinator.setState(nextSt);
+      state.voiceAssistantStatus = nextSt;
       render();
-      void cloudSpeech.speak(text, {
-        ...callbacks,
-        onFallback: (remaining) => {
-          if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-          voice.speak(remaining, callbacks, detectSpokenLang(remaining));
-        },
+      if (resumeAfter && state.voiceAssistantActive && !state.voiceAssistantMuted) {
+        scheduleVoiceAutoResume(opEpoch, modeSeq);
+      }
+    };
+
+    const callbacks = {
+      onStart: () => {
+        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+        state.voiceAssistantStatus = 'speaking';
+        render();
+      },
+      onEnd: finishSpeaking,
+      onError: (err) => {
+        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+        bargeIn.stop();
+        voiceSocket.setRobotSpeaking(false);
+        activeTtsOp = null;
+        coordinator.setState(state.voiceAssistantMuted ? 'muted' : 'ready');
+        state.voiceAssistantError = err.message;
+        state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
+        render();
+        if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
+      },
+    };
+    if (productExperience && !voiceSocket.isConnected()) {
+      void bargeIn.start((lease) => {
+        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || !state.voiceAssistantActive) {
+          lease?.release();
+          return;
+        }
+        interruptVoiceReply(lease);
       });
-    } else voice.speak(text, callbacks, detectSpokenLang(text));
+    }
+    if (useLocalWorkerTts) {
+      void localSpeech.speak(
+        text,
+        {
+          ...callbacks,
+          onFallback: (remaining) => {
+            if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+            if (allowCloud && state.cloudSpeechConsent && state.capabilities?.cloudSpeechAvailable) {
+              void cloudSpeech.speak(remaining, {
+                ...callbacks,
+                onFallback: (rem2) => {
+                  if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+                  voice.speak(rem2, callbacks, detectSpokenLang(rem2));
+                },
+              }, { cacheable });
+            } else {
+              voice.speak(remaining, callbacks, detectSpokenLang(remaining));
+            }
+          },
+        },
+        { cacheable, maxChunkChars: 650 },
+      );
+    } else if (useCloud) {
+      void cloudSpeech.speak(
+        text,
+        {
+          ...callbacks,
+          onFallback: (remaining) => {
+            if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+            if (!voiceCaps.hasFemaleArabicVoice) {
+              state.voiceAssistantError = 'تعذر تشغيل الصوت العربي الأنثوي السحابي مؤقتًا؛ تم استخدام صوت المتصفح الاحتياطي.';
+            }
+            voice.speak(remaining, callbacks, detectSpokenLang(remaining));
+          },
+        },
+        { cacheable },
+      );
+    } else {
+      voice.speak(text, callbacks, detectSpokenLang(text));
+    }
   }
 
   function interruptVoiceReply(lease = null) {
@@ -548,6 +665,7 @@ export function mountApp(root, deps = {}) {
         },
         onResult: (transcript, isFinal) => {
           if (destroyed || opEpoch !== authEpoch || activeSttOp?.opId !== opId) return;
+          coordinator.noteUserActivity(serverNowMs());
           latestTranscript = transcript;
           state.voiceInterimTranscript = transcript;
           updateVoiceAssistantPanel();
@@ -561,7 +679,8 @@ export function mountApp(root, deps = {}) {
         onEnd: () => {
           if (destroyed || opEpoch !== authEpoch || activeSttOp?.opId !== opId) return;
           activeSttOp = null;
-          if (!productExperience && !submitted && latestTranscript.trim()) {
+          // Preserve spoken transcript even when mobile/desktop STT ends without emitting isFinal=true.
+          if (!submitted && latestTranscript.trim()) {
             submitIfReady(latestTranscript);
             return;
           }
@@ -569,11 +688,9 @@ export function mountApp(root, deps = {}) {
             state.voiceInterimTranscript = '';
             const pending = voiceConfirm.getPending(serverNowMs());
             state.voicePendingConfirmation = pending;
-            state.voiceAssistantStatus = state.voiceAssistantMuted
-              ? 'muted'
-              : pending
-                ? 'confirming'
-                : 'ready';
+            const nextSt = state.voiceAssistantMuted ? 'muted' : pending ? 'confirming' : 'ready';
+            coordinator.setState(nextSt);
+            state.voiceAssistantStatus = nextSt;
             render();
             if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
           }
@@ -582,28 +699,28 @@ export function mountApp(root, deps = {}) {
           if (destroyed || opEpoch !== authEpoch || activeSttOp?.opId !== opId) return;
           activeSttOp = null;
           state.voiceInterimTranscript = '';
-          if (lease && err.code === 'track-unavailable') {
+          const recovery = coordinator.handleSttError(err.code);
+          if (recovery.action === 'retry' && state.voiceAssistantActive && !state.voiceAssistantMuted) {
+            coordinator.setState('ready');
             state.voiceAssistantStatus = 'ready';
             render();
-            scheduleVoiceAutoResume(opEpoch, modeSeq);
-            return;
-          }
-          if (err.code === 'no-speech' && state.voiceAssistantActive && !state.voiceAssistantMuted) {
-            state.voiceAssistantStatus = 'ready';
-            render();
-            if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
+            if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq, recovery.delayMs || voiceResumeDelayMs);
             return;
           }
           if (err.code !== 'aborted') {
             state.voiceAssistantError = err.message;
-            if (productExperience) {
-              state.voiceAssistantActive = false;
-              voiceConfirm.clear();
-              state.voicePendingConfirmation = null;
-              stopVoiceAssistantActivity('inactive');
-            }
           }
-          state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
+          if (recovery.action === 'deactivate' && productExperience) {
+            state.voiceAssistantActive = false;
+            voiceConfirm.clear();
+            state.voicePendingConfirmation = null;
+            stopVoiceAssistantActivity('inactive');
+            render();
+            return;
+          }
+          const nextSt = state.voiceAssistantMuted ? 'muted' : 'ready';
+          coordinator.setState(nextSt);
+          state.voiceAssistantStatus = nextSt;
           render();
         },
       },
@@ -621,24 +738,47 @@ export function mountApp(root, deps = {}) {
       if (action.actionType === 'start_exam') {
         await handleStartSession();
         if (destroyed || opEpoch !== authEpoch) return;
-        const msg = state.sessionError
-          ? `تعذر بدء الجلسة: ${state.sessionError}`
-          : productExperience ? 'تم بدء جلسة الفحص. سأرشدك خطوة بخطوة.' : 'تم بدء جلسة الفحص بنجاح. ضع الإصبع بثبات على حساس النبض والهدف أمام حساس الحرارة.';
-        speakVoiceAssistant(msg, { resumeAfter: true });
+        if (state.sessionError) {
+          speakVoiceAssistant(`تعذر بدء الجلسة: ${state.sessionError}`, {
+            resumeAfter: true,
+            allowCloud: productExperience,
+            priority: SPEECH_PRIORITY.COMMAND,
+          });
+        } else if (productExperience) {
+          // Let the guided exam controller speak Step 1 directly so exam-start and Step 1 never collide.
+          state.voiceAssistantStatus = 'ready';
+          coordinator.setState('ready');
+          maybeTriggerExamGuidance();
+        } else {
+          speakVoiceAssistant('تم بدء جلسة الفحص بنجاح. ضع الإصبع بثبات على حساس النبض والهدف أمام حساس الحرارة.', {
+            resumeAfter: true,
+            priority: SPEECH_PRIORITY.COMMAND,
+          });
+        }
       } else if (action.actionType === 'finish_exam') {
         await handleEndSession('completed');
         if (destroyed || opEpoch !== authEpoch) return;
         const msg = state.sessionError
           ? `تعذر إنهاء الجلسة: ${state.sessionError}`
-          : 'تم إنهاء جلسة الفحص وحفظها بنجاح.';
-        speakVoiceAssistant(msg, { resumeAfter: true });
+          : 'تم إنهاء جلسة الفحص وحفظ نتائجها.';
+        speakVoiceAssistant(msg, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+          cacheable: !state.sessionError,
+        });
       } else if (action.actionType === 'cancel_exam') {
         await handleEndSession('cancelled');
         if (destroyed || opEpoch !== authEpoch) return;
         const msg = state.sessionError
           ? `تعذر إلغاء الجلسة: ${state.sessionError}`
           : 'تم إلغاء جلسة الفحص الحالية.';
-        speakVoiceAssistant(msg, { resumeAfter: true });
+        speakVoiceAssistant(msg, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+          cacheable: !state.sessionError,
+        });
       }
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
@@ -678,7 +818,12 @@ export function mountApp(root, deps = {}) {
     }
     if (pendingResolution.status === 'cancelled') {
       state.voicePendingConfirmation = null;
-      speakVoiceAssistant('تم التراجع عن الأمر الصوتي.', { resumeAfter: true });
+      speakVoiceAssistant('تم التراجع عن الأمر الصوتي.', {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+        cacheable: true,
+      });
       return;
     }
     state.voicePendingConfirmation = voiceConfirm.getPending(nowMs);
@@ -698,29 +843,51 @@ export function mountApp(root, deps = {}) {
     }
     if (cmd?.type === 'start_exam') {
       if (!dev || !dev.active) {
-        speakVoiceAssistant('لا يوجد جهاز نشط محدد حاليًا لبدء الفحص.', { resumeAfter: true });
+        speakVoiceAssistant('لا يوجد جهاز نشط محدد حاليًا لبدء الفحص.', {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
         return;
       }
       if (activeSession()) {
-        speakVoiceAssistant('توجد جلسة فحص نشطة بالفعل لهذا الجهاز.', { resumeAfter: true });
+        speakVoiceAssistant('توجد جلسة فحص نشطة بالفعل لهذا الجهاز.', {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
         return;
       }
       const req = voiceConfirm.request('start_exam', dev.deviceId, nowMs);
       state.voicePendingConfirmation = req;
       state.voiceAssistantStatus = 'confirming';
-      speakVoiceAssistant(req.prompt, { resumeAfter: true });
+      speakVoiceAssistant(req.prompt, {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+        cacheable: true,
+      });
       return;
     }
     if (cmd?.type === 'finish_exam' || cmd?.type === 'cancel_exam') {
       const act = activeSession();
       if (!act) {
-        speakVoiceAssistant('لا توجد جلسة فحص نشطة حاليًا.', { resumeAfter: true });
+        speakVoiceAssistant('لا توجد جلسة فحص نشطة حاليًا.', {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
         return;
       }
       const req = voiceConfirm.request(cmd.type, act.id, nowMs);
       state.voicePendingConfirmation = req;
       state.voiceAssistantStatus = 'confirming';
-      speakVoiceAssistant(req.prompt, { resumeAfter: true });
+      speakVoiceAssistant(req.prompt, {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+        cacheable: true,
+      });
       return;
     }
 
@@ -768,8 +935,9 @@ export function mountApp(root, deps = {}) {
           else lease?.release();
         });
         try {
+          const ctxSession = voiceContextSession();
           response = await api.sendVoiceConversation({
-            sessionId: activeSession()?.id ?? null,
+            sessionId: ctxSession?.id ?? null,
             message: trimmed,
             externalAiConsent: Boolean(state.voiceExternalAiConsent),
             history: ephemeralVoiceHistory.slice(-6),
@@ -799,8 +967,17 @@ export function mountApp(root, deps = {}) {
         ];
       }
 
+      if (response.examSnapshot && response.examSnapshot.hasAnyAcceptedMeasurement) {
+        state.lastCompletedSnapshot = response.examSnapshot;
+      }
+      const isEmergency = (response.safetyFlags ?? []).includes('emergency_escalation') ||
+        response.providerStatus === 'emergency_override';
       const spokenText = response.spokenReply || response.reply;
-      speakVoiceAssistant(spokenText, { resumeAfter: true, allowCloud: response.provider === 'groq' });
+      speakVoiceAssistant(spokenText, {
+        resumeAfter: true,
+        allowCloud: productExperience && !isEmergency,
+        priority: isEmergency ? SPEECH_PRIORITY.EMERGENCY : SPEECH_PRIORITY.USER_REPLY,
+      });
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
@@ -811,18 +988,39 @@ export function mountApp(root, deps = {}) {
     }
   }
 
-  function handleActivateVoiceAssistant() {
+  function handleActivateVoiceAssistant(skipConsentPrompt = false) {
     if (state.voiceAssistantActive) {
       state.voiceAssistantActive = false;
       state.voiceAssistantMuted = false;
       state.voicePendingConfirmation = null;
+      state.voiceConsentModalOpen = false;
       voiceConfirm.clear();
       stopVoiceAssistantActivity('inactive');
       render();
       return;
     }
-    // Unlock Web Audio in the explicit activation gesture, only when opted in.
-    if (productExperience && state.cloudSpeechConsent && state.capabilities?.cloudSpeechAvailable) cloudSpeech.prepare();
+
+    // In product mode with external AI consent required (Groq), offer a clean one-time consent sheet
+    // on first activation instead of cluttering the main robot screen with checkboxes.
+    const needsConsentSheet =
+      productExperience &&
+      !skipConsentPrompt &&
+      Boolean(state.capabilities?.aiExternalConsentRequired) &&
+      !state.voiceExternalAiConsent &&
+      readSessionFlag('medicare_voice_consent_prompted') !== '1';
+    if (needsConsentSheet) {
+      writeSessionFlag('medicare_voice_consent_prompted', '1');
+      state.voiceConsentModalOpen = true;
+      render();
+      return;
+    }
+
+    state.voiceConsentModalOpen = false;
+    // Unlock Web Audio in the explicit activation gesture for both local worker TTS and optional Groq TTS.
+    if (productExperience) {
+      void localSpeech.prepare();
+      if (state.cloudSpeechConsent && state.capabilities?.cloudSpeechAvailable) void cloudSpeech.prepare();
+    }
     // Stop Text Chat STT/TTS before activating independent Voice Assistant.
     cancelListeningOps(false);
     stopTtsOps();
@@ -830,13 +1028,27 @@ export function mountApp(root, deps = {}) {
     state.voiceAssistantMuted = false;
     state.voiceAssistantError = null;
     state.voiceAssistantStatus = 'ready';
+    coordinator.setState('ready');
     render();
+
+    // Probe local speech worker availability & connect WSS /ws/voice if configured.
+    if (productExperience && state.capabilities?.localSpeechConfigured) {
+      void api.getSpeechStatus().then((st) => {
+        if (!destroyed) state.localSpeechReady = Boolean(st?.localWorkerReady && st?.ttsEngine && st.ttsEngine !== 'disabled');
+      }).catch(() => {});
+    }
 
     // Greet once per detected connection lifecycle; otherwise start listening directly.
     const greeted = maybeGreetConnectedDevice();
     if (!greeted) {
       if (productExperience && !activeSession()) {
-        speakVoiceAssistant('مرحبًا، أنا ميدي كير. تفضل بالسؤال عن صحتك، أو اطلب بدء الفحص.', { resumeAfter: true, allowCloud: true });
+        state.voiceExamStep = 'greeting';
+        speakVoiceAssistant('مرحبًا، أنا ميدي كير. تفضل بالسؤال عن صحتك، أو اطلب بدء الفحص.', {
+          resumeAfter: true,
+          allowCloud: true,
+          priority: SPEECH_PRIORITY.GREETING,
+          cacheable: true,
+        });
         return;
       }
       if (productExperience && activeSession()) maybeTriggerExamGuidance();
@@ -1090,7 +1302,14 @@ export function mountApp(root, deps = {}) {
     state.externalAiConsent = false;
     state.voiceExternalAiConsent = false;
     state.cloudSpeechConsent = false;
+    state.voiceConsentModalOpen = false;
+    state.localSpeechReady = false;
+    state.voiceExamStep = null;
+    state.lastCompletedSnapshot = null;
     cloudSpeech.dispose();
+    localSpeech.dispose();
+    voiceSocket.disconnect();
+    coordinator.reset();
     state.voiceError = null;
     state.isListening = false;
     state.isStoppingListening = false;
@@ -1358,6 +1577,16 @@ export function mountApp(root, deps = {}) {
       if (state.selectedSessionDetails && state.selectedSessionDetails.session.id === updated.id) {
         state.selectedSessionDetails = { ...state.selectedSessionDetails, session: updated };
       }
+      if (outcome === 'completed') {
+        try {
+          const snap = await api.getSessionSnapshot(updated.id);
+          if (!destroyed && opEpoch === authEpoch && snap?.hasAnyAcceptedMeasurement) {
+            state.lastCompletedSnapshot = snap;
+          }
+        } catch {}
+      } else {
+        state.lastCompletedSnapshot = null;
+      }
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
@@ -1613,8 +1842,11 @@ export function mountApp(root, deps = {}) {
     if (productExperience && state.auth) {
       return `<header class="top-header"><div class="product-header-main">
         <div class="product-logo">MediCare<span>AI</span></div>
-        <button class="btn btn-secondary" data-action="logout">تسجيل الخروج</button>
-      </div><p class="product-legal">نموذج جامعي للتوعية والقياسات التجريبية، وليس للتشخيص أو العلاج.</p></header>`;
+        <div class="product-header-right">
+          <span class="product-legal-pill">نموذج جامعي للتوعية والقياسات التجريبية</span>
+          <button type="button" class="btn btn-secondary" data-action="logout">خروج</button>
+        </div>
+      </div></header>`;
     }
     const serverReady = state.health?.status === 'ready';
     const aiAvailable = state.capabilities?.ai ?? false;
@@ -2275,20 +2507,49 @@ export function mountApp(root, deps = {}) {
     `;
   }
 
+  function buildVoiceConsentControlsHtml() {
+    return `
+      <label class="voice-toggle" id="slot-voice-consent-wrap" hidden>
+        <input type="checkbox" id="voice-external-ai-consent-toggle" />
+        <span>السماح بإرسال نص كلامي وملخص القياسات التجريبية (دون بيانات شخصية) إلى مزود الذكاء الاصطناعي (Groq).</span>
+      </label>
+      ${productExperience ? '<label class="voice-toggle" id="slot-cloud-speech-wrap" hidden><input type="checkbox" id="cloud-speech-consent-toggle" /> <span>استخدام صوت نورة العربي من Groq كخيار صوتي (قد تُحتسب تكلفة؛ الصوت المحلي بديل).</span></label>' : ''}
+    `;
+  }
+
   function buildVoiceAssistantShellHtml() {
+    if (productExperience) {
+      return `
+        <section class="card" id="voice-assistant-card" aria-labelledby="voice-assistant-heading">
+          ${robotStage()}
+          <div class="card-header" id="slot-voice-assistant-header"></div>
+          <div class="product-controls-dock">
+            <div class="voice-controls-row" id="slot-voice-assistant-controls"></div>
+            <div class="product-exam-links" id="product-exam-links"></div>
+          </div>
+          <div id="slot-voice-assistant-alerts"></div>
+          <div class="chat-thread" id="slot-voice-assistant-thread" aria-live="polite" aria-label="سجل المساعد الصوتي"></div>
+        </section>
+        <div class="product-consent-sheet" id="product-consent-sheet" hidden role="dialog" aria-modal="true" aria-labelledby="consent-sheet-title">
+          <div class="product-consent-dialog">
+            <h3 id="consent-sheet-title">إعدادات الخصوصية والصوت</h3>
+            <p>المحادثة الصوتية هنا مؤقتة ولا تُحفظ في قاعدة البيانات. يمكنك تفعيل الذكاء الاصطناعي أو تعديل هذه الخيارات لاحقًا من الإعدادات.</p>
+            <div class="chat-form-actions">
+              <button type="button" class="btn btn-primary" data-action="accept-voice-consent">موافق ومتابعة بالصوت</button>
+              <button type="button" class="btn btn-secondary" data-action="dismiss-voice-consent">المتابعة محليًا فقط</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
     return `
       <section class="card" id="voice-assistant-card" aria-labelledby="voice-assistant-heading">
-        ${productExperience ? robotStage() : ''}
         <div class="card-header" id="slot-voice-assistant-header"></div>
         <div class="voice-controls-row" id="slot-voice-assistant-controls"></div>
-        <label class="voice-toggle" id="slot-voice-consent-wrap" hidden>
-          <input type="checkbox" id="voice-external-ai-consent-toggle" />
-          <span>أوافق على إرسال نص كلامي وسياق القياسات التجريبية إلى مزود الذكاء الاصطناعي الخارجي (Groq). لا أذكر معلومات تعريفية أو صحية شخصية.</span>
-        </label>
-        ${productExperience ? '<label class="voice-toggle" id="slot-cloud-speech-wrap" hidden><input type="checkbox" id="cloud-speech-consent-toggle" /> <span>استخدام صوت نورة العربي من Groq (يُرسل نص الرد والتعليمات العامة للنطق وقد تُحتسب تكلفة؛ صوت المتصفح بديل).</span></label>' : ''}
-        ${productExperience ? '<div id="product-guided-progress" class="product-guided-progress" hidden></div><div class="product-exam-links" id="product-exam-links"></div><p class="product-disclosure">الحوار هنا مؤقت ولا يُحفظ في قاعدة بيانات التطبيق. قد يعالج المتصفح الكلام عبر خدماته الصوتية؛ وعند الموافقة يُرسل النص وسياق قصير إلى مزود الذكاء الاصطناعي.</p>' : `<p class="muted-text">
+        ${buildVoiceConsentControlsHtml()}
+        <p class="muted-text">
           مساعد صوتي مستقل عن الدردشة النصية بسجل منفصل • يستخدم ميكروفون وسماعة الجهاز عبر المتصفح ولا يرفع الصوت الخام إلى Groq • إرشادات الفحص الحتمية محلية بالكامل.
-        </p>`}
+        </p>
         <div id="slot-voice-assistant-alerts"></div>
         <div class="chat-thread" id="slot-voice-assistant-thread" aria-live="polite" aria-label="سجل المساعد الصوتي"></div>
       </section>
@@ -2771,12 +3032,33 @@ export function mountApp(root, deps = {}) {
     const active = activeSession();
     const results = [];
     const progress = examGuidance.progress?.();
-    if (active && progress?.sessionId === active.id) {
-      for (const [field, label, unit] of [['temperatureC','حرارة السطح','°C'],['heartRateBpm','النبض','/د'],['spo2Percent','الأكسجين','%']]) {
-        if (Number.isFinite(progress.results[field]))
-          results.push(`<div>${label}<strong>${escapeHtml(String(progress.results[field]))} ${unit}</strong></div>`);
+    const serverSnap =
+      (active && state.selectedSessionDetails?.session?.id === active.id ? state.selectedSessionDetails.snapshot : null) ??
+      (!active && state.lastCompletedSnapshot?.deviceId === device?.deviceId ? state.lastCompletedSnapshot : null);
+
+    const resolvedMetrics = {
+      temperatureC:
+        serverSnap?.surfaceTemperatureC?.value ??
+        (active && progress?.sessionId === active.id ? progress.results.temperatureC : null),
+      heartRateBpm:
+        serverSnap?.heartRateBpm?.value ??
+        (active && progress?.sessionId === active.id ? progress.results.heartRateBpm : null),
+      spo2Percent:
+        serverSnap?.spo2Percent?.value ??
+        (active && progress?.sessionId === active.id ? progress.results.spo2Percent : null),
+    };
+
+    for (const [field, label, unit, decimals] of [
+      ['temperatureC', 'حرارة السطح', '°C', 1],
+      ['heartRateBpm', 'النبض', 'نبضة/د', 0],
+      ['spo2Percent', 'الأكسجين', '%', 0],
+    ]) {
+      const val = resolvedMetrics[field];
+      if (val !== null && val !== undefined && Number.isFinite(Number(val))) {
+        results.push(`<div>${label}<strong>${escapeHtml(formatMetricValue(Number(val), unit, decimals))}</strong></div>`);
       }
     }
+
     const guidance = root.querySelector('#product-guided-progress');
     if (guidance) {
       const current = active && progress?.sessionId === active.id;
@@ -2790,20 +3072,37 @@ export function mountApp(root, deps = {}) {
     const result = root.querySelector('#product-result');
     if (result) {
       result.hidden = results.length === 0;
-      setHtmlIfChanged(result, results.join('') + '<small>قياسات تجريبية</small>');
+      const resultFoot = active ? 'قياسات تجريبية' : 'نتيجة آخر فحص تجريبي';
+      setHtmlIfChanged(result, results.join('') + `<small>${resultFoot}</small>`);
     }
+    const activeExamStepKey =
+      state.voiceExamStep === 'greeting'
+        ? 'greeting'
+        : active && progress?.sessionId === active.id
+          ? ['presence', 'temperature', 'pulse', 'complete'][Math.min(3, progress.step)]
+          : results.length > 0
+            ? 'complete'
+            : null;
     avatarScene?.setState(state.voiceAssistantStatus, results.length > 0);
-    avatarScene?.setSpeechLevelSource(() => cloudSpeech.level() ?? voice.getSpeechLevel?.() ?? 0);
+    avatarScene?.setExamStep?.(activeExamStepKey);
+    avatarScene?.setSpeechLevelSource(() => localSpeech.level() ?? cloudSpeech.level() ?? voice.getSpeechLevel?.() ?? 0);
     avatarScene?.setVisible(visible);
     setHtmlIfChanged(root.querySelector('#product-device-state'), `<span class="product-status ${online?'on':''}"><i></i>${online?'الجهاز متصل':'الجهاز غير متصل'}</span>`);
-    const statuses = {inactive:'جاهز للتفعيل',ready:'جاهز',listening:'أستمع إليك',processing:'أفكر',speaking:'أتحدث إليك',confirming:'بانتظار التأكيد',muted:'مكتوم'};
+    const statuses = {inactive:'جاهز للتفعيل',ready:'جاهز',listening:'أستمع إليك',user_speaking:'أستمع إليك',transcribing:'جارٍ الفهم',processing:'أفكر',thinking:'أفكر',speaking:'أتحدث إليك',confirming:'بانتظار التأكيد',muted:'مكتوم'};
     setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="product-status"><i></i>${statuses[state.voiceAssistantStatus] ?? 'جاهز'}</span>`);
     const caption = root.querySelector('#product-spoken-caption');
-    const message = state.voiceCaption || (online ? 'مرحبًا، أنا مساعدك الصحي. فعّل الصوت للتحدث معي.' : 'مرحبًا، أنا مساعدك الصحي. وصّل جهاز الفحص للبدء.');
-    if (caption && caption.textContent !== message) caption.textContent = message;
+    const captionToggle = root.querySelector('#product-caption-toggle');
+    if (captionToggle) captionToggle.setAttribute('aria-pressed', String(state.showVoiceCaptions));
+    if (caption) {
+      caption.hidden = !state.showVoiceCaptions;
+      const message = state.voiceCaption || (online ? 'مرحبًا، أنا مساعدك الصحي. اضغط تفعيل الصوت للتحدث معي.' : 'مرحبًا، أنا مساعدك الصحي. وصّل جهاز الفحص للبدء.');
+      if (caption.textContent !== message) caption.textContent = message;
+    }
+    const consentSheet = root.querySelector('#product-consent-sheet');
+    if (consentSheet) consentSheet.hidden = !state.voiceConsentModalOpen;
     setHtmlIfChanged(root.querySelector('#product-exam-links'), active
-      ? '<button class="btn btn-secondary" data-action="mobile-tab" data-tab="exam">عرض الفحص</button>'
-      : `<button class="btn btn-primary" data-action="start-session" ${!online || state.busyAction !== null?'disabled':''}>بدء جلسة فحص</button>`);
+      ? '<button type="button" class="btn btn-secondary" data-action="mobile-tab" data-tab="exam">عرض الفحص</button>'
+      : `<button type="button" class="btn btn-primary" data-action="start-session" ${!online || state.busyAction !== null?'disabled':''}>بدء فحص</button>`);
   }
 
   function ensureShell(targetMode) {
@@ -2830,7 +3129,7 @@ export function mountApp(root, deps = {}) {
             <div class="panel-slot" id="panel-slot-chat">${buildChatShellHtml()}</div>
           </div>
           <div class="col-secondary">
-            <div class="panel-slot" id="panel-slot-devices">${productExperience ? '<div class="card product-settings-intro"><h2>الإعدادات</h2><a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a></div>' : ''}${buildDevicesShellHtml(canManage)}</div>
+            <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro"><h2>الإعدادات والخصوصية</h2><div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}<p class="muted-text">المحادثات الصوتية مع الروبوت مؤقتة ولا تُحفظ في قاعدة البيانات.</p></div><a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a></div>` : ''}${buildDevicesShellHtml(canManage)}</div>
             <div class="panel-slot" id="panel-slot-history"><div id="slot-history"></div></div>
           </div>
         </main>
@@ -2919,6 +3218,20 @@ export function mountApp(root, deps = {}) {
       }
       case 'voice-toggle-active':
         handleActivateVoiceAssistant();
+        break;
+      case 'accept-voice-consent':
+        state.voiceExternalAiConsent = true;
+        if (state.capabilities?.cloudSpeechAvailable) state.cloudSpeechConsent = true;
+        state.voiceConsentModalOpen = false;
+        handleActivateVoiceAssistant(true);
+        break;
+      case 'dismiss-voice-consent':
+        state.voiceConsentModalOpen = false;
+        handleActivateVoiceAssistant(true);
+        break;
+      case 'toggle-captions':
+        state.showVoiceCaptions = !state.showVoiceCaptions;
+        updateProductRobot();
         break;
       case 'voice-mic-toggle':
         if (state.voiceAssistantStatus === 'listening') {
@@ -3151,6 +3464,8 @@ export function mountApp(root, deps = {}) {
       stopVoiceAssistantActivity('inactive');
       voice.dispose();
       cloudSpeech.dispose();
+      localSpeech.dispose();
+      voiceSocket.disconnect();
       void realtime.stop();
       root.removeEventListener('click', handleClick);
       root.removeEventListener('submit', handleSubmit);

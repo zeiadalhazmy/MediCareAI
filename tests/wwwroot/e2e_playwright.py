@@ -850,9 +850,18 @@ def main() -> int:
         assert voice_response.value.json()["persisted"] is False
         assert voice_response.value.json()["provider"] == "policy"
         view.locator("#voice-activate-btn").click()
+        # P13-08C: Verify clean zero-scroll Robot layout on desktop (1280x860) and optional caption toggle
+        desktop_overflow = view.evaluate("() => document.documentElement.scrollHeight - document.documentElement.clientHeight")
+        assert desktop_overflow <= 12, f"Expected zero-scroll desktop Robot layout, got overflow={desktop_overflow}px"
+        view.locator("#product-caption-toggle").click()
+        assert view.locator("#product-spoken-caption").is_hidden()
+        view.locator("#product-caption-toggle").click()
+        assert view.locator("#product-spoken-caption").is_visible()
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-robot-product-desktop.png"))
         view.set_viewport_size({"width": 390, "height": 844})
+        mobile_overflow = view.evaluate("() => document.documentElement.scrollHeight - document.documentElement.clientHeight")
+        assert mobile_overflow <= 12, f"Expected zero-scroll mobile Robot layout, got overflow={mobile_overflow}px"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-robot-product-mobile.png"))
         product.close()

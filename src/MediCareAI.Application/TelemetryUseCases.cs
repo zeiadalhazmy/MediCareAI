@@ -16,9 +16,10 @@ public sealed record IngestReadingOutcome(
     Dictionary<string, string[]>? ValidationErrors = null,
     bool IsDuplicate = false);
 
-public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOnlineWindow = null)
+public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOnlineWindow = null, TimeSpan? staleReadingThreshold = null)
 {
     private readonly TimeSpan _deviceOnlineWindow = deviceOnlineWindow ?? DeviceConnectionRule.DefaultOnlineWindow;
+    private readonly TimeSpan _staleReadingThreshold = staleReadingThreshold ?? TimeSpan.FromSeconds(300);
 
     public TimeSpan DeviceOnlineWindow => _deviceOnlineWindow;
     public RegisterDeviceOutcome RegisterDevice(string? deviceId)
@@ -103,7 +104,16 @@ public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOn
 
     public IReadOnlyList<ExamSession> ListSessions(string? deviceId) => store.Sessions(deviceId);
 
-    public ExamDetails? GetSessionDetails(Guid sessionId) => store.SessionDetails(sessionId);
+    public ExamDetails? GetSessionDetails(Guid sessionId)
+    {
+        var details = store.SessionDetails(sessionId);
+        if (details is null) return null;
+        var snapshot = ExamResultSnapshotEvaluator.Build(details, DateTimeOffset.UtcNow, _staleReadingThreshold);
+        return details with { Snapshot = snapshot };
+    }
+
+    public ExamResultSnapshot? GetSessionSnapshot(Guid sessionId) =>
+        GetSessionDetails(sessionId)?.Snapshot;
 
     private static byte[] KeyHash(string key) => SHA256.HashData(Encoding.UTF8.GetBytes(key));
 }

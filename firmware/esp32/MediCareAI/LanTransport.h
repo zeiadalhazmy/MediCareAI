@@ -45,7 +45,7 @@ inline Indicators::NetworkState networkState() {
 inline bool examActive() { return examActiveState.load(); }
 inline uint32_t completedExamCount() { return completedExamSeq.load(); }
 constexpr uint32_t HeartbeatMs = 5000;
-constexpr uint32_t PublishMs = 2000;
+constexpr uint32_t PublishMs = 1000;
 constexpr uint32_t MqttIdleMs = 8000;
 constexpr uint32_t FreshSampleMs = 3000;
 constexpr uint32_t PendingMaxMs = 8000; // bounded live retry, not a historical backlog

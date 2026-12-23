@@ -72,13 +72,18 @@ public sealed class FakeAiProvider : IAiProvider
         }
         else
         {
+            var snapshot = context.Snapshot;
             var measurements = new List<string>();
-            if (latest.TemperatureC is not null)
-                measurements.Add($"حرارة السطح {latest.TemperatureC.Value.ToString("0.0", CultureInfo.InvariantCulture)}°C");
-            if (latest.HeartRateBpm is not null)
-                measurements.Add($"معدل النبض {latest.HeartRateBpm.Value} نبضة/دقيقة");
-            if (latest.Spo2Percent is not null)
-                measurements.Add($"تقدير تشبع الأكسجين {latest.Spo2Percent.Value.ToString("0.#", CultureInfo.InvariantCulture)}%");
+            var tempVal = latest.TemperatureC ?? snapshot?.SurfaceTemperatureC?.Value;
+            var hrVal = latest.HeartRateBpm ?? (snapshot?.HeartRateBpm is not null ? (int)snapshot.HeartRateBpm.Value : (int?)null);
+            var spo2Val = latest.Spo2Percent ?? snapshot?.Spo2Percent?.Value;
+
+            if (tempVal is not null)
+                measurements.Add($"حرارة السطح {tempVal.Value.ToString("0.0", CultureInfo.InvariantCulture)}°C");
+            if (hrVal is not null)
+                measurements.Add($"معدل النبض {hrVal.Value} نبضة/دقيقة");
+            if (spo2Val is not null)
+                measurements.Add($"تقدير تشبع الأكسجين {spo2Val.Value.ToString("0.#", CultureInfo.InvariantCulture)}%");
             if (latest.ObjectDetected is not null)
                 measurements.Add(latest.ObjectDetected.Value ? "اكتشاف جسم: نعم" : "اكتشاف جسم: لا");
 
@@ -86,9 +91,12 @@ public sealed class FakeAiProvider : IAiProvider
             sb.Append(string.Join("، ", measurements));
             sb.Append(". ");
 
-            if (summary.MissingFields.Count > 0)
+            var effectiveMissing = snapshot is not null && snapshot.HasAnyAcceptedMeasurement
+                ? snapshot.MissingFields
+                : summary.MissingFields;
+            if (effectiveMissing.Count > 0)
             {
-                var missingAr = summary.MissingFields.Select(FieldNameAr);
+                var missingAr = effectiveMissing.Select(FieldNameAr);
                 sb.Append($"القياسات غير المتاحة (ناقصة): {string.Join("، ", missingAr)} — لا يُفترض أنها ضمن النطاق الطبيعي في غياب القياس. ");
             }
 

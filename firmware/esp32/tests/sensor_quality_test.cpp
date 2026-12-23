@@ -56,5 +56,18 @@ int main() {
   assert(!pulse.estimate(11801, bpm, spo2));
   pulse.clear();
   assert(!pulse.estimate(12000, bpm, spo2));
-  std::cout << "PASS sensor stability, debounce, invalidation, expiry and rollover\n";
+  // Preliminary MAX30100 warm-up beats with valid bpm and spo2==0 preserve bpm_
+  // without emitting until 3 consistent valid SpO2 samples arrive.
+  pulse.onBeat(13000, 74, 0);
+  pulse.onBeat(13800, 75, 0);
+  assert(!pulse.estimate(13900, bpm, spo2));
+  pulse.onBeat(14600, 74, 97);
+  assert(!pulse.estimate(14700, bpm, spo2));
+  pulse.onBeat(15400, 75, 98);
+  assert(!pulse.estimate(15500, bpm, spo2));
+  pulse.onBeat(16200, 74, 97);
+  assert(pulse.estimate(16300, bpm, spo2) && bpm == 74 && spo2 == 97);
+  // Stale gap still expires the window cleanly.
+  assert(!pulse.estimate(19500, bpm, spo2));
+  std::cout << "PASS sensor stability, debounce, invalidation, expiry, warm-up and rollover\n";
 }

@@ -18,7 +18,12 @@ var adminHash = KeyHash(adminKey);
 
 var security = NetworkSecurityConfig.Load(key => builder.Configuration[key]);
 var signalRRegistry = new SignalRSessionRegistry();
-var auth = AppAuthService.Load(builder.Configuration, adminHash, security, signalRRegistry.InvalidateSession);
+var voiceSocketRegistry = new VoiceSocketRegistry();
+var auth = AppAuthService.Load(builder.Configuration, adminHash, security, hash =>
+{
+    signalRRegistry.InvalidateSession(hash);
+    voiceSocketRegistry.InvalidateSession(hash);
+});
 var dbPath = builder.Configuration["MEDICARE_DB_PATH"] ?? Path.Combine(builder.Environment.ContentRootPath, "data", "medicare.db");
 
 builder.WebHost.ConfigureKestrel(o =>
@@ -77,18 +82,21 @@ var speechProvider = builder.Configuration.GetValue<bool>("MEDICARE_GROQ_SPEECH_
     !string.IsNullOrWhiteSpace(speechKey)
     ? new GroqSpeechProvider(speechKey, builder.Configuration["MEDICARE_GROQ_SPEECH_ENDPOINT"])
     : null;
+var speechWorker = new SpeechWorkerClient(builder.Configuration["MEDICARE_SPEECH_WORKER_URL"]);
 var defaultAiTimeoutSeconds = aiProvider is GroqAiProvider ? 20 : 10;
 var aiTimeoutSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_AI_TIMEOUT_SECONDS") ?? defaultAiTimeoutSeconds, 1, 60);
 var staleReadingSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_READING_STALE_SECONDS") ?? 300, 1, 86400);
 
 builder.Services.AddSingleton(security);
 builder.Services.AddSingleton(signalRRegistry);
+builder.Services.AddSingleton(voiceSocketRegistry);
 builder.Services.AddSingleton(auth);
 builder.Services.AddSingleton(realtime);
 builder.Services.AddSingleton<IRealtimeEventBus>(realtime);
 builder.Services.AddSingleton(store);
 builder.Services.AddSingleton(aiProvider);
-builder.Services.AddSingleton(new TelemetryUseCases(store, deviceOnlineWindow));
+builder.Services.AddSingleton<ISpeechWorkerClient>(speechWorker);
+builder.Services.AddSingleton(new TelemetryUseCases(store, deviceOnlineWindow, TimeSpan.FromSeconds(staleReadingSeconds)));
 builder.Services.AddSingleton(new AssistantUseCases(
     store,
     aiProvider,
@@ -104,7 +112,12 @@ if (security.MqttEnabled)
 }
 
 var app = builder.Build();
-app.Lifetime.ApplicationStopping.Register(() => { (aiProvider as IDisposable)?.Dispose(); speechProvider?.Dispose(); });
+app.Lifetime.ApplicationStopping.Register(() =>
+{
+    (aiProvider as IDisposable)?.Dispose();
+    speechProvider?.Dispose();
+    speechWorker.Dispose();
+});
 app.Use(async (context, next) =>
 {
     if (!security.IsIpAllowed(context.Connection.RemoteIpAddress))
@@ -135,6 +148,10 @@ if (Directory.Exists(webRoot))
     app.UseStaticFiles(new StaticFileOptions { FileProvider = fileProvider });
 }
 
+app.UseWebSockets(new WebSocketOptions
+{
+    KeepAliveInterval = TimeSpan.FromSeconds(20)
+});
 app.UseRouting();
 
 app.Use(async (context, next) =>
@@ -164,6 +181,16 @@ app.Use(async (context, next) =>
 });
 
 app.MapHub<SimulationHub>("/hubs/simulation").WithMetadata(new RequireRoleMetadata(AppRole.User));
+app.Map("/ws/voice", async (
+    HttpContext context,
+    VoiceSocketRegistry registry,
+    AppAuthService authSvc,
+    AssistantUseCases assistant,
+    ISpeechWorkerClient worker,
+    ILogger<VoiceSocketRegistry> logger) =>
+{
+    await VoiceWebSocketEndpoint.HandleAsync(context, registry, authSvc, assistant, worker, speechProvider, logger);
+}).WithMetadata(new RequireRoleMetadata(AppRole.User));
 
 app.MapGet("/health", () => Results.Ok(new
 {
@@ -200,8 +227,10 @@ api.MapGet("/capabilities", () => Results.Ok(new
     aiModel = aiProvider.Model,
     aiExternalConsentRequired = aiProvider.RequiresExternalConsent,
     assistantChannels = new[] { AssistantPolicy.TextChannel, AssistantPolicy.VoiceChannel },
-    voice = false,
-    voiceMode = "browser-client-optional",
+    voice = speechWorker.IsConfigured,
+    voiceMode = speechWorker.IsConfigured ? "local-speech-worker-wss" : "browser-client-optional",
+    voiceWebSocket = true,
+    localSpeechConfigured = speechWorker.IsConfigured,
     cloudSpeechAvailable = speechProvider is not null,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
 }));
@@ -333,6 +362,12 @@ operatorGroup.MapGet("/simulation/sessions/{id:guid}", (Guid id, TelemetryUseCas
     return result is null ? Results.NotFound() : Results.Ok(result);
 });
 
+operatorGroup.MapGet("/simulation/sessions/{id:guid}/snapshot", (Guid id, TelemetryUseCases telemetry) =>
+{
+    var snapshot = telemetry.GetSessionSnapshot(id);
+    return snapshot is null ? Results.NotFound() : Results.Ok(snapshot);
+});
+
 operatorGroup.MapGet("/simulation/sessions", (string? deviceId, TelemetryUseCases telemetry) =>
     Results.Ok(telemetry.ListSessions(deviceId)));
 
@@ -362,12 +397,42 @@ operatorGroup.MapPost("/assistant/voice", async (
     return MapAssistantOutcome(outcome, logger);
 });
 
-operatorGroup.MapPost("/assistant/speech", async (SpeechRequest input, CancellationToken cancellationToken) =>
+operatorGroup.MapPost("/assistant/speech", async (
+    SpeechRequest input,
+    ILogger<GroqSpeechProvider> logger,
+    CancellationToken cancellationToken) =>
 {
     if (!input.ExternalSpeechConsent) return Results.StatusCode(428);
     if (speechProvider is null) return Results.StatusCode(503);
-    var (status, bytes) = await speechProvider.SynthesizeAsync(input.Text ?? "", cancellationToken);
+    var (status, bytes, diag) = await speechProvider.SynthesizeWithDiagnosticsAsync(input.Text ?? "", cancellationToken);
+    if (bytes is null)
+        logger.LogWarning("Groq speech synthesis returned HTTP {Status} (diag={Diag}).", status, diag ?? "none");
     return bytes is not null ? Results.File(bytes, "audio/wav") : Results.StatusCode(status);
+});
+
+operatorGroup.MapPost("/assistant/local-speech", async (
+    LocalSpeechRequest input,
+    ISpeechWorkerClient worker,
+    CancellationToken cancellationToken) =>
+{
+    if (!worker.IsConfigured) return Results.StatusCode(503);
+    var res = await worker.SynthesizeAsync(input.Text ?? "", input.Language ?? "ar", cancellationToken);
+    return res.WavBytes is not null ? Results.File(res.WavBytes, "audio/wav") : Results.StatusCode(res.StatusCode);
+});
+
+operatorGroup.MapGet("/assistant/speech-status", async (ISpeechWorkerClient worker, CancellationToken cancellationToken) =>
+{
+    var health = await worker.GetHealthAsync(cancellationToken);
+    return Results.Ok(new
+    {
+        localWorkerConfigured = worker.IsConfigured,
+        localWorkerReady = health.Available,
+        sttEngine = health.SttEngine,
+        ttsEngine = health.TtsEngine,
+        vadEngine = health.VadEngine,
+        device = health.Device,
+        cloudSpeechAvailable = speechProvider is not null
+    });
 });
 
 operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, string? channel, AssistantUseCases assistant) =>
@@ -460,3 +525,4 @@ static string? Header(HttpContext context, string name) =>
     context.Request.Headers.TryGetValue(name, out var value) && value.Count == 1 && value[0] is { Length: > 0 and <= 256 } key ? key : null;
 
 internal sealed record SpeechRequest(string? Text, bool ExternalSpeechConsent = false);
+internal sealed record LocalSpeechRequest(string? Text, string? Language = "ar");

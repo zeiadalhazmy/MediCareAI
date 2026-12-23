@@ -81,9 +81,32 @@ public sealed record ExamSession(
     DateTimeOffset? EndedAtUtc,
     string Source = "simulation");
 
+public sealed record CapturedMetric(
+    decimal Value,
+    Guid ReadingId,
+    DateTimeOffset CapturedAtUtc,
+    string Provenance);
+
+public sealed record ExamResultSnapshot(
+    Guid SessionId,
+    string DeviceId,
+    string SessionStatus,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? EndedAtUtc,
+    int TotalReadings,
+    CapturedMetric? SurfaceTemperatureC,
+    CapturedMetric? HeartRateBpm,
+    CapturedMetric? Spo2Percent,
+    bool? LatestObjectDetected,
+    DateTimeOffset? LatestReadingAtUtc,
+    bool IsLiveCurrent,
+    bool HasAnyAcceptedMeasurement,
+    IReadOnlyList<string> MissingFields);
+
 public sealed record ExamDetails(
     ExamSession Session,
-    IReadOnlyList<Reading> Readings);
+    IReadOnlyList<Reading> Readings,
+    ExamResultSnapshot? Snapshot = null);
 
 public sealed record AssistantMessageRecord(
     Guid Id,

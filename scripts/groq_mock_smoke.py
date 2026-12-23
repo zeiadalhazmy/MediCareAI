@@ -467,6 +467,29 @@ def main() -> int:
             assert http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages", headers=admin_hdr) == text_before
             assert http_req(base, "GET", f"/api/v1/assistant/sessions/{sa['id']}/messages?channel=voice", headers=admin_hdr) == voice_before
 
+            # P13-08C regression: completed exam with trailing finger-removed null frame still delivers
+            # server-authoritative accepted measurements in Groq voice prompt context & response snapshot.
+            dev_fin = http_req(base, "POST", "/api/v1/devices", {"deviceId": "groq-snap-dev"}, admin_hdr, 201)
+            sf = http_req(base, "POST", "/api/v1/simulation/sessions", {"deviceId": "groq-snap-dev"}, admin_hdr, 201)
+            dev_fin_hdr = {"X-Device-Key": dev_fin["deviceKey"]}
+            http_req(base, "POST", "/api/v1/simulation/readings", {"deviceId": "groq-snap-dev", "sessionId": sf["id"], "temperatureC": 36.64, "objectDetected": True}, dev_fin_hdr, 200)
+            http_req(base, "POST", "/api/v1/simulation/readings", {"deviceId": "groq-snap-dev", "sessionId": sf["id"], "heartRateBpm": 74, "spo2Percent": 99, "objectDetected": False}, dev_fin_hdr, 200)
+            http_req(base, "POST", "/api/v1/simulation/readings", {"deviceId": "groq-snap-dev", "sessionId": sf["id"], "objectDetected": False}, dev_fin_hdr, 200)
+            http_req(base, "POST", f"/api/v1/simulation/sessions/{sf['id']}/finish", {}, admin_hdr, 200)
+            fin_voice = http_req(base, "POST", voice_path,
+                                 {"message": "ما هي نتائجي؟", "sessionId": sf["id"], "externalAiConsent": True}, admin_hdr, 200)
+            assert fin_voice["examSnapshot"]["hasAnyAcceptedMeasurement"] is True
+            assert fin_voice["examSnapshot"]["surfaceTemperatureC"]["value"] == 36.6
+            assert fin_voice["examSnapshot"]["heartRateBpm"]["value"] == 74
+            assert fin_voice["examSnapshot"]["spo2Percent"]["value"] == 99
+            sent_payload = mock_state.calls[-1]["payload"]
+            assert sent_payload["max_completion_tokens"] <= 360
+            sys_blob = "\n".join(m["content"] for m in sent_payload["messages"] if m["role"] == "system")
+            assert "acceptedSurfaceTemperatureC: 36.6" in sys_blob
+            assert "acceptedHeartRateBpm: 74" in sys_blob
+            assert "acceptedSpo2Percent: 99" in sys_blob
+            assert "NEVER repeat, echo, or paraphrase" in sys_blob
+
             # Optional external TTS: no calls without auth/consent, fixed model and voice.
             speech_path = "/api/v1/assistant/speech"
             count = len(mock_state.calls)

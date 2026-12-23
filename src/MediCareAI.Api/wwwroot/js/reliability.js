@@ -32,6 +32,8 @@ export function assessReading(
   }
 
   const noObject = reading.objectDetected === false;
+  // HW-511 binary IR presence gates non-contact MLX90614 surface temperature ONLY.
+  // MAX30100 finger pulse oximeter is physically independent and validated on its own bounds.
   if (
     reading.temperatureC !== null &&
     reading.temperatureC !== undefined &&
@@ -42,14 +44,14 @@ export function assessReading(
   if (
     reading.heartRateBpm !== null &&
     reading.heartRateBpm !== undefined &&
-    (noObject || reading.heartRateBpm < 30 || reading.heartRateBpm > 220)
+    (reading.heartRateBpm < 30 || reading.heartRateBpm > 220)
   ) {
     unreliableFields.push('heartRateBpm');
   }
   if (
     reading.spo2Percent !== null &&
     reading.spo2Percent !== undefined &&
-    (noObject || reading.spo2Percent < 50)
+    (reading.spo2Percent < 50 || reading.spo2Percent > 100)
   ) {
     unreliableFields.push('spo2Percent');
   }

@@ -117,6 +117,19 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
     },
     getSessionDetails: (sessionId) =>
       request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}`),
+    getSessionSnapshot: (sessionId) =>
+      request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}/snapshot`),
+    getSpeechStatus: () =>
+      request('/api/v1/assistant/speech-status'),
+    synthesizeLocalSpeech: async (text, language = 'ar', signal) => {
+      const response = await fetchImpl(`${baseUrl}/api/v1/assistant/local-speech`, {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, language }),
+      });
+      if (!response.ok) throw new ApiError(response.status, 'تعذر تشغيل الصوت المحلي.');
+      return response.arrayBuffer();
+    },
     startSession: (deviceId) =>
       request('/api/v1/simulation/sessions', {
         method: 'POST',

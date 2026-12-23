@@ -89,6 +89,9 @@ public sealed class AssistantUseCases(
             ? new SessionContextSummary("none", 0, null, null, "unavailable", false,
                 ["temperatureC", "heartRateBpm", "spo2Percent", "objectDetected"], [])
             : SessionContextEvaluator.Evaluate(details, nowUtc, staleThreshold);
+        var snapshot = details is null
+            ? null
+            : ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
         var assessment = AssistantPolicy.Assess(message);
         var language = AssistantPolicy.DetectLanguage(message);
 
@@ -129,7 +132,8 @@ public sealed class AssistantUseCases(
                     safetyFlags,
                     persisted,
                     SpokenReply: emergencySpoken,
-                    Channel: channel));
+                    Channel: channel,
+                    ExamSnapshot: snapshot));
         }
 
         var currentTurns = transient ? 0 : store.CountAssistantUserTurns(sessionId!.Value, channel);
@@ -163,7 +167,8 @@ public sealed class AssistantUseCases(
             recentHistory,
             message,
             assessment.SafetyFlags,
-            channel);
+            channel,
+            snapshot);
 
         if (transient && (!TryReserveVoiceRequest() || !voiceConcurrency.Wait(0)))
             return new AssistantChatOutcome(AssistantChatStatus.LimitReached, ErrorMessage: "المساعد مشغول مؤقتًا. حاول بعد قليل.");
@@ -258,7 +263,8 @@ public sealed class AssistantUseCases(
                 providerResult.Model,
                 providerResult.Usage,
                 spokenReply,
-                channel));
+                channel,
+                snapshot));
     }
 
     private static AssistantChatOutcome MapProviderException(AiProviderException ex, string providerName) => ex.Kind switch
