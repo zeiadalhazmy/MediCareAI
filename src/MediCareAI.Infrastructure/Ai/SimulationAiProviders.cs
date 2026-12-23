@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Text;
 using MediCareAI.Application;
+using MediCareAI.Domain;
 
 namespace MediCareAI.Infrastructure.Ai;
 
@@ -23,8 +24,8 @@ public sealed class FakeAiProvider : IAiProvider
         if (flags.Contains("off_topic_redirect"))
         {
             var redirect = string.Equals(language, "en", StringComparison.OrdinalIgnoreCase)
-                ? "I focus on educational health guidance, experimental sensor measurements, and MediCareAI examination support. Feel free to ask about your session readings or general health education."
-                : "أختص بالتوعية الصحية وإرشادات الفحص وشرح القراءات التجريبية في MediCareAI فقط. يسعدني مساعدتك في أي سؤال صحي عام أو حول قراءات الجلسة الحالية.";
+                ? $"I am {ProductIdentity.PublicNameEn} ({ProductIdentity.InternalName}), focused on educational health guidance, experimental sensor measurements, and examination support. Feel free to ask about your session readings or general health education."
+                : $"أنا {ProductIdentity.PublicNameAr}، وأختص بالتوعية الصحية وإرشادات الفحص وشرح القراءات التجريبية فقط. يسعدني مساعدتك في أي سؤال صحي عام أو حول قراءات الجلسة الحالية.";
             return Task.FromResult(new AiProviderResult(
                 redirect,
                 Name,

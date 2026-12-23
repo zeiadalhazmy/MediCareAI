@@ -1,3 +1,5 @@
+import { PRODUCT_IDENTITY } from './identity.js';
+
 const icons = {
   home: '<path d="m3 10 9-7 9 7v10H3z"/><path d="M9 20v-7h6v7"/>',
   chat: '<path d="M20 11a8 8 0 0 1-8 8H5l-3 2 1-6a8 8 0 1 1 17-4Z"/><path d="M7 10h10M7 14h6"/>',
@@ -31,8 +33,9 @@ export function productHome() {
   return `<section class="product-home">
     <div class="product-home-hero">
       <div>
+        <span class="product-home-slogan">${PRODUCT_IDENTITY.publicNameAr} • ${PRODUCT_IDENTITY.sloganAr}</span>
         <h2>كيف يمكنني مساعدتك اليوم؟</h2>
-        <p>تحدث مباشرة مع الروبوت الصحي أو اختر الخدمة المطلوبة.</p>
+        <p>تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو اختر الخدمة المطلوبة.</p>
         <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">العودة إلى الروبوت</button>
       </div>
       <span class="product-home-mark" aria-hidden="true">${icon('voice')}</span>
@@ -41,8 +44,8 @@ export function productHome() {
       ${[
         ['exam', 'جلسة الفحص', 'ابدأ فحصًا تجريبيًا خطوة بخطوة'],
         ['chat', 'الدردشة الكتابية', 'اطرح سؤالك الصحي كتابيًا'],
-        ['history', 'نتائج الفحص', 'استعرض قياساتك السابقة'],
-        ['about', 'عن MediCareAI', 'التعرف على المساعد ونطاقه التعليمي'],
+        ['history', 'النتائج والملخصات', 'استعرض قياساتك وملخصات محادثاتك'],
+        ['about', `عن ${PRODUCT_IDENTITY.publicNameAr}`, 'التعرف على الرفيق الصحي ونطاقه التعليمي'],
       ]
         .map(
           ([tab, title, desc]) =>
@@ -55,23 +58,23 @@ export function productHome() {
 
 export function productAbout() {
   return `<section class="card">
-    <h2>أنا MediCareAI</h2>
-    <p>مساعد صحي تفاعلي جامعي للتوعية الصحية وتوجيه القياسات التجريبية للنبض وتشبع الأكسجين وحرارة السطح.</p>
-    <p>لا أقدم تشخيصًا طبيًا مؤكدًا أو وصفات دوائية، وتبقى القياسات تعليمية تجريبية.</p>
+    <h2>${PRODUCT_IDENTITY.selfIntroductionAr}</h2>
+    <p>نموذج جامعي للتوعية الصحية وتوجيه القياسات التجريبية للنبض وتشبع الأكسجين وحرارة السطح بأسلوب بسيط وواضح.</p>
+    <p>لا أقدم تشخيصًا طبيًا مؤكدًا أو وصفات دوائية، وتبقى القياسات تعليمية تجريبية ولا تغني عن استشارة الطبيب المختص.</p>
     <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">العودة إلى الروبوت</button>
   </section>`;
 }
 
 export function robotStage() {
   return `<div class="product-stage">
-    <div id="product-avatar" class="product-avatar" aria-label="روبوت MediCareAI ثلاثي الأبعاد">
-      <div class="product-avatar-fallback">${icon('voice')}<span>MediCareAI</span></div>
+    <div id="product-avatar" class="product-avatar" role="img" aria-label="روبوت ${PRODUCT_IDENTITY.publicNameAr} ثلاثي الأبعاد">
+      <div class="product-avatar-fallback">${icon('voice')}<span>${PRODUCT_IDENTITY.publicNameAr}</span></div>
     </div>
     <div class="product-stage-top">
       <div id="product-device-state"></div>
       <div class="product-stage-right">
         <div id="product-voice-state"></div>
-        <button type="button" class="product-caption-toggle" id="product-caption-toggle" data-action="toggle-captions" aria-pressed="true" title="إظهار أو إخفاء النص">نص</button>
+        <button type="button" class="product-caption-toggle" id="product-caption-toggle" data-action="toggle-captions" aria-pressed="true" aria-label="إظهار أو إخفاء النص المرافق للصوت" title="إظهار أو إخفاء النص">نص</button>
       </div>
     </div>
     <div id="product-guided-progress" class="product-guided-progress" hidden></div>

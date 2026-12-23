@@ -37,6 +37,11 @@ public sealed partial class SqliteSimulationStore
             );
             CREATE INDEX IF NOT EXISTS ix_voice_summaries_owner_updated
                 ON voice_conversation_summaries(owner_username, updated_at_utc DESC);
+            CREATE TABLE IF NOT EXISTS deleted_conversation_summaries (
+                id TEXT PRIMARY KEY NOT NULL,
+                owner_username TEXT NOT NULL,
+                deleted_at_utc TEXT NOT NULL
+            );
             """;
         cmd.ExecuteNonQuery();
     }
@@ -89,14 +94,27 @@ public sealed partial class SqliteSimulationStore
         }
     }
 
-    public VoiceConversationSummary UpsertConversationSummary(VoiceConversationSummary summary)
+    public VoiceConversationSummary? UpsertConversationSummary(VoiceConversationSummary summary)
     {
         lock (_gate)
         {
             using var connection = Open();
             using var tx = connection.BeginTransaction();
+            var idStr = summary.Id.ToString("D");
+
+            // Never allow a stale background checkpoint job to resurrect a summary that the user deleted.
+            using (var tombstone = Command(connection, "SELECT 1 FROM deleted_conversation_summaries WHERE id = $id;", ("$id", idStr)))
+            {
+                tombstone.Transaction = tx;
+                if (tombstone.ExecuteScalar() is not null)
+                {
+                    tx.Commit();
+                    return null;
+                }
+            }
+
             // Prevent cross-user ID hijack if another user somehow guessed an existing GUID.
-            using (var check = Command(connection, "SELECT owner_username FROM voice_conversation_summaries WHERE id = $id;", ("$id", summary.Id.ToString("D"))))
+            using (var check = Command(connection, "SELECT owner_username FROM voice_conversation_summaries WHERE id = $id;", ("$id", idStr)))
             {
                 check.Transaction = tx;
                 if (check.ExecuteScalar() is string existingOwner &&
@@ -227,11 +245,29 @@ public sealed partial class SqliteSimulationStore
         lock (_gate)
         {
             using var connection = Open();
+            using var tx = connection.BeginTransaction();
+            var idStr = id.ToString("D");
             using var cmd = Command(connection, """
                 DELETE FROM voice_conversation_summaries
                 WHERE id = $id AND owner_username = $owner;
-                """, ("$id", id.ToString("D")), ("$owner", ownerUsername));
-            return cmd.ExecuteNonQuery() == 1;
+                """, ("$id", idStr), ("$owner", ownerUsername));
+            cmd.Transaction = tx;
+            var deleted = cmd.ExecuteNonQuery() == 1;
+            if (deleted)
+            {
+                using var mark = Command(connection, """
+                    INSERT INTO deleted_conversation_summaries(id, owner_username, deleted_at_utc)
+                    VALUES($id, $owner, $at)
+                    ON CONFLICT(id) DO NOTHING;
+                    """,
+                    ("$id", idStr),
+                    ("$owner", ownerUsername),
+                    ("$at", DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture)));
+                mark.Transaction = tx;
+                mark.ExecuteNonQuery();
+            }
+            tx.Commit();
+            return deleted;
         }
     }
 

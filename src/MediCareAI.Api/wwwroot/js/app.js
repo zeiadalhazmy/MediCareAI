@@ -1,3 +1,4 @@
+import { PRODUCT_IDENTITY } from './identity.js';
 import { productNav, productHome, productAbout, robotStage } from './productExperience.js';
 import { ApiError, createApiClient } from './api.js';
 import {
@@ -183,6 +184,7 @@ export function mountApp(root, deps = {}) {
   let lastRenderedThreadKey = null;
   let logoutInFlight = null;
   let connectivityTimerId = null;
+  let summarySearchDebounceId = null;
   let serverClockOffsetMs = 0;
   const htmlCache = new WeakMap();
 
@@ -437,8 +439,7 @@ export function mountApp(root, deps = {}) {
     const key = `medicare_voice_greeted:${dev.deviceId}`;
     if (readSessionFlag(key) === '1') return false;
     writeSessionFlag(key, '1');
-    const greeting =
-      'مرحبًا بك في المساعد الصوتي لـ MediCareAI. جهاز الفحص متصل وجاهز الآن. يمكنك قول ابدأ الفحص أو طرح أي سؤال صحي توعوي.';
+    const greeting = PRODUCT_IDENTITY.managementGreetingAr;
     state.voiceLastGuidance = greeting;
     state.voiceExamStep = 'greeting';
     speakVoiceAssistant(greeting, {
@@ -1039,8 +1040,8 @@ export function mountApp(root, deps = {}) {
     }
 
     // 3. Conversational health assistant over independent channel='voice'
-    if (productExperience && /^(?:من أنت|من انت|ما اسمك|ما إسمك|ايش اسمك|إيش اسمك|اسمك|ما هو اسمك)[؟?!.\s]*$/u.test(trimmed)) {
-      speakVoiceAssistant('أنا ميدي كير، مساعدك الصحي التعليمي. أساعدك في التوعية الصحية والفحص التجريبي.', { resumeAfter: true, allowCloud: true, cacheable: true });
+    if (productExperience && PRODUCT_IDENTITY.identityQuestionPattern.test(trimmed)) {
+      speakVoiceAssistant(PRODUCT_IDENTITY.selfIntroductionAr, { resumeAfter: true, allowCloud: true, cacheable: true });
       return;
     }
     if (!sess && !productExperience) {
@@ -1510,7 +1511,7 @@ export function mountApp(root, deps = {}) {
       if (readSessionFlag(greetKey) !== '1') {
         writeSessionFlag(greetKey, '1');
         state.voiceExamStep = 'greeting';
-        speakVoiceAssistant('مرحبًا، أنا ميدي كير، مساعدك الصحي. كيف يمكنني مساعدتك اليوم؟', {
+        speakVoiceAssistant(PRODUCT_IDENTITY.welcomeGreetingAr, {
           resumeAfter: true,
           allowCloud: true,
           priority: SPEECH_PRIORITY.GREETING,
@@ -1896,8 +1897,16 @@ export function mountApp(root, deps = {}) {
     if (!destroyed && opEpoch === authEpoch) render();
   }
 
+  function clearSummarySearchDebounce() {
+    if (summarySearchDebounceId !== null) {
+      clearTimeout(summarySearchDebounceId);
+      summarySearchDebounceId = null;
+    }
+  }
+
   function clearSignedInState() {
     stopConnectivityTimer();
+    clearSummarySearchDebounce();
     resetSessionVoiceAndErrors();
     realtimeStarted = false;
     lastSyncedComposerSessionId = null;
@@ -2509,9 +2518,12 @@ export function mountApp(root, deps = {}) {
   function renderTopBanner() {
     if (productExperience && state.auth) {
       return `<header class="top-header"><div class="product-header-main">
-        <div class="product-logo">MediCare<span>AI</span></div>
+        <div class="product-brand-lockup">
+          <span class="product-logo">${PRODUCT_IDENTITY.publicNameAr}</span>
+          <span class="product-brand-slogan">${PRODUCT_IDENTITY.sloganAr}</span>
+        </div>
         <div class="product-header-right">
-          <span class="product-legal-pill">نموذج جامعي للتوعية والقياسات التجريبية</span>
+          <span class="product-legal-pill">${PRODUCT_IDENTITY.educationalBadgeAr}</span>
           <button type="button" class="btn btn-secondary" data-action="logout">خروج</button>
         </div>
       </div></header>`;
@@ -2529,14 +2541,14 @@ export function mountApp(root, deps = {}) {
       <header class="top-header">
         <div class="simulation-strip" role="note" aria-label="تنبيه وضع المحاكاة">
           <span class="strip-tag">محاكاة تعليمية</span>
-          <span>MediCareAI نموذج جامعي تعليمي — جميع القياسات والردود محاكاة تجريبية غير معايرة طبيًا ولا تُستخدم للتشخيص أو وصف الأدوية.</span>
+          <span>${PRODUCT_IDENTITY.publicNameAr} (${PRODUCT_IDENTITY.sloganAr}) نموذج جامعي تعليمي — جميع القياسات والردود محاكاة تجريبية غير معايرة طبيًا ولا تُستخدم للتشخيص أو وصف الأدوية.</span>
         </div>
 
         <div class="header-main">
           <div class="brand-block">
-            <h1>MediCareAI</h1>
+            <h1>${PRODUCT_IDENTITY.publicNameAr}</h1>
             <p class="brand-subtitle">
-              لوحة متابعة جلسات الفحص والقياسات اللحظية والمحادثة التوعوية${
+              ${PRODUCT_IDENTITY.sloganAr} • لوحة متابعة جلسات الفحص والقياسات اللحظية والمحادثة التوعوية${
                 state.health?.version ? ` • الإصدار ${escapeHtml(state.health.version)}` : ''
               }
             </p>
@@ -2636,9 +2648,9 @@ export function mountApp(root, deps = {}) {
       <section class="card login-card" aria-labelledby="login-heading">
         <div class="card-header">
           <div>
-            <h2 id="login-heading">تسجيل الدخول إلى واجهة MediCareAI</h2>
+            <h2 id="login-heading">تسجيل الدخول إلى ${PRODUCT_IDENTITY.publicNameAr}</h2>
             <p class="muted-text">
-              تُدار جلسة الدخول بملف تعريف ارتباط آمن (HttpOnly, SameSite=Strict) دون حفظ أي مفاتيح سرية في المتصفح.
+              ${PRODUCT_IDENTITY.sloganAr} — تُدار جلسة الدخول بملف تعريف ارتباط آمن (HttpOnly, SameSite=Strict) دون حفظ أي مفاتيح سرية في المتصفح.
             </p>
           </div>
           <span class="pill pill-info" id="slot-login-network-pill"></span>
@@ -3606,7 +3618,7 @@ export function mountApp(root, deps = {}) {
         </div>
 
         <p class="muted-text">
-          حدود الخصوصية ودعم المتصفح: لا يبدأ MediCareAI التسجيل تلقائيًا ولا يحفظ الصوت أو يرفعه لخادمه أو لمزود مدفوع، لكن قد يعالج المتصفح الكلام عبر خدمة Web Speech الخاصة به، كما يختلف دعم العربية وجودة النطق حسب المتصفح ونظام التشغيل.
+          حدود الخصوصية ودعم المتصفح: لا يبدأ ${PRODUCT_IDENTITY.publicNameAr} التسجيل تلقائيًا ولا يحفظ الصوت أو يرفعه لخادمه أو لمزود مدفوع، لكن قد يعالج المتصفح الكلام عبر خدمة Web Speech الخاصة به، كما يختلف دعم العربية وجودة النطق حسب المتصفح ونظام التشغيل.
         </p>
 
         <div id="slot-chat-alerts"></div>
@@ -3995,10 +4007,10 @@ export function mountApp(root, deps = {}) {
     if (caption) {
       caption.hidden = !state.showVoiceCaptions;
       const defaultMsg = state.voiceNeedsGesture
-        ? 'مرحبًا، أنا ميدي كير. اضغط «ابدأ المحادثة» لمرة واحدة للسماح بالميكروفون والبدء التلقائي.'
+        ? PRODUCT_IDENTITY.defaultCaptionGestureAr
         : state.voiceUserStopped
-          ? 'المحادثة الصوتية متوقفة. اضغط «ابدأ المحادثة» متى شئت.'
-          : 'مرحبًا، أنا ميدي كير. تحدث معي مباشرة في أي وقت.';
+          ? PRODUCT_IDENTITY.defaultCaptionStoppedAr
+          : PRODUCT_IDENTITY.defaultCaptionReadyAr;
       const message = state.voiceCaption || defaultMsg;
       if (caption.textContent !== message) caption.textContent = message;
     }
@@ -4389,7 +4401,15 @@ export function mountApp(root, deps = {}) {
       state.loginUsername = target.value;
     } else if (target.id === 'summary-search-input') {
       state.conversationSummaryQuery = target.value;
-      void loadConversationSummaries(target.value);
+      clearSummarySearchDebounce();
+      const queryVal = target.value;
+      const opEpoch = authEpoch;
+      summarySearchDebounceId = setTimeout(() => {
+        summarySearchDebounceId = null;
+        if (!destroyed && opEpoch === authEpoch) {
+          void loadConversationSummaries(queryVal, opEpoch);
+        }
+      }, 180);
     } else if (target.id === 'assistant-message-input') {
       const sid = currentSessionId();
       if (sid) {
@@ -4466,12 +4486,21 @@ export function mountApp(root, deps = {}) {
     }
   }
 
+  function handleKeyDown(event) {
+    if (event.key === 'Escape' && state.voiceConsentModalOpen) {
+      event.preventDefault();
+      state.voiceConsentModalOpen = false;
+      render();
+    }
+  }
+
   root.addEventListener('click', handleClick);
   root.addEventListener('submit', handleSubmit);
   root.addEventListener('input', handleInput);
   root.addEventListener('change', handleChange);
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('keydown', handleKeyDown);
   }
 
   render();
@@ -4482,6 +4511,7 @@ export function mountApp(root, deps = {}) {
       destroyed = true;
       disposeProductRobot();
       stopConnectivityTimer();
+      clearSummarySearchDebounce();
       clearVoiceResumeTimer();
       stopVoiceAssistantActivity('inactive');
       voice.dispose();
@@ -4495,6 +4525,7 @@ export function mountApp(root, deps = {}) {
       root.removeEventListener('change', handleChange);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
+        document.removeEventListener('keydown', handleKeyDown);
       }
     },
   };

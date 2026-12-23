@@ -566,11 +566,6 @@ public static class VoiceWebSocketEndpoint
 
                 // Selective authorized historical context (max 2 relevant user-owned summaries; never dumps entire history).
                 var historicalContext = memory.SelectHistoricalContext(ownerUsername, transcript, contId);
-                if (contId.HasValue)
-                {
-                    // Use explicit continuation summary on the opening turn cleanly without pinning forever.
-                    lock (stateLock) { if (continueSummaryId == contId) continueSummaryId = null; }
-                }
 
                 var prepared = assistant.PrepareVoiceStream(
                     new VoiceConversationRequest(transcript, sid, aiConsent, histCopy),
@@ -636,7 +631,9 @@ public static class VoiceWebSocketEndpoint
 
                 var producerTask = Task.Run(async () =>
                 {
-                    var segmenter = new IncrementalSpeechSegmenter(language, maxSegmentChars: 95);
+                    // Tighter first-segment ceiling (64 chars) starts SILMA synthesis earlier for low TTFA
+                    // while keeping subsequent segments natural (up to 95 chars) with gapless Web Audio scheduling.
+                    var segmenter = new IncrementalSpeechSegmenter(language, maxSegmentChars: 95, firstMaxSegmentChars: 64);
                     try
                     {
                         await foreach (var token in assistant.Provider.StreamReplyTokensAsync(prepared.PromptContext!, timeoutCts.Token))
@@ -750,6 +747,11 @@ public static class VoiceWebSocketEndpoint
 
                 if (!string.IsNullOrWhiteSpace(rawReplyText))
                 {
+                    // Clear explicit continuation pin only after a successful reply turn completes.
+                    if (contId.HasValue)
+                    {
+                        lock (stateLock) { if (continueSummaryId == contId) continueSummaryId = null; }
+                    }
                     RecordCompletedTurnAndMaybeCheckpoint(transcript, fullSpoken.Length > 0 ? fullSpoken : rawReplyText, prepared.SessionId);
                 }
 
@@ -1056,9 +1058,10 @@ public static class VoiceWebSocketEndpoint
     /// so TTS begins synthesizing Segment 0 immediately without cutting off decimal numbers, units,
     /// or partial medical phrases.
     /// </summary>
-    internal sealed class IncrementalSpeechSegmenter(string language, int maxSegmentChars = 95)
+    internal sealed class IncrementalSpeechSegmenter(string language, int maxSegmentChars = 95, int? firstMaxSegmentChars = null)
     {
         private readonly StringBuilder _buf = new();
+        private readonly int _firstMaxChars = firstMaxSegmentChars ?? maxSegmentChars;
         private bool _firstEmitted;
 
         public IEnumerable<string> Append(string token)
@@ -1093,7 +1096,8 @@ public static class VoiceWebSocketEndpoint
                     break;
                 }
 
-                var cutIdx = FindSafeCutIndex(current, _firstEmitted ? 22 : 16, maxSegmentChars);
+                var activeMax = _firstEmitted ? maxSegmentChars : _firstMaxChars;
+                var cutIdx = FindSafeCutIndex(current, _firstEmitted ? 22 : 16, activeMax);
                 if (cutIdx < 0) break;
 
                 var rawPiece = current[..(cutIdx + 1)].Trim();

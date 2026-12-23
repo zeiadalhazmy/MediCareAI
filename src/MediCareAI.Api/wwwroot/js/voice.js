@@ -82,8 +82,10 @@ export function createBrowserVoiceAdapter(
   let activeRecognition = null;
   let activeLease = null;
   let recognitionTimer = null;
+  const scheduleTimeout = (fn, ms) => (host.setTimeout ?? setTimeout)(fn, ms);
+  const cancelScheduledTimeout = (id) => (host.clearTimeout ?? clearTimeout)(id);
   function releaseRecognitionLease() {
-    if (recognitionTimer !== null) clearTimeout(recognitionTimer);
+    if (recognitionTimer !== null) cancelScheduledTimeout(recognitionTimer);
     recognitionTimer = null;
     activeLease?.release();
     activeLease = null;
@@ -93,7 +95,7 @@ export function createBrowserVoiceAdapter(
   let speaking = false;
   let wordPulseAt = 0;
   let watchdog = null;
-  function clearWatchdog() { if (watchdog !== null) clearTimeout(watchdog); watchdog = null; }
+  function clearWatchdog() { if (watchdog !== null) cancelScheduledTimeout(watchdog); watchdog = null; }
   const now = () => host.performance?.now?.() ?? Date.now();
   let cachedVoices = [];
 
@@ -248,7 +250,7 @@ export function createBrowserVoiceAdapter(
       if (lease) {
         // If track input is unavailable the application falls back to ordinary STT.
         if (lease.track.readyState !== 'live') throw Error('expired track');
-        recognitionTimer = setTimeout(() => {
+        recognitionTimer = scheduleTimeout(() => {
           if (gen !== sttGeneration) return;
           cancelListening();
           callbacks.onError({code: 'no-speech', message: 'انتهت مهلة الالتقاط.'});
@@ -297,7 +299,7 @@ export function createBrowserVoiceAdapter(
     let startedNotified = false;
     function armWatchdog(ms) {
       clearWatchdog();
-      watchdog = setTimeout(() => {
+      watchdog = scheduleTimeout(() => {
         if (gen !== ttsGeneration) return;
         stopSpeaking();
         callbacks.onError({code: 'tts-timeout', message: 'توقف النطق؛ يمكنك متابعة المحادثة.'});

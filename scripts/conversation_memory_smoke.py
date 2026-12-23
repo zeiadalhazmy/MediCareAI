@@ -360,6 +360,10 @@ def main() -> int:
         st, _ = operator.request("POST", "/api/v1/auth/login", {"username": "operator", "password": user_pass})
         assert st == 200, f"Operator login failed: {st}"
 
+        # 1. Verify centralized Yaraani public identity in capabilities
+        st, caps = admin.request("GET", "/api/v1/capabilities")
+        assert st == 200 and caps["productName"] == "يرعاني" and caps["productSlogan"] == "نرعاك بين أهلك"
+
         # 2. Seed an exam session with accepted measurements
         st, dev = admin.request("POST", "/api/v1/devices", {"deviceId": "esp32-p1309"})
         assert st == 201 and dev is not None
@@ -499,7 +503,65 @@ def main() -> int:
         st, _ = admin2.request("GET", f"/api/v1/conversations/summaries/{sum_id}")
         assert st == 404
 
-        print("PASS: P13-09 streaming SSE, barge-in cancellation, consent, structured memory, isolation & restart verified")
+        # 10. P14: Verify deleted summary CANNOT be resurrected by a stale background checkpoint on an open WebSocket!
+        async def test_no_resurrection() -> None:
+            headers = {"Origin": base_url, "Cookie": admin2.cookie_header()}
+            async with websockets.connect(ws_url, additional_headers=headers) as ws:
+                ready = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+                conv_id = ready["conversationId"]
+                await ws.send(json.dumps({
+                    "type": "config",
+                    "sessionId": exam_id,
+                    "externalAiConsent": True,
+                    "ttsPreference": "local",
+                    "language": "ar",
+                }))
+                # Complete 2 turns -> triggers background checkpoint creating summary with id == conv_id
+                for turn_txt in ("راسي يوجعني من الصباح", "هل أحتاج راحة وشرب ماء؟"):
+                    await ws.send(json.dumps({"type": "utterance_text", "text": turn_txt, "sessionId": exam_id}))
+                    got_r = got_e = got_m = False
+                    while not (got_r and got_e and got_m):
+                        m = await asyncio.wait_for(ws.recv(), timeout=12)
+                        if isinstance(m, bytes):
+                            continue
+                        d = json.loads(m)
+                        if d.get("type") == "reply":
+                            got_r = True
+                        elif d.get("type") == "audio_end":
+                            got_e = True
+                        elif d.get("type") == "metrics":
+                            got_m = True
+                await asyncio.sleep(0.35)
+                st_get, _ = admin2.request("GET", f"/api/v1/conversations/summaries/{conv_id}")
+                assert st_get == 200, f"Expected checkpointed summary {conv_id} to exist before delete"
+
+                # User deletes the summary while the WebSocket session is still open!
+                st_del, _ = admin2.request("DELETE", f"/api/v1/conversations/summaries/{conv_id}")
+                assert st_del == 204
+
+                # More turns + end_conversation fire background checkpoints for the SAME conv_id -> MUST NOT resurrect!
+                for turn_txt in ("ما زلت أشعر بتعب خفيف", "شكرًا لك يا يرعاني"):
+                    await ws.send(json.dumps({"type": "utterance_text", "text": turn_txt, "sessionId": exam_id}))
+                    got_r = got_e = got_m = False
+                    while not (got_r and got_e and got_m):
+                        m = await asyncio.wait_for(ws.recv(), timeout=12)
+                        if isinstance(m, bytes):
+                            continue
+                        d = json.loads(m)
+                        if d.get("type") == "reply":
+                            got_r = True
+                        elif d.get("type") == "audio_end":
+                            got_e = True
+                        elif d.get("type") == "metrics":
+                            got_m = True
+                await ws.send(json.dumps({"type": "end_conversation"}))
+                await asyncio.sleep(0.4)
+                st_after, _ = admin2.request("GET", f"/api/v1/conversations/summaries/{conv_id}")
+                assert st_after == 404, f"Deleted summary {conv_id} was resurrected by stale background job!"
+
+        asyncio.run(test_no_resurrection())
+
+        print("PASS: P13-09/P14 streaming SSE, barge-in, consent, memory isolation, restart & anti-resurrection tombstone verified")
         return 0
     finally:
         if proc is not None:

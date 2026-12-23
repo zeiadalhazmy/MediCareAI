@@ -206,6 +206,10 @@ app.MapGet("/health", () => Results.Ok(new
 var api = app.MapGroup("/api/v1");
 api.MapGet("/capabilities", () => Results.Ok(new
 {
+    productName = ProductIdentity.PublicNameAr,
+    productNameEn = ProductIdentity.PublicNameEn,
+    productSlogan = ProductIdentity.SloganAr,
+    internalName = ProductIdentity.InternalName,
     mode = "simulation",
     networkMode = security.NetworkMode,
     httpsRequired = security.RequireHttps,

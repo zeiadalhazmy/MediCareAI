@@ -200,7 +200,7 @@ public interface ISimulationStore
 
     UserPreferencesRecord GetUserPreferences(string username);
     UserPreferencesRecord SaveUserPreferences(UserPreferencesRecord preferences);
-    VoiceConversationSummary UpsertConversationSummary(VoiceConversationSummary summary);
+    VoiceConversationSummary? UpsertConversationSummary(VoiceConversationSummary summary);
     IReadOnlyList<VoiceConversationSummary> ListConversationSummaries(string ownerUsername, string? query = null, int limit = 50);
     VoiceConversationSummary? GetConversationSummary(string ownerUsername, Guid id);
     bool DeleteConversationSummary(string ownerUsername, Guid id);

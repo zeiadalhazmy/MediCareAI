@@ -28,6 +28,7 @@ RECORD_SEP = "\x1e"
 
 JS_MODULES = [
     "/js/main.js",
+    "/js/identity.js",
     "/js/app.js",
     "/js/api.js",
     "/js/realtime.js",

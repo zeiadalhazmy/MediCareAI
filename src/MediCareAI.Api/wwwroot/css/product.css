@@ -20,14 +20,33 @@
   padding: 10px 0 8px;
   border-bottom: 1px solid #dce8e9;
 }
-.product-logo {
-  font-size: 20px;
-  font-weight: 800;
-  color: #13575d;
-  direction: ltr;
-  letter-spacing: -0.02em;
+.product-brand-lockup {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
 }
-.product-logo span { color: #059891; }
+.product-logo {
+  font-size: 22px;
+  font-weight: 800;
+  color: #0e585e;
+  letter-spacing: 0;
+}
+.product-brand-slogan {
+  font-size: 12px;
+  font-weight: 600;
+  color: #467278;
+}
+.product-home-slogan {
+  display: inline-block;
+  font-size: 12px;
+  font-weight: 700;
+  color: #077474;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid #c3e2dc;
+  border-radius: 99px;
+  padding: 3px 11px;
+  margin-bottom: 8px;
+}
 .product-header-right {
   display: flex;
   align-items: center;
@@ -632,7 +651,8 @@
 @media (max-width: 680px) {
   .product-experience { padding: 0 10px 80px; }
   .product-header-main { padding: 8px 2px; }
-  .product-logo { font-size: 18px; }
+  .product-logo { font-size: 19px; }
+  .product-brand-slogan { font-size: 11px; }
   .product-legal-pill { display: none; }
   .product-stage {
     height: clamp(290px, calc(100dvh - 205px), 520px);

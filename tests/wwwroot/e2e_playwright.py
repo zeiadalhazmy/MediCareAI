@@ -825,6 +825,8 @@ def main() -> int:
         view.locator("#login-form button[type='submit']").click()
         view.locator("#product-avatar").wait_for(state="visible", timeout=15000)
         view.locator("#product-avatar[data-renderer]").wait_for(state="visible", timeout=20000)
+        assert "يرعاني" in view.title(), f"Expected Yaraani title, got: {view.title()}"
+        assert "يرعاني" in view.content() and "نرعاك بين أهلك" in view.content(), "Expected Yaraani identity & slogan in product UI"
         assert view.locator("#panel-slot-voice").is_visible()
         assert not view.locator("#panel-slot-exam").is_visible()
         renderer = view.locator("#product-avatar").get_attribute("data-renderer")

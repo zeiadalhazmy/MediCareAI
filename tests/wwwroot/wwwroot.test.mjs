@@ -1421,3 +1421,21 @@ test('P13-09: voiceSocket uses 1024-sample frames, adaptive endpointing (430ms v
 
   client.disconnect();
 });
+
+test('P14: centralized Yaraani identity is consistent across identity.js, index.html, and Arabic/Yemeni self-intro queries', async () => {
+  const { PRODUCT_IDENTITY } = await import('../../src/MediCareAI.Api/wwwroot/js/identity.js');
+  assert.equal(PRODUCT_IDENTITY.publicNameAr, 'يرعاني');
+  assert.equal(PRODUCT_IDENTITY.sloganAr, 'نرعاك بين أهلك');
+  assert.equal(PRODUCT_IDENTITY.selfIntroductionAr, 'أنا يرعاني، رفيقك الصحي الذكي. نرعاك بين أهلك.');
+
+  const html = fs.readFileSync(path.join(WWWROOT, 'index.html'), 'utf8');
+  assert.ok(html.includes('يرعاني'), 'index.html must include public product name يرعاني');
+  assert.ok(html.includes('نرعاك بين أهلك'), 'index.html must include approved slogan نرعاك بين أهلك');
+
+  for (const q of ['من أنت', 'مين انت؟', 'ايش اسمك', 'وش اسمك؟', 'عرفني بنفسك', 'who are you?']) {
+    assert.equal(PRODUCT_IDENTITY.identityQuestionPattern.test(q), true, `Expected identity match for: ${q}`);
+  }
+  for (const nonId of ['ايش سبب الصداع؟', 'راسي يوجعني من الصباح', 'كم حرارة السطح؟']) {
+    assert.equal(PRODUCT_IDENTITY.identityQuestionPattern.test(nonId), false, `Must not hijack health query: ${nonId}`);
+  }
+});
