@@ -3976,6 +3976,20 @@ export function mountApp(root, deps = {}) {
     const liveSnap = showLiveExam && state.selectedSessionDetails?.session?.id === active.id
       ? state.selectedSessionDetails.snapshot
       : null;
+    // Keep exam step progress synchronized for visual guidance & robot gestures even when voice is muted/stopped.
+    if (showLiveExam) {
+      const readings = state.selectedSessionDetails?.session?.id === active.id
+        ? state.selectedSessionDetails.readings
+        : [];
+      const latestReading = readings.length > 0 ? readings[readings.length - 1] : null;
+      examGuidance.evaluate({
+        device,
+        session: active,
+        latestReading,
+        nowMs: serverNowMs(),
+      });
+    }
+    const syncedProgress = examGuidance.progress?.();
     const histSnap = !active && state.showHistoricalResults && state.lastCompletedSnapshot?.deviceId === device?.deviceId
       ? state.lastCompletedSnapshot
       : null;
@@ -3985,13 +3999,13 @@ export function mountApp(root, deps = {}) {
       ? {
           temperatureC:
             liveSnap?.surfaceTemperatureC?.value ??
-            (progress?.sessionId === active.id ? progress.results.temperatureC : null),
+            (syncedProgress?.sessionId === active.id ? syncedProgress.results.temperatureC : null),
           heartRateBpm:
             liveSnap?.heartRateBpm?.value ??
-            (progress?.sessionId === active.id ? progress.results.heartRateBpm : null),
+            (syncedProgress?.sessionId === active.id ? syncedProgress.results.heartRateBpm : null),
           spo2Percent:
             liveSnap?.spo2Percent?.value ??
-            (progress?.sessionId === active.id ? progress.results.spo2Percent : null),
+            (syncedProgress?.sessionId === active.id ? syncedProgress.results.spo2Percent : null),
         }
       : histSnap
         ? {
@@ -4015,12 +4029,12 @@ export function mountApp(root, deps = {}) {
     // Never display disconnected examination banners over the robot during ordinary conversation.
     const guidance = root.querySelector('#product-guided-progress');
     if (guidance) {
-      const current = showLiveExam && progress?.sessionId === active.id && !progress.offline;
+      const current = showLiveExam && syncedProgress?.sessionId === active.id && !syncedProgress.offline;
       guidance.hidden = !current;
       if (current) {
-        const step = progress.step;
+        const step = syncedProgress.step;
         const heading = step >= 3 ? 'اكتملت القياسات التجريبية' : `الخطوة ${step + 1} من 3`;
-        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(progress.instruction)}</span><div class="product-guided-track" aria-hidden="true">${[0,1,2].map(i => `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('')}</div>`);
+        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}</span><div class="product-guided-track" aria-hidden="true">${[0,1,2].map(i => `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('')}</div>`);
       } else setHtmlIfChanged(guidance, '');
     }
     const result = root.querySelector('#product-result');
@@ -4036,8 +4050,8 @@ export function mountApp(root, deps = {}) {
     const activeExamStepKey =
       state.voiceExamStep === 'greeting'
         ? 'greeting'
-        : showLiveExam && progress?.sessionId === active.id && !progress.offline
-          ? ['presence', 'temperature', 'pulse', 'complete'][Math.min(3, progress.step)]
+        : showLiveExam && syncedProgress?.sessionId === active.id && !syncedProgress.offline
+          ? ['presence', 'temperature', 'pulse', 'complete'][Math.min(3, syncedProgress.step)]
           : results.length > 0
             ? 'complete'
             : null;

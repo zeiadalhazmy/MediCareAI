@@ -1,12 +1,16 @@
-// Yaraani (يرعاني) Expressive 3D Healthcare Companion Avatar (Local Three.js, zero remote resources).
-// Implements IRobotAvatar: { setState, setAnimationState, setExamStep, setSpeechLevelSource, setVisible, getPerformanceStats, dispose }.
+// Yaraani (يرعاني) Original Rigged GLB 3D Healthcare Companion Renderer (Local Three.js, zero remote resources).
+// Loads /models/yaraani-character.glb with graceful fallback, studio PMREM reflections, 1024x512 expressive
+// digital face canvas, 11-state animation blending, articulated hands/fingers, and adaptive rendering tiers.
 import * as THREE from '../vendor/three.module.min.js';
+import { loadYaraaniGlb } from './glbLoader.js';
 import { detectRenderTier, ROBOT_STATES, resolveRobotAnimationState } from './robotStateMachine.js';
+
+const DEFAULT_MODEL_URL = '/models/yaraani-character.glb';
 
 function createFaceCanvas() {
   const canvas = document.createElement('canvas');
-  canvas.width = 768;
-  canvas.height = 384;
+  canvas.width = 1024;
+  canvas.height = 512;
   const ctx = canvas.getContext('2d');
   const texture = new THREE.CanvasTexture(canvas);
   texture.colorSpace = THREE.SRGBColorSpace;
@@ -14,41 +18,54 @@ function createFaceCanvas() {
 
   function draw({ animState, rawVoiceState, examStep, blink, gazeX, gazeY, mouthOpen, t }) {
     if (!ctx) return;
-    const W = 768;
-    const H = 384;
+    const W = 1024;
+    const H = 512;
     ctx.clearRect(0, 0, W, H);
 
-    // Deep glossy navy-teal medical visor backdrop
-    const bg = ctx.createRadialGradient(W * 0.5, H * 0.45, 30, W * 0.5, H * 0.5, 390);
+    // Rich deep-navy optical visor gradient backdrop
+    const bg = ctx.createRadialGradient(W * 0.5, H * 0.44, 42, W * 0.5, H * 0.5, 520);
     if (animState === ROBOT_STATES.EMERGENCY) {
-      bg.addColorStop(0, '#3a131c');
-      bg.addColorStop(1, '#14070c');
+      bg.addColorStop(0, '#3e141e');
+      bg.addColorStop(1, '#12060a');
+    } else if (animState === ROBOT_STATES.CONNECTION_RECOVERY) {
+      bg.addColorStop(0, '#272617');
+      bg.addColorStop(1, '#09151d');
     } else {
-      bg.addColorStop(0, '#0f3848');
-      bg.addColorStop(1, '#061a24');
+      bg.addColorStop(0, '#103b4d');
+      bg.addColorStop(0.65, '#092331');
+      bg.addColorStop(1, '#05151e');
     }
     ctx.fillStyle = bg;
     ctx.fillRect(0, 0, W, H);
 
+    // Subtle glass sheen arc near upper visor rim
+    ctx.save();
+    const sheen = ctx.createLinearGradient(0, 0, 0, H * 0.32);
+    sheen.addColorStop(0, 'rgba(215, 255, 250, 0.085)');
+    sheen.addColorStop(1, 'rgba(215, 255, 250, 0)');
+    ctx.fillStyle = sheen;
+    ctx.fillRect(0, 0, W, H * 0.32);
+    ctx.restore();
+
     const accent =
       animState === ROBOT_STATES.EMERGENCY
-        ? '#ff7a70'
+        ? '#ff7d73'
         : animState === ROBOT_STATES.CONNECTION_RECOVERY
-          ? '#ffd06b'
+          ? '#ffd166'
           : animState === ROBOT_STATES.INTERRUPTED
-            ? '#88ffe2'
+            ? '#8effe4'
             : animState === ROBOT_STATES.LISTENING
-              ? '#43f0c8'
+              ? '#45f2ca'
               : animState === ROBOT_STATES.THINKING
-                ? '#7fd8ff'
+                ? '#7cd9ff'
                 : animState === ROBOT_STATES.WAITING_MEASUREMENTS
-                  ? '#6cebd6'
+                  ? '#68ebd7'
                   : rawVoiceState === 'muted'
-                    ? '#6fa0a8'
-                    : '#76f7eb';
+                    ? '#739ea6'
+                    : '#7af7eb';
 
-    const eyeY = 162;
-    const eyeSpread = 138;
+    const eyeY = 216;
+    const eyeSpread = 186;
     const isMuted = rawVoiceState === 'muted';
     const isThinking = animState === ROBOT_STATES.THINKING;
     const isEmergency = animState === ROBOT_STATES.EMERGENCY;
@@ -57,137 +74,150 @@ function createFaceCanvas() {
       animState === ROBOT_STATES.PRESENTING_RESULTS ||
       examStep === 'complete';
 
-    // Warm friendly cheek glow
+    // Soft warm cheek luminescence
     if (!isEmergency) {
       ctx.save();
-      ctx.fillStyle = isHappy ? 'rgba(94, 240, 215, 0.16)' : 'rgba(94, 240, 215, 0.08)';
+      ctx.fillStyle = isHappy ? 'rgba(94, 240, 215, 0.17)' : 'rgba(94, 240, 215, 0.075)';
       for (const dir of [-1, 1]) {
         ctx.beginPath();
-        ctx.ellipse(W * 0.5 + dir * 204, 220, 38, 17, 0, 0, Math.PI * 2);
+        ctx.ellipse(W * 0.5 + dir * 268, 294, 52, 22, 0, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
     }
 
-    // Expressive eyebrows
+    // Expressive smooth eyebrows
     ctx.save();
     ctx.strokeStyle = accent;
     ctx.lineCap = 'round';
-    ctx.lineWidth = 10;
+    ctx.lineWidth = 13;
     ctx.shadowColor = accent;
-    ctx.shadowBlur = 12;
+    ctx.shadowBlur = 16;
     for (const dir of [-1, 1]) {
       const cx = W * 0.5 + dir * eyeSpread;
       const browY = isEmergency
-        ? 92
+        ? 122
         : isThinking
-          ? 88 + (dir === 1 ? -7 : 5)
+          ? 116 + (dir === 1 ? -10 : 7)
           : isHappy
-            ? 80
-            : 89;
+            ? 106
+            : 118;
       const tilt = isEmergency
-        ? dir * -11
+        ? dir * -15
         : isThinking
-          ? dir * -10
+          ? dir * -13
           : animState === ROBOT_STATES.LISTENING || animState === ROBOT_STATES.INTERRUPTED
-            ? dir * 6
+            ? dir * 8
             : 0;
       ctx.beginPath();
-      ctx.moveTo(cx - 40, browY - tilt * 0.45);
-      ctx.quadraticCurveTo(cx, browY - 10, cx + 40, browY + tilt * 0.45);
+      ctx.moveTo(cx - 52, browY - tilt * 0.45);
+      ctx.quadraticCurveTo(cx, browY - 14, cx + 52, browY + tilt * 0.45);
       ctx.stroke();
     }
     ctx.restore();
 
-    // Expressive digital eyes with irises, pupils, and catchlights
+    // Expressive luminous digital eyes with layered iris & dual catchlights
     for (const dir of [-1, 1]) {
       const cx = W * 0.5 + dir * eyeSpread;
       ctx.save();
       ctx.shadowColor = accent;
-      ctx.shadowBlur = isMuted ? 4 : 20;
+      ctx.shadowBlur = isMuted ? 6 : 26;
 
       if (isMuted) {
         ctx.strokeStyle = accent;
-        ctx.lineWidth = 10;
+        ctx.lineWidth = 13;
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.arc(cx, eyeY + 6, 38, Math.PI * 0.15, Math.PI * 0.85, false);
+        ctx.arc(cx, eyeY + 8, 48, Math.PI * 0.15, Math.PI * 0.85, false);
         ctx.stroke();
       } else if (isHappy && blink > 0.4 && animState !== ROBOT_STATES.SPEAKING) {
         ctx.strokeStyle = accent;
-        ctx.lineWidth = 12;
+        ctx.lineWidth = 15;
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.arc(cx, eyeY + 18, 40, Math.PI * 1.14, Math.PI * 1.86, false);
+        ctx.arc(cx, eyeY + 24, 54, Math.PI * 1.13, Math.PI * 1.87, false);
         ctx.stroke();
       } else {
-        const openH = Math.max(6, 50 * blink);
-        ctx.fillStyle = accent;
+        const openH = Math.max(8, 66 * blink);
+        const eyeGrad = ctx.createRadialGradient(cx, eyeY - 12, 8, cx, eyeY, 68);
+        eyeGrad.addColorStop(0, '#eafffd');
+        eyeGrad.addColorStop(0.55, accent);
+        eyeGrad.addColorStop(1, isEmergency ? '#d94848' : '#18a89d');
+        ctx.fillStyle = eyeGrad;
         ctx.beginPath();
-        ctx.ellipse(cx, eyeY, 40, openH, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx, eyeY, 52, openH, 0, 0, Math.PI * 2);
         ctx.fill();
 
-        if (openH > 18) {
-          const gx = gazeX * 11;
-          const gy = gazeY * 8;
+        if (openH > 22) {
+          const gx = gazeX * 15;
+          const gy = gazeY * 11;
           ctx.shadowBlur = 0;
-          ctx.fillStyle = isEmergency ? '#2d0c12' : '#093444';
+          ctx.fillStyle = isEmergency ? '#2d0c12' : '#082d3c';
           ctx.beginPath();
-          ctx.ellipse(cx + gx, eyeY + gy, 19, Math.min(22, openH * 0.62), 0, 0, Math.PI * 2);
+          ctx.ellipse(cx + gx, eyeY + gy, 24, Math.min(28, openH * 0.6), 0, 0, Math.PI * 2);
           ctx.fill();
 
+          // Soft inner iris rim
+          ctx.strokeStyle = 'rgba(130, 255, 244, 0.42)';
+          ctx.lineWidth = 3;
+          ctx.beginPath();
+          ctx.ellipse(cx + gx, eyeY + gy, 26, Math.min(30, openH * 0.64), 0, 0, Math.PI * 2);
+          ctx.stroke();
+
+          // Dual specular catchlights
           ctx.fillStyle = '#ffffff';
           ctx.beginPath();
-          ctx.arc(cx + gx - 7, eyeY + gy - 7, 6.2, 0, Math.PI * 2);
+          ctx.arc(cx + gx - 9, eyeY + gy - 9, 8.2, 0, Math.PI * 2);
           ctx.fill();
           ctx.beginPath();
-          ctx.arc(cx + gx + 6, eyeY + gy + 5, 3, 0, Math.PI * 2);
+          ctx.arc(cx + gx + 8, eyeY + gy + 7, 4.0, 0, Math.PI * 2);
           ctx.fill();
         }
       }
       ctx.restore();
     }
 
-    // Audio-driven mouth / state expression
+    // Audio-driven mouth (RMS envelope modulation — not fake phoneme lip-sync)
     ctx.save();
     ctx.strokeStyle = accent;
     ctx.fillStyle = accent;
     ctx.shadowColor = accent;
-    ctx.shadowBlur = 16;
+    ctx.shadowBlur = 20;
     ctx.lineCap = 'round';
-    const my = 276;
+    const my = 368;
 
-    if ((animState === ROBOT_STATES.SPEAKING || animState === ROBOT_STATES.EMERGENCY) && mouthOpen > 0.035) {
-      const w = 52 + mouthOpen * 26;
-      const h = 10 + mouthOpen * 32;
+    if ((animState === ROBOT_STATES.SPEAKING || animState === ROBOT_STATES.EMERGENCY) && mouthOpen > 0.03) {
+      const harmonic = 0.92 + 0.08 * Math.sin(t * 14.0);
+      const w = (66 + mouthOpen * 34) * harmonic;
+      const h = 13 + mouthOpen * 42;
       ctx.beginPath();
       ctx.ellipse(W * 0.5, my, w, h, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.shadowBlur = 0;
-      ctx.fillStyle = isEmergency ? '#2b0b11' : '#0b3847';
+      ctx.fillStyle = isEmergency ? '#2b0b11' : '#093140';
       ctx.beginPath();
-      ctx.ellipse(W * 0.5, my + 3, w * 0.66, Math.max(3, h * 0.54), 0, 0, Math.PI * 2);
+      ctx.ellipse(W * 0.5, my + 4, w * 0.66, Math.max(4, h * 0.52), 0, 0, Math.PI * 2);
       ctx.fill();
     } else if (isThinking || animState === ROBOT_STATES.CONNECTION_RECOVERY) {
       for (let i = -1; i <= 1; i++) {
-        const pulse = 0.5 + 0.5 * Math.sin(t * 5.0 - i * 0.9);
-        ctx.globalAlpha = 0.4 + 0.6 * pulse;
+        const pulse = 0.5 + 0.5 * Math.sin(t * 4.8 - i * 0.9);
+        ctx.globalAlpha = 0.38 + 0.62 * pulse;
         ctx.beginPath();
-        ctx.arc(W * 0.5 + i * 30, my, 6.5 + pulse * 3.2, 0, Math.PI * 2);
+        ctx.arc(W * 0.5 + i * 40, my, 8.5 + pulse * 4.2, 0, Math.PI * 2);
         ctx.fill();
       }
     } else if (isEmergency) {
-      ctx.lineWidth = 10;
+      ctx.lineWidth = 13;
       ctx.beginPath();
-      ctx.moveTo(W * 0.5 - 46, my + 4);
-      ctx.quadraticCurveTo(W * 0.5, my - 8, W * 0.5 + 46, my + 4);
+      ctx.moveTo(W * 0.5 - 60, my + 6);
+      ctx.quadraticCurveTo(W * 0.5, my - 10, W * 0.5 + 60, my + 6);
       ctx.stroke();
     } else {
-      const smileDepth = isMuted ? 6 : isHappy ? 26 : animState === ROBOT_STATES.LISTENING ? 18 : 20;
-      ctx.lineWidth = 10;
+      const smileDepth = isMuted ? 8 : isHappy ? 34 : animState === ROBOT_STATES.LISTENING ? 24 : 26;
+      ctx.lineWidth = 13;
       ctx.beginPath();
-      ctx.moveTo(W * 0.5 - 52, my - 3);
-      ctx.quadraticCurveTo(W * 0.5, my + smileDepth, W * 0.5 + 52, my - 3);
+      ctx.moveTo(W * 0.5 - 68, my - 4);
+      ctx.quadraticCurveTo(W * 0.5, my + smileDepth, W * 0.5 + 68, my - 4);
       ctx.stroke();
     }
     ctx.restore();
@@ -198,7 +228,106 @@ function createFaceCanvas() {
   return { texture, draw };
 }
 
-export function mountRobotScene(container) {
+function createStudioEnvironment(renderer) {
+  try {
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const envScene = new THREE.Scene();
+    envScene.background = new THREE.Color(0xe6f3f2);
+    const panelMat1 = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const panelMat2 = new THREE.MeshBasicMaterial({ color: 0x9cf0e5 });
+    const panelMat3 = new THREE.MeshBasicMaterial({ color: 0xcbe6ff });
+    const boxGeo = new THREE.BoxGeometry(1, 1, 1);
+    const addPanel = (mat, pos, scale) => {
+      const m = new THREE.Mesh(boxGeo, mat);
+      m.position.set(...pos);
+      m.scale.set(...scale);
+      envScene.add(m);
+    };
+    addPanel(panelMat1, [4, 6, 4], [6, 0.2, 6]);
+    addPanel(panelMat2, [-6, 2.5, 2], [0.2, 5, 6]);
+    addPanel(panelMat3, [0, 3.5, -6], [7, 4, 0.2]);
+    const rt = pmrem.fromScene(envScene, 0.04);
+    boxGeo.dispose();
+    panelMat1.dispose();
+    panelMat2.dispose();
+    panelMat3.dispose();
+    pmrem.dispose();
+    return rt;
+  } catch {
+    return null;
+  }
+}
+
+function buildFallbackRig(visorScreenMat) {
+  const geometries = new Set();
+  const materials = new Set();
+  const ceramic = new THREE.MeshPhysicalMaterial({ color: 0xf5fbfb, roughness: 0.18, metalness: 0.1, clearcoat: 0.85 });
+  const deepNavy = new THREE.MeshPhysicalMaterial({ color: 0x0b2230, roughness: 0.14, metalness: 0.2, clearcoat: 1.0 });
+  const statusGlow = new THREE.MeshBasicMaterial({ color: 0x22c8a8, transparent: true, opacity: 0.78 });
+  const crestGlow = new THREE.MeshBasicMaterial({ color: 0x7efcf0 });
+  materials.add(ceramic);
+  materials.add(deepNavy);
+  materials.add(statusGlow);
+  materials.add(crestGlow);
+
+  const add = (parent, geo, mat, pos, scale = [1, 1, 1]) => {
+    geometries.add(geo);
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(...pos);
+    m.scale.set(...scale);
+    parent.add(m);
+    return m;
+  };
+
+  const root = new THREE.Group();
+  const body = new THREE.Group();
+  root.add(body);
+  add(body, new THREE.SphereGeometry(1, 28, 20), ceramic, [0, 1.18, 0], [0.60, 0.78, 0.42]);
+
+  const head = new THREE.Group();
+  head.position.set(0, 2.08, 0);
+  body.add(head);
+  add(head, new THREE.SphereGeometry(1, 28, 20), ceramic, [0, 0.46, 0], [0.84, 0.62, 0.64]);
+  add(head, new THREE.SphereGeometry(1, 28, 20, Math.PI * 0.20, Math.PI * 0.60, Math.PI * 0.27, Math.PI * 0.44), visorScreenMat, [0, 0.46, 0.048], [0.86, 0.63, 0.66]);
+
+  const nodesByName = new Map([
+    ['BodyGroup', body],
+    ['HeadGroup', head],
+  ]);
+
+  for (const side of [-1, 1]) {
+    const tag = side < 0 ? 'L' : 'R';
+    const sh = new THREE.Group();
+    sh.position.set(side * 0.66, 1.66, 0.02);
+    body.add(sh);
+    add(sh, new THREE.CapsuleGeometry(0.12, 0.34, 6, 14), ceramic, [0, -0.26, 0]);
+    const el = new THREE.Group();
+    el.position.set(0, -0.52, 0);
+    sh.add(el);
+    add(el, new THREE.CapsuleGeometry(0.10, 0.28, 6, 14), ceramic, [0, -0.22, 0]);
+    const hand = new THREE.Group();
+    hand.position.set(0, -0.43, 0.02);
+    el.add(hand);
+    add(hand, new THREE.SphereGeometry(0.11, 14, 12), ceramic, [0, -0.05, 0]);
+    nodesByName.set(`Shoulder${tag}`, sh);
+    nodesByName.set(`Elbow${tag}`, el);
+    nodesByName.set(`Hand${tag}`, hand);
+  }
+
+  return {
+    root,
+    nodesByName,
+    materialsByName: new Map([
+      ['YaraaniStatusGlow', statusGlow],
+      ['YaraaniCrestGlow', crestGlow],
+    ]),
+    geometries,
+    materials,
+  };
+}
+
+export function mountRobotScene(container, options = {}) {
+  const modelUrl = options.modelUrl ?? DEFAULT_MODEL_URL;
   const renderTier = detectRenderTier(window);
   let renderer;
   try {
@@ -209,13 +338,14 @@ export function mountRobotScene(container) {
     });
   } catch {
     container.dataset.renderer = 'unavailable';
+    container.dataset.modelSource = 'svg-fallback';
     return {
       setState() {},
       setAnimationState() {},
       setExamStep() {},
       setSpeechLevelSource() {},
       setVisible() {},
-      getPerformanceStats: () => ({ tier: 'fallback', avgFrameMs: 0, framesRendered: 0, state: ROBOT_STATES.IDLE, active: false }),
+      getPerformanceStats: () => ({ tier: 'fallback', modelSource: 'svg-fallback', avgFrameMs: 0, framesRendered: 0, state: ROBOT_STATES.IDLE, active: false }),
       dispose() {},
     };
   }
@@ -223,128 +353,76 @@ export function mountRobotScene(container) {
   renderer.setPixelRatio(renderTier.maxDpr);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.16;
+  renderer.toneMappingExposure = 1.02;
   renderer.domElement.setAttribute('aria-hidden', 'true');
   container.appendChild(renderer.domElement);
   container.dataset.renderer = 'webgl';
   container.dataset.renderTier = renderTier.tier;
+  container.dataset.modelSource = 'loading';
 
   const scene = new THREE.Scene();
-  const camera = new THREE.PerspectiveCamera(32, 1, 0.1, 40);
-  camera.position.set(0, 1.92, 6.7);
-  camera.lookAt(0, 1.62, 0);
+  const envTarget = renderTier.tier !== 'low' ? createStudioEnvironment(renderer) : null;
+  if (envTarget) scene.environment = envTarget.texture;
 
-  // Calm studio 3-point healthcare lighting
-  scene.add(new THREE.HemisphereLight(0xf6ffff, 0x5c848d, 2.15));
+  const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 40);
+  camera.position.set(0, 1.66, 6.15);
+  camera.lookAt(0, 1.44, 0);
+
+  // Sculptural 3-point product studio lighting (balanced contrast so pearl ceramic models cleanly)
+  scene.add(new THREE.HemisphereLight(0xf0fafb, 0x264e5e, 0.95));
   for (const [color, power, pos] of [
-    [0xffffff, 2.85, [3.6, 6.5, 5.8]],
-    [0x76e8df, 2.15, [-4.2, 3.2, 2.2]],
-    [0xbce0ff, 2.45, [0, 4.8, -5.2]],
+    [0xfffbf5, 1.75, [3.4, 5.8, 5.2]],
+    [0x5ce2d6, 1.10, [-4.4, 2.8, 1.4]],
+    [0xb8e6ff, 1.55, [-0.6, 4.6, -5.0]],
   ]) {
     const light = new THREE.DirectionalLight(color, power);
     light.position.set(...pos);
     scene.add(light);
   }
 
-  const ceramic = new THREE.MeshPhysicalMaterial({
-    color: 0xf7fbfb,
-    roughness: 0.17,
-    metalness: 0.1,
-    clearcoat: 0.9,
-    clearcoatRoughness: 0.12,
-  });
-  const satinSilver = new THREE.MeshStandardMaterial({ color: 0x89b1b8, roughness: 0.28, metalness: 0.58 });
-  const deepNavy = new THREE.MeshPhysicalMaterial({
-    color: 0x0b2230,
-    roughness: 0.12,
-    metalness: 0.22,
-    clearcoat: 1,
-    clearcoatRoughness: 0.06,
-  });
-  const tealAccent = new THREE.MeshStandardMaterial({ color: 0x0a7478, roughness: 0.26, metalness: 0.28 });
-  const glowMat = new THREE.MeshBasicMaterial({ color: 0x7efcf0 });
-  const statusRingMat = new THREE.MeshBasicMaterial({ color: 0x22c8a8, transparent: true, opacity: 0.72 });
-  const jointMat = new THREE.MeshStandardMaterial({ color: 0x204252, roughness: 0.34, metalness: 0.48 });
-
   const faceCanvas = createFaceCanvas();
   const visorScreenMat = new THREE.MeshBasicMaterial({ map: faceCanvas.texture });
 
-  const geometries = new Set();
-  const materials = new Set([
-    ceramic, satinSilver, deepNavy, tealAccent, glowMat, statusRingMat, jointMat, visorScreenMat,
-  ]);
-  const segs = renderTier.tier === 'low' ? 24 : 44;
-  const mesh = (parent, geo, mat, pos, scale = [1, 1, 1], rot = [0, 0, 0]) => {
-    geometries.add(geo);
-    const m = new THREE.Mesh(geo, mat);
-    m.position.set(...pos);
-    m.scale.set(...scale);
-    m.rotation.set(...rot);
-    parent.add(m);
-    return m;
-  };
-
-  const body = new THREE.Group();
-  scene.add(body);
-
-  // Sculpted Yaraani companion torso + calm hover ring
-  mesh(body, new THREE.SphereGeometry(1, segs, 30), ceramic, [0, 1.18, 0], [0.64, 0.82, 0.44]);
-  mesh(body, new THREE.CylinderGeometry(0.42, 0.26, 0.36, segs), satinSilver, [0, 0.48, 0]);
-  mesh(body, new THREE.TorusGeometry(0.36, 0.036, 14, segs), statusRingMat, [0, 0.30, 0], [1, 1, 1], [Math.PI / 2, 0, 0]);
-
-  // Chest medical emblem with state-reactive halo
-  mesh(body, new THREE.CylinderGeometry(0.24, 0.24, 0.04, 32), deepNavy, [0, 1.32, 0.435], [1, 1, 1], [Math.PI / 2, 0, 0]);
-  mesh(body, new THREE.TorusGeometry(0.22, 0.022, 12, 32), statusRingMat, [0, 1.32, 0.458]);
-  mesh(body, new THREE.BoxGeometry(0.18, 0.055, 0.02), glowMat, [0, 1.32, 0.465]);
-  mesh(body, new THREE.BoxGeometry(0.055, 0.18, 0.02), glowMat, [0, 1.32, 0.465]);
-
-  // Neck collar
-  mesh(body, new THREE.CylinderGeometry(0.17, 0.21, 0.22, 24), satinSilver, [0, 1.98, 0]);
-
-  // Sculpted head + curved high-DPI digital visor
-  const head = new THREE.Group();
-  head.position.set(0, 2.12, 0);
-  body.add(head);
-  mesh(head, new THREE.SphereGeometry(1, segs, 32), ceramic, [0, 0.46, 0], [0.88, 0.66, 0.66]);
-  mesh(head, new THREE.SphereGeometry(1, segs, 30, Math.PI * 0.16, Math.PI * 0.68, Math.PI * 0.24, Math.PI * 0.50), deepNavy, [0, 0.46, 0.03], [0.89, 0.65, 0.67]);
-  const visorGeo = new THREE.SphereGeometry(1, segs, 30, Math.PI * 0.20, Math.PI * 0.60, Math.PI * 0.27, Math.PI * 0.44);
-  mesh(head, visorGeo, visorScreenMat, [0, 0.46, 0.048], [0.895, 0.652, 0.675]);
-
-  // Acoustic headset ear cups with subtle glow rings
-  for (const s of [-1, 1]) {
-    mesh(head, new THREE.CylinderGeometry(0.20, 0.22, 0.11, 24), satinSilver, [s * 0.87, 0.46, 0.01], [1, 1, 1], [0, 0, Math.PI / 2]);
-    mesh(head, new THREE.TorusGeometry(0.16, 0.022, 12, 28), statusRingMat, [s * 0.92, 0.46, 0.01], [1, 1, 1], [0, Math.PI / 2, 0]);
-    mesh(head, new THREE.CylinderGeometry(0.13, 0.13, 0.06, 20), tealAccent, [s * 0.93, 0.46, 0.01], [1, 1, 1], [0, 0, Math.PI / 2]);
-  }
-
-  // Articulated arms (shoulders, elbows, forearms, sculpted palms)
-  const arms = [-1, 1].map((s) => {
-    const shoulder = new THREE.Group();
-    shoulder.position.set(s * 0.69, 1.66, 0.02);
-    body.add(shoulder);
-    mesh(shoulder, new THREE.SphereGeometry(0.17, 20, 16), jointMat, [0, 0, 0]);
-    mesh(shoulder, new THREE.CapsuleGeometry(0.145, 0.36, 8, 20), ceramic, [0, -0.30, 0], [1, 1, 1.06]);
-
-    const elbow = new THREE.Group();
-    elbow.position.set(0, -0.58, 0);
-    shoulder.add(elbow);
-    mesh(elbow, new THREE.SphereGeometry(0.13, 20, 16), satinSilver, [0, 0, 0]);
-    mesh(elbow, new THREE.CapsuleGeometry(0.125, 0.28, 8, 20), ceramic, [0, -0.24, 0.02], [1, 1, 1.08]);
-
-    const hand = new THREE.Group();
-    hand.position.set(0, -0.47, 0.04);
-    elbow.add(hand);
-    mesh(hand, new THREE.SphereGeometry(1, 20, 16), ceramic, [0, -0.04, 0], [0.13, 0.15, 0.075]);
-    mesh(hand, new THREE.CapsuleGeometry(0.036, 0.09, 6, 12), ceramic, [s * -0.10, -0.02, 0.03], [1, 1, 1], [0, 0, s * 0.45]);
-    return { shoulder, elbow, hand };
-  });
-
-  // Ground reflection ellipse
   const shadowMat = new THREE.MeshBasicMaterial({ color: 0x0d4c54, transparent: true, opacity: 0.11, depthWrite: false });
-  materials.add(shadowMat);
+  const sharedGeos = new Set();
+  const sharedMats = new Set([visorScreenMat, shadowMat]);
   for (let i = 0; i < 4; i++) {
-    mesh(scene, new THREE.CircleGeometry(1, 36), shadowMat, [0, 0.02 + i * 0.001, 0], [0.72 + i * 0.14, 0.32 + i * 0.06, 1], [-Math.PI / 2, 0, 0]);
+    const g = new THREE.CircleGeometry(1, 36);
+    sharedGeos.add(g);
+    const m = new THREE.Mesh(g, shadowMat);
+    m.position.set(0, 0.02 + i * 0.001, 0);
+    m.scale.set(0.72 + i * 0.14, 0.32 + i * 0.06, 1);
+    m.rotation.set(-Math.PI / 2, 0, 0);
+    scene.add(m);
   }
+
+  let rig = null;
+  let modelSource = 'loading';
+  let loadController = new AbortController();
+
+  function attachRig(nextRig, sourceLabel) {
+    if (disposed) {
+      nextRig.geometries.forEach((g) => g.dispose());
+      nextRig.materials.forEach((m) => m.dispose());
+      return;
+    }
+    if (rig) {
+      scene.remove(rig.root);
+      rig.geometries.forEach((g) => g.dispose());
+      rig.materials.forEach((m) => m.dispose());
+    }
+    rig = nextRig;
+    modelSource = sourceLabel;
+    container.dataset.modelSource = sourceLabel;
+    scene.add(rig.root);
+    renderPose(performance.now(), true);
+  }
+
+  void loadYaraaniGlb(modelUrl, { visorMaterial: visorScreenMat, signal: loadController.signal })
+    .then((loaded) => attachRig(loaded, 'glb'))
+    .catch(() => {
+      if (!disposed) attachRig(buildFallbackRig(visorScreenMat), 'fallback');
+    });
 
   let readSpeechLevel = () => 0;
   let rawVoiceState = 'inactive';
@@ -399,36 +477,14 @@ export function mountRobotScene(container) {
     const motion = reduced.matches ? 0 : 1;
     const d = lastFrameMs ? Math.min(0.1, (ms - lastFrameMs) / 1000) : 0.016;
     lastFrameMs = ms;
-    const k = instant ? 1 : 1 - Math.exp(-7.5 * d);
+    const k = instant ? 1 : 1 - Math.exp(-7.2 * d);
 
-    // Subtle breathing / hover levitation
-    body.position.y = motion * 0.042 * Math.sin(t * 1.8);
-
-    // State-reactive halo & chest emblem color
-    const hex = haloHexForState(animState);
-    statusRingMat.color.setHex(hex);
-    glowMat.color.setHex(animState === ROBOT_STATES.EMERGENCY ? 0xff9d95 : 0x7efcf0);
-    statusRingMat.opacity =
-      animState === ROBOT_STATES.SPEAKING
-        ? 0.65 + 0.3 * smoothLevel
-        : animState === ROBOT_STATES.EMERGENCY
-          ? 0.72 + 0.25 * Math.sin(t * 5.2)
-          : 0.58 + 0.15 * Math.sin(t * 2.2);
-
-    // Head pose
-    const hp = headPoses[animState] ?? headPoses[ROBOT_STATES.IDLE];
-    head.rotation.z = THREE.MathUtils.lerp(head.rotation.z, hp[0] + motion * 0.025 * Math.sin(t * 1.25), k);
-    head.rotation.y = THREE.MathUtils.lerp(head.rotation.y, hp[1] + motion * 0.04 * Math.sin(t * 0.8), k);
-    head.rotation.x = THREE.MathUtils.lerp(head.rotation.x, hp[2] + motion * 0.018 * Math.sin(t * 1.6), k);
-
-    // Organic blinking
     if (motion && t >= nextBlinkAt) {
       blinkUntil = t + 0.14;
       nextBlinkAt = t + 2.7 + Math.random() * 2.9;
     }
     const blink = t < blinkUntil ? 0.12 : 1.0;
 
-    // Gaze
     const targetGazeX =
       animState === ROBOT_STATES.THINKING || animState === ROBOT_STATES.CONNECTION_RECOVERY
         ? 0.5 * Math.sin(t * 0.9)
@@ -444,7 +500,6 @@ export function mountRobotScene(container) {
     gazeX = THREE.MathUtils.lerp(gazeX, targetGazeX, k * 0.85);
     gazeY = THREE.MathUtils.lerp(gazeY, targetGazeY, k * 0.85);
 
-    // Audio-driven mouth level (real Web Audio RMS only)
     const rawLevel =
       (animState === ROBOT_STATES.SPEAKING || animState === ROBOT_STATES.EMERGENCY) && motion
         ? THREE.MathUtils.clamp(readSpeechLevel(), 0, 1)
@@ -462,45 +517,86 @@ export function mountRobotScene(container) {
       t,
     });
 
-    // Restrained, purposeful arm gestures per interaction state
-    for (let i = 0; i < 2; i++) {
-      const s = i === 0 ? -1 : 1; // left=-1, right=+1
-      const a = arms[i];
-      let shZ = s * 0.18;
-      let shX = 0;
-      let elX = -0.14;
+    if (rig) {
+      const body = rig.nodesByName.get('BodyGroup');
+      const head = rig.nodesByName.get('HeadGroup');
+      const statusRingMat = rig.materialsByName.get('YaraaniStatusGlow');
+      const crestGlowMat = rig.materialsByName.get('YaraaniCrestGlow');
 
-      if (animState === ROBOT_STATES.EMERGENCY) {
-        shZ = s * 0.26; shX = -0.25; elX = -0.52;
-      } else if (animState === ROBOT_STATES.PRESENTING_RESULTS && i === 1) {
-        shZ = 0.96; shX = -0.16; elX = -0.74;
-      } else if (animState === ROBOT_STATES.GREETING && i === 1 && motion) {
-        shZ = 1.34 + 0.16 * Math.sin(t * 5.6); shX = -0.20; elX = -0.92;
-      } else if (animState === ROBOT_STATES.GUIDING_EXAM) {
-        shZ = s * 0.38; shX = -0.32 + motion * 0.06 * Math.sin(t * 2.4); elX = -0.58;
-      } else if (animState === ROBOT_STATES.WAITING_MEASUREMENTS) {
-        if (examStep === 'temperature' && i === 1) {
-          shZ = 0.52; shX = -0.58; elX = -0.44;
-        } else {
-          shZ = s * 0.30; shX = -0.34; elX = -0.78;
-        }
-      } else if (animState === ROBOT_STATES.INTERRUPTED) {
-        shZ = s * 0.24; shX = -0.16; elX = -0.36;
-      } else if (animState === ROBOT_STATES.SPEAKING) {
-        shZ = s * (0.24 + motion * (0.08 + 0.12 * smoothLevel) * Math.sin(t * 3.0 + i * 1.4));
-        shX = -0.10 - motion * 0.10 * smoothLevel;
-        elX = -0.24 - motion * 0.16 * Math.abs(Math.sin(t * 2.6 + i));
-      } else if (animState === ROBOT_STATES.LISTENING) {
-        shZ = s * 0.21; shX = -0.09; elX = -0.22;
-      } else if (animState === ROBOT_STATES.THINKING) {
-        shZ = s * 0.20; shX = i === 1 ? -0.42 : -0.06; elX = i === 1 ? -0.90 : -0.16;
-      } else if (animState === ROBOT_STATES.CONNECTION_RECOVERY) {
-        shZ = s * 0.22; shX = -0.14; elX = -0.30;
+      if (body) {
+        body.position.y = motion * 0.040 * Math.sin(t * 1.75);
       }
 
-      a.shoulder.rotation.z = THREE.MathUtils.lerp(a.shoulder.rotation.z, shZ, k);
-      a.shoulder.rotation.x = THREE.MathUtils.lerp(a.shoulder.rotation.x, shX, k);
-      a.elbow.rotation.x = THREE.MathUtils.lerp(a.elbow.rotation.x, elX, k);
+      if (statusRingMat) {
+        statusRingMat.color.setHex(haloHexForState(animState));
+        statusRingMat.opacity =
+          animState === ROBOT_STATES.SPEAKING
+            ? 0.65 + 0.3 * smoothLevel
+            : animState === ROBOT_STATES.EMERGENCY
+              ? 0.72 + 0.25 * Math.sin(t * 5.0)
+              : 0.60 + 0.16 * Math.sin(t * 2.1);
+      }
+      if (crestGlowMat) {
+        crestGlowMat.color.setHex(animState === ROBOT_STATES.EMERGENCY ? 0xff9f96 : 0x7efcf0);
+      }
+
+      if (head) {
+        const hp = headPoses[animState] ?? headPoses[ROBOT_STATES.IDLE];
+        head.rotation.z = THREE.MathUtils.lerp(head.rotation.z, hp[0] + motion * 0.024 * Math.sin(t * 1.2), k);
+        head.rotation.y = THREE.MathUtils.lerp(head.rotation.y, hp[1] + motion * 0.038 * Math.sin(t * 0.8), k);
+        head.rotation.x = THREE.MathUtils.lerp(head.rotation.x, hp[2] + motion * 0.018 * Math.sin(t * 1.55), k);
+      }
+
+      for (const side of [-1, 1]) {
+        const tag = side < 0 ? 'L' : 'R';
+        const isRight = side > 0;
+        const sh = rig.nodesByName.get(`Shoulder${tag}`);
+        const el = rig.nodesByName.get(`Elbow${tag}`);
+        const hand = rig.nodesByName.get(`Hand${tag}`);
+        const fingers = rig.nodesByName.get(`Fingers${tag}`);
+        if (!sh || !el) continue;
+
+        let shZ = side * 0.22;
+        let shX = -0.06;
+        let elX = -0.22;
+        let handZ = side * -0.06;
+        let fingerCurl = -0.22; // gentle natural resting curl
+
+        if (animState === ROBOT_STATES.EMERGENCY) {
+          shZ = side * 0.24; shX = -0.24; elX = -0.52; fingerCurl = -0.05;
+        } else if (animState === ROBOT_STATES.PRESENTING_RESULTS && isRight) {
+          shZ = 0.92; shX = -0.18; elX = -0.72; handZ = 0.22; fingerCurl = 0.10;
+        } else if (animState === ROBOT_STATES.GREETING && isRight && motion) {
+          shZ = 1.32 + 0.15 * Math.sin(t * 5.2); shX = -0.20; elX = -0.90; handZ = 0.16 * Math.sin(t * 5.2); fingerCurl = 0.12;
+        } else if (animState === ROBOT_STATES.GUIDING_EXAM) {
+          shZ = side * 0.36; shX = -0.32 + motion * 0.06 * Math.sin(t * 2.3); elX = -0.58; fingerCurl = 0.06;
+        } else if (animState === ROBOT_STATES.WAITING_MEASUREMENTS) {
+          if (examStep === 'temperature' && isRight) {
+            shZ = 0.50; shX = -0.56; elX = -0.42; fingerCurl = 0.08;
+          } else {
+            shZ = side * 0.28; shX = -0.34; elX = -0.76; fingerCurl = 0.04;
+          }
+        } else if (animState === ROBOT_STATES.INTERRUPTED) {
+          shZ = side * 0.24; shX = -0.16; elX = -0.36; fingerCurl = 0.02;
+        } else if (animState === ROBOT_STATES.SPEAKING) {
+          shZ = side * (0.23 + motion * (0.07 + 0.11 * smoothLevel) * Math.sin(t * 2.9 + (isRight ? 1.4 : 0)));
+          shX = -0.10 - motion * 0.10 * smoothLevel;
+          elX = -0.24 - motion * 0.15 * Math.abs(Math.sin(t * 2.5 + (isRight ? 1 : 0)));
+          fingerCurl = -0.08 + 0.12 * smoothLevel;
+        } else if (animState === ROBOT_STATES.LISTENING) {
+          shZ = side * 0.20; shX = -0.09; elX = -0.22; fingerCurl = -0.14;
+        } else if (animState === ROBOT_STATES.THINKING) {
+          shZ = side * 0.19; shX = isRight ? -0.42 : -0.06; elX = isRight ? -0.90 : -0.16; fingerCurl = isRight ? -0.30 : -0.20;
+        } else if (animState === ROBOT_STATES.CONNECTION_RECOVERY) {
+          shZ = side * 0.22; shX = -0.14; elX = -0.30;
+        }
+
+        sh.rotation.z = THREE.MathUtils.lerp(sh.rotation.z, shZ, k);
+        sh.rotation.x = THREE.MathUtils.lerp(sh.rotation.x, shX, k);
+        el.rotation.x = THREE.MathUtils.lerp(el.rotation.x, elX, k);
+        if (hand) hand.rotation.z = THREE.MathUtils.lerp(hand.rotation.z, handZ, k);
+        if (fingers) fingers.rotation.x = THREE.MathUtils.lerp(fingers.rotation.x, fingerCurl, k);
+      }
     }
 
     renderer.render(scene, camera);
@@ -515,7 +611,7 @@ export function mountRobotScene(container) {
     if (!w || !h) return;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
-    camera.position.z = camera.aspect < 0.85 ? 8.1 : 6.7;
+    camera.position.z = camera.aspect < 0.85 ? 7.45 : 6.15;
     camera.updateProjectionMatrix();
     renderPose(performance.now(), true);
   }
@@ -627,6 +723,7 @@ export function mountRobotScene(container) {
       return {
         tier: renderTier.tier,
         maxDpr: renderTier.maxDpr,
+        modelSource,
         framesRendered,
         avgFrameMs: framesRendered > 0 ? Number((totalFrameWorkMs / framesRendered).toFixed(2)) : 0,
         state: animState,
@@ -636,6 +733,7 @@ export function mountRobotScene(container) {
     },
     dispose() {
       disposed = true;
+      loadController.abort();
       cancelAnimationFrame(raf);
       raf = 0;
       observer.disconnect();
@@ -643,9 +741,16 @@ export function mountRobotScene(container) {
       if (typeof reduced.removeEventListener === 'function') {
         reduced.removeEventListener('change', onReducedChange);
       }
+      if (rig) {
+        scene.remove(rig.root);
+        rig.geometries.forEach((g) => g.dispose());
+        rig.materials.forEach((m) => m.dispose());
+        rig = null;
+      }
       faceCanvas.texture.dispose();
-      geometries.forEach((g) => g.dispose());
-      materials.forEach((m) => m.dispose());
+      sharedGeos.forEach((g) => g.dispose());
+      sharedMats.forEach((m) => m.dispose());
+      envTarget?.dispose();
       renderer.dispose();
       renderer.domElement.remove();
     },

@@ -1475,3 +1475,83 @@ test('P15: robotStateMachine resolves all 11 interaction states with strict prio
   assert.ok(tokensCss.includes('--yr-teal-600') && tokensCss.includes('prefers-reduced-motion'));
   assert.equal(/https?:\/\//i.test(tokensCss), false, 'tokens.css must have zero external URLs');
 });
+
+test('P15-B: original self-hosted Yaraani GLB parses cleanly with full articulated rig, provenance, and safe error handling', async () => {
+  const { parseGlbArrayBuffer, buildThreeRigFromGlb, loadYaraaniGlb } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/glbLoader.js'
+  );
+  const THREE = await import('../../src/MediCareAI.Api/wwwroot/vendor/three.module.min.js');
+
+  const glbPath = path.join(WWWROOT, 'models', 'yaraani-character.glb');
+  assert.equal(fs.existsSync(glbPath), true, 'Self-hosted GLB asset must exist');
+  const glbBytes = fs.readFileSync(glbPath);
+  assert.ok(glbBytes.byteLength > 50_000, 'GLB asset should contain rich articulated geometry');
+  assert.ok(glbBytes.byteLength <= 3 * 1024 * 1024, `GLB must be <= 3 MB, got ${glbBytes.byteLength} bytes`);
+
+  const provenancePath = path.join(WWWROOT, 'models', 'YARAANI-MODEL-PROVENANCE.md');
+  assert.equal(fs.existsSync(provenancePath), true, 'Model provenance file must exist');
+  const provenance = fs.readFileSync(provenancePath, 'utf8');
+  assert.match(provenance, /generate_yaraani_glb\.py/);
+
+  const arrayBuffer = glbBytes.buffer.slice(glbBytes.byteOffset, glbBytes.byteOffset + glbBytes.byteLength);
+  const parsed = parseGlbArrayBuffer(arrayBuffer);
+  assert.equal(parsed.gltf.asset.version, '2.0');
+  assert.ok(parsed.gltf.nodes.length >= 30, 'Expected articulated multi-node rig');
+  assert.ok(parsed.gltf.meshes.length >= 20, 'Expected distinct sculpted parts');
+
+  const faceTex = new THREE.DataTexture(new Uint8Array(16), 2, 2);
+  const visorMat = new THREE.MeshBasicMaterial({ map: faceTex });
+  const rig = buildThreeRigFromGlb(arrayBuffer, { visorMaterial: visorMat });
+
+  // Verify every named articulation & visual part required by robotScene.js exists
+  for (const requiredNode of [
+    'YaraaniRoot',
+    'BodyGroup',
+    'TorsoShell',
+    'ChestCrest',
+    'HoverHalo',
+    'HeadGroup',
+    'HeadShell',
+    'FaceVisor',
+    'EarRingL',
+    'EarRingR',
+    'ShoulderL',
+    'ShoulderR',
+    'ElbowL',
+    'ElbowR',
+    'HandL',
+    'HandR',
+    'FingersL',
+    'FingersR',
+    'ThumbL',
+    'ThumbR',
+  ]) {
+    assert.ok(rig.nodesByName.has(requiredNode), `Missing required GLB rig node: ${requiredNode}`);
+  }
+
+  // Verify visor mesh receives the live digital face texture and has UVs
+  const visorNode = rig.nodesByName.get('FaceVisor');
+  const visorMesh = visorNode.children.find((c) => c.isMesh);
+  assert.ok(visorMesh, 'FaceVisor node must contain a Mesh');
+  assert.ok(visorMesh.geometry.getAttribute('uv'), 'FaceVisor must include UV coordinates');
+  assert.equal(visorMesh.material, visorMat, 'FaceVisor must bind the live digital face visorMaterial');
+
+  // Verify complete disposal tracks all geometries & materials cleanly
+  assert.ok(rig.geometries.size >= 20);
+  assert.ok(rig.materials.size >= 5);
+  rig.geometries.forEach((g) => g.dispose());
+  rig.materials.forEach((m) => m.dispose());
+  visorMat.dispose();
+  faceTex.dispose();
+
+  // Verify corrupt/truncated GLB buffers throw clean descriptive errors
+  assert.throws(() => parseGlbArrayBuffer(new ArrayBuffer(8)), /Invalid GLB/i);
+  assert.throws(() => parseGlbArrayBuffer(new Uint8Array(32).buffer), /corrupt GLB|Unsupported/i);
+
+  // Verify HTTP failure rejects cleanly so robotScene.js can engage graceful fallback
+  const failingFetch = async () => new Response('Not Found', { status: 404 });
+  await assert.rejects(
+    () => loadYaraaniGlb('/models/missing.glb', { fetchImpl: failingFetch }),
+    /HTTP 404/,
+  );
+});

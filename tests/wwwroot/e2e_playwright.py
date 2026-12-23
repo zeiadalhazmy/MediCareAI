@@ -827,6 +827,12 @@ def main() -> int:
         view.locator("#login-form button[type='submit']").click()
         view.locator("#product-avatar").wait_for(state="visible", timeout=15000)
         view.locator("#product-avatar[data-renderer]").wait_for(state="visible", timeout=20000)
+        wait_until(
+            view,
+            lambda: view.locator("#product-avatar").get_attribute("data-model-source") == "glb",
+            15.0,
+            "Expected self-hosted Yaraani GLB character to load (data-model-source='glb')",
+        )
         assert "يرعاني" in view.title(), f"Expected Yaraani title, got: {view.title()}"
         assert "يرعاني" in view.content() and "نرعاك بين أهلك" in view.content(), "Expected Yaraani identity & slogan in product UI"
         assert view.locator("#panel-slot-voice").is_visible()
@@ -834,11 +840,12 @@ def main() -> int:
         renderer = view.locator("#product-avatar").get_attribute("data-renderer")
         assert renderer == "webgl", "Product must render the articulated WebGL robot in Chromium"
         assert view.locator("#product-avatar canvas").count() == 1
-        # P15: Verify real WebGL performance stats and zero horizontal overflow on desktop
+        # P15 / P15-B: Verify real WebGL GLB performance stats and zero horizontal overflow on desktop
         view.wait_for_timeout(200)
         stats_active = view.evaluate("() => window.__yaraaniRobotStats?.() ?? null")
         assert stats_active and stats_active["framesRendered"] >= 1, f"Expected WebGL frames rendered: {stats_active}"
-        print(f"P15 WebGL stats (desktop active): {stats_active}")
+        assert stats_active.get("modelSource") == "glb", f"Expected modelSource='glb', got: {stats_active}"
+        print(f"P15-B WebGL GLB stats (desktop active): {stats_active}")
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Desktop Robot horizontal overflow"
 
         view.locator("[data-tab='home']").click()
@@ -949,6 +956,24 @@ def main() -> int:
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Summaries horizontal overflow"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-09-summaries-mobile.png"))
+
+        # P15-B: Verify graceful procedural fallback when GLB asset fails to load (zero uncaught errors)
+        view.set_viewport_size({"width": 1280, "height": 860})
+        view.route("**/models/yaraani-character.glb", lambda route: route.abort())
+        view.goto(base_url, wait_until="networkidle")
+        view.locator("#product-avatar").wait_for(state="visible", timeout=15000)
+        wait_until(
+            view,
+            lambda: view.locator("#product-avatar").get_attribute("data-model-source") == "fallback",
+            15.0,
+            "Expected graceful procedural fallback (data-model-source='fallback') when GLB fails to load",
+        )
+        fallback_stats = view.evaluate("() => window.__yaraaniRobotStats?.() ?? null")
+        assert fallback_stats and fallback_stats.get("modelSource") == "fallback", f"Unexpected fallback stats: {fallback_stats}"
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p15b-glb-fallback-desktop.png"))
+        view.unroute("**/models/yaraani-character.glb")
+
         product.close()
         browser.close()
 

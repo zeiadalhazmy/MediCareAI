@@ -492,12 +492,12 @@
   border: 1px solid #cee5e1;
   border-radius: 18px;
   padding: 9px 16px;
-  line-height: 1.5;
+  line-height: 1.55;
   font-size: clamp(14px, 1.45vw, 17px);
   font-weight: 600;
   color: #163d44;
-  max-height: 78px;
-  overflow: hidden;
+  max-height: 98px;
+  overflow-y: auto;
   box-shadow: 0 4px 18px rgba(25, 84, 88, 0.1);
   z-index: 3;
 }
@@ -785,6 +785,15 @@
   outline-offset: 3px;
 }
 
+@media (max-width: 960px) {
+  .product-result {
+    right: 2.5%;
+    min-width: 136px;
+    max-width: 175px;
+    padding: 10px 12px;
+  }
+}
+
 @media (max-width: 680px) {
   .product-experience { padding: 0 10px 80px; }
   .product-header-main { padding: 8px 2px; }
@@ -796,21 +805,40 @@
     height: clamp(290px, calc(100dvh - 205px), 520px);
     border-radius: 22px;
   }
-  .product-avatar { inset: 10px 0 46px; }
+  .product-avatar { inset: 8px 0 112px; }
   .product-stage-top { inset: 10px 10px auto; }
   .product-status { font-size: 11px; padding: 4px 8px; }
-  .product-subtitle { font-size: 13px; padding: 7px 12px; width: 92%; bottom: 8px; }
-  .product-result {
-    right: 3%;
-    top: auto;
-    bottom: 72px;
-    transform: none;
-    max-width: 150px;
-    min-width: 118px;
-    padding: 8px 10px;
+  .product-subtitle { font-size: 12.5px; padding: 6px 11px; width: 94%; bottom: 8px; max-height: 60px; }
+  .product-guided-progress {
+    width: 94%;
+    bottom: 132px;
+    padding: 5px 10px;
+    border-radius: 12px;
     font-size: 11px;
   }
-  .product-result strong { font-size: 16px; }
+  .product-guided-progress span { font-size: 11.5px; }
+  .product-result {
+    left: 3%;
+    right: 3%;
+    top: auto;
+    bottom: 66px;
+    transform: none;
+    max-width: none;
+    min-width: 0;
+    padding: 7px 10px;
+    border-radius: 14px;
+    font-size: 10.5px;
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px 8px;
+    align-items: center;
+  }
+  .product-result-head {
+    grid-column: 1 / -1;
+    font-size: 10px;
+  }
+  .product-result strong { font-size: 14px; }
+  .product-result small { display: none; }
   .product-experience .mobile-tab { font-size: 11px; }
   .product-home-hero { padding: 18px; }
   .product-home-hero h2 { font-size: 20px; }

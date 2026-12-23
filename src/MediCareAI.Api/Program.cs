@@ -8,6 +8,7 @@ using MediCareAI.Infrastructure.Ai;
 using MediCareAI.Infrastructure.Mqtt;
 using MediCareAI.Infrastructure.Persistence;
 using MediCareAI.Infrastructure.Security;
+using Microsoft.AspNetCore.StaticFiles;
 using Microsoft.Extensions.FileProviders;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -145,8 +146,10 @@ var webRoot = Directory.Exists(Path.Combine(builder.Environment.ContentRootPath,
 if (Directory.Exists(webRoot))
 {
     var fileProvider = new PhysicalFileProvider(webRoot);
+    var contentTypes = new FileExtensionContentTypeProvider();
+    contentTypes.Mappings[".glb"] = "model/gltf-binary";
     app.UseDefaultFiles(new DefaultFilesOptions { FileProvider = fileProvider });
-    app.UseStaticFiles(new StaticFileOptions { FileProvider = fileProvider });
+    app.UseStaticFiles(new StaticFileOptions { FileProvider = fileProvider, ContentTypeProvider = contentTypes });
 }
 
 app.UseWebSockets(new WebSocketOptions

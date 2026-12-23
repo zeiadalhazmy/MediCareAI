@@ -148,6 +148,8 @@ jobs:
           test -f "$pub_dir/wwwroot/index.html"
           test -f "$pub_dir/wwwroot/vendor/signalr.min.js"
           test -f "$pub_dir/wwwroot/vendor/SIGNALR-NOTICE.md"
+          test -f "$pub_dir/wwwroot/models/yaraani-character.glb"
+          test -f "$pub_dir/wwwroot/models/YARAANI-MODEL-PROVENANCE.md"
           export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
           export MEDICARE_ADMIN_USERNAME=admin
           export MEDICARE_ADMIN_PASSWORD=$(openssl rand -hex 16)

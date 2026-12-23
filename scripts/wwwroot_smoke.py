@@ -30,6 +30,8 @@ JS_MODULES = [
     "/js/main.js",
     "/js/identity.js",
     "/js/robotStateMachine.js",
+    "/js/glbLoader.js",
+    "/js/robotScene.js",
     "/js/app.js",
     "/js/api.js",
     "/js/realtime.js",
@@ -171,7 +173,7 @@ def main() -> int:
     assert headers.get("x-frame-options", "").upper() == "DENY", "Missing X-Frame-Options"
 
     # 2. Local SignalR + license notice + CSS + ES Modules (200 & zero secrets)
-    for asset in ["/vendor/signalr.min.js", "/vendor/SIGNALR-NOTICE.md", "/css/app.css", *JS_MODULES]:
+    for asset in ["/vendor/signalr.min.js", "/vendor/SIGNALR-NOTICE.md", "/css/app.css", "/css/tokens.css", *JS_MODULES]:
         st, _, body = request_raw(anon_opener, "GET", f"{base}{asset}")
         assert st == 200, f"GET {asset} returned {st}"
         assert len(body) > 50, f"Asset {asset} unexpectedly empty"
@@ -180,6 +182,17 @@ def main() -> int:
         if asset.startswith("/js/"):
             for secret in FORBIDDEN_ASSET_SUBSTRINGS:
                 assert secret.lower() not in body.lower(), f"Asset {asset} leaked forbidden token {secret}"
+
+    # 2b. Self-hosted Yaraani GLB 3D character asset (200, model/gltf-binary, valid GLB magic, <= 3 MB)
+    glb_req = urllib.request.Request(f"{base}/models/yaraani-character.glb", method="GET")
+    with anon_opener.open(glb_req, timeout=10) as glb_resp:
+        glb_status = glb_resp.status
+        glb_ct = glb_resp.headers.get("Content-Type", "")
+        glb_bytes = glb_resp.read()
+    assert glb_status == 200, f"GET /models/yaraani-character.glb returned {glb_status}"
+    assert "model/gltf-binary" in glb_ct, f"Unexpected GLB content-type: {glb_ct!r}"
+    assert glb_bytes[:4] == b"glTF", "GLB asset missing glTF magic header"
+    assert 50_000 < len(glb_bytes) <= 3 * 1024 * 1024, f"Unexpected GLB size: {len(glb_bytes)} bytes"
 
     # 3. Same-Origin Admin Cookie Login -> register device
     admin_opener, admin_jar = make_opener(ssl_ctx)

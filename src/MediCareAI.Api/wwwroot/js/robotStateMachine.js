@@ -39,7 +39,7 @@ export function resolveRobotAnimationState({
   if (hasActiveExam && (examStep === 'temperature' || examStep === 'pulse')) {
     return ROBOT_STATES.WAITING_MEASUREMENTS;
   }
-  if (hasActiveExam && examStep === 'presence') {
+  if (hasActiveExam) {
     return ROBOT_STATES.GUIDING_EXAM;
   }
   if (voiceStatus === 'listening' || voiceStatus === 'user_speaking' || voiceStatus === 'confirming') {
