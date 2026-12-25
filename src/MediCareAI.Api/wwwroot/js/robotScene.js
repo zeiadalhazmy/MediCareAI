@@ -644,6 +644,8 @@ export function mountRobotScene(container, options = {}) {
   function resume() {
     if (!visible || disposed || document.hidden) return;
     if (reduced.matches) {
+      cancelAnimationFrame(raf);
+      raf = 0;
       size();
       return;
     }
@@ -691,7 +693,11 @@ export function mountRobotScene(container, options = {}) {
       if (nextAnim !== animState) {
         animState = nextAnim;
         container.dataset.robotState = animState;
-        if (reduced.matches && visible && !disposed) renderPose(performance.now(), true);
+        if (reduced.matches) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+          if (visible && !disposed) renderPose(performance.now(), true);
+        }
       }
     },
     setAnimationState(nextAnim, rawVoice = null) {
@@ -700,7 +706,11 @@ export function mountRobotScene(container, options = {}) {
       if (resolved !== animState) {
         animState = resolved;
         container.dataset.robotState = animState;
-        if (reduced.matches && visible && !disposed) renderPose(performance.now(), true);
+        if (reduced.matches) {
+          cancelAnimationFrame(raf);
+          raf = 0;
+          if (visible && !disposed) renderPose(performance.now(), true);
+        }
       }
     },
     setExamStep(stepKey) {

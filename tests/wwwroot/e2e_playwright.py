@@ -900,14 +900,27 @@ def main() -> int:
         assert view.locator("#product-spoken-caption").is_visible()
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-robot-product-desktop.png"))
-        # P15: Verify reduced-motion accessibility disables continuous RAF loop cleanly
+        # P15: Verify reduced-motion accessibility deterministically stops continuous RAF loop (zero extra frames)
         view.emulate_media(reduced_motion="reduce")
-        view.wait_for_timeout(120)
-        stats_reduced = view.evaluate("() => window.__yaraaniRobotStats?.() ?? null")
-        assert stats_reduced and stats_reduced["reducedMotion"] is True and stats_reduced["active"] is False, (
-            f"Reduced-motion must stop continuous WebGL RAF loop: {stats_reduced}"
+        wait_until(
+            view,
+            lambda: view.evaluate("() => { const s = window.__yaraaniRobotStats?.(); return Boolean(s && s.reducedMotion === true && s.active === false); }"),
+            5.0,
+            "Reduced-motion must stop continuous WebGL RAF loop",
+        )
+        frozen_frames = view.evaluate("() => window.__yaraaniRobotStats?.()?.framesRendered ?? -1")
+        view.wait_for_timeout(300)
+        stats_after_freeze = view.evaluate("() => window.__yaraaniRobotStats?.() ?? null")
+        assert stats_after_freeze and stats_after_freeze["active"] is False and stats_after_freeze["framesRendered"] == frozen_frames, (
+            f"Continuous WebGL RAF loop must remain halted under reduced-motion: before={frozen_frames}, after={stats_after_freeze}"
         )
         view.emulate_media(reduced_motion="no-preference")
+        wait_until(
+            view,
+            lambda: view.evaluate("() => { const s = window.__yaraaniRobotStats?.(); return Boolean(s && s.reducedMotion === false && s.active === true); }"),
+            5.0,
+            "Disabling reduced-motion must resume continuous WebGL RAF loop cleanly",
+        )
 
         # P16: Verify automatic microphone suspension during active measurement + UI safety escape controls
         if device_key:
@@ -929,7 +942,7 @@ def main() -> int:
             p16_sid = (hb_sess.get("activeSession") or {}).get("id")
             assert p16_sid, f"Expected active session id in P16 E2E: {hb_sess}"
 
-            # Send 2 fresh presence observations -> enters Step 2 (temperature acquisition -> mic suspended)
+            # Send 2 distinct fresh presence observations -> enters Step 2 (temperature acquisition -> mic suspended)
             for idx in range(2):
                 r_p16 = product.request.post(
                     f"{base_url}/api/v1/simulation/readings",
@@ -942,7 +955,7 @@ def main() -> int:
                     }),
                 )
                 assert r_p16.status in (200, 201)
-                view.wait_for_timeout(120)
+                view.wait_for_timeout(350)
 
             wait_until(
                 view,
@@ -951,6 +964,8 @@ def main() -> int:
                 "Expected automatic microphone suspension indicator during measurement acquisition",
             )
             assert "جارٍ القياس، يرجى الثبات." in view.locator("#product-guided-progress").inner_text()
+            if shot_dir:
+                view.screenshot(path=str(shot_dir / "p16-exam-suspended-desktop.png"))
 
             # Verify emergency escape button works immediately during suspended measurement
             view.locator("#product-exam-links [data-action='trigger-emergency-help']").click()
