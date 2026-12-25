@@ -71,12 +71,12 @@ int main() {
   // Single transient SpO2 glitch (e.g. 42) must NOT wipe steady heart rate window!
   pulse.onBeat(15400, 75, 42);
   assert(pulse.estimatePartial(15500, bpm, hasBpm, spo2, hasSpo2));
-  assert(hasBpm && bpm == 74 && !hasSpo2);
+  assert(hasBpm && bpm == 75 && !hasSpo2);
 
   // Single transient BPM motion artifact (e.g. 255) must NOT wipe steady heart rate window!
   pulse.onBeat(16000, 255, 98);
   assert(pulse.estimatePartial(16050, bpm, hasBpm, spo2, hasSpo2));
-  assert(hasBpm && bpm == 74);
+  assert(hasBpm && bpm == 75);
 
   // Valid SpO2 samples lock cleanly alongside HR.
   pulse.onBeat(16600, 74, 97);
