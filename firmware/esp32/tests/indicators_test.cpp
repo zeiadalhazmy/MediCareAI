@@ -261,8 +261,44 @@ int main() {
     assert(!tracker.observeHeartbeat(s4, "", ""));
     assert(!tracker.observeHeartbeat("", "", ""));
     assert(tracker.completedCount() == 2);
+
+    // P16: Session ended due to timeout -> MUST NOT fire completion alert
+    assert(!tracker.observeHeartbeat(s4, "", ""));
+    assert(!tracker.observeHeartbeat("", s4, "timed_out"));
+    assert(tracker.completedCount() == 2);
   }
 
-  std::cout << "PASS Indicators state transitions, timing, wrap-around, polarity, and session completion tracking\n";
+  // 8. P16: Confirmed completion arriving while technical-failure chirp is active is queued (not silently dropped)
+  {
+    HardwareConfig cfg{};
+    cfg.buzzerEnabled = true;
+    cfg.buzzerMode = BuzzerMode::Active;
+    Controller ctrl(cfg);
+    ctrl.reset(0);
+
+    Input in{};
+    in.network = NetworkState::ConnectionLost;
+    auto failStart = ctrl.update(in, 1000);
+    assert(failStart.triggeredEvent == BuzzerEvent::TechnicalFailure && failStart.buzzerDriveOn);
+
+    // Connection recovers and reports confirmed completion mid-chirp (at t=1150, failure ends at 1340)
+    in.network = NetworkState::Connected;
+    in.completedExamSeq = 1;
+    auto midChirp = ctrl.update(in, 1150);
+    assert(midChirp.activeEvent == BuzzerEvent::TechnicalFailure);
+    assert(midChirp.triggeredEvent == BuzzerEvent::None);
+
+    // Once failure chirp finishes at t=1340, confirmed completion fires cleanly once
+    auto compStart = ctrl.update(in, 1340);
+    assert(compStart.triggeredEvent == BuzzerEvent::ExamCompleted && compStart.buzzerDriveOn);
+
+    // Finishes cleanly at t=1520 and never repeats
+    auto compDone = ctrl.update(in, 1520);
+    assert(!compDone.buzzerDriveOn && compDone.activeEvent == BuzzerEvent::None);
+    auto later = ctrl.update(in, 2500);
+    assert(!later.buzzerDriveOn && later.triggeredEvent == BuzzerEvent::None);
+  }
+
+  std::cout << "PASS Indicators state transitions, timing, wrap-around, polarity, timeout suppression, and completion recovery\n";
   return 0;
 }

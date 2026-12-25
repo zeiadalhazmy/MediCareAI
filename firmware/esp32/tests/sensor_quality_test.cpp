@@ -57,17 +57,77 @@ int main() {
   pulse.clear();
   assert(!pulse.estimate(12000, bpm, spo2));
   // Preliminary MAX30100 warm-up beats with valid bpm and spo2==0 preserve bpm_
-  // without emitting until 3 consistent valid SpO2 samples arrive.
+  // and allow heart rate to report independently once 3 consistent beats arrive,
+  // while spo2 remains unavailable (false) until 3 consistent valid SpO2 samples arrive.
+  bool hasBpm = false, hasSpo2 = false;
   pulse.onBeat(13000, 74, 0);
   pulse.onBeat(13800, 75, 0);
-  assert(!pulse.estimate(13900, bpm, spo2));
-  pulse.onBeat(14600, 74, 97);
-  assert(!pulse.estimate(14700, bpm, spo2));
-  pulse.onBeat(15400, 75, 98);
-  assert(!pulse.estimate(15500, bpm, spo2));
-  pulse.onBeat(16200, 74, 97);
-  assert(pulse.estimate(16300, bpm, spo2) && bpm == 74 && spo2 == 97);
-  // Stale gap still expires the window cleanly.
-  assert(!pulse.estimate(19500, bpm, spo2));
-  std::cout << "PASS sensor stability, debounce, invalidation, expiry, warm-up and rollover\n";
+  assert(!pulse.estimatePartial(13900, bpm, hasBpm, spo2, hasSpo2));
+  pulse.onBeat(14600, 74, 0);
+  assert(pulse.estimatePartial(14700, bpm, hasBpm, spo2, hasSpo2));
+  assert(hasBpm && bpm == 74 && !hasSpo2 && spo2 == 0);
+  assert(!pulse.estimate(14700, bpm, spo2)); // combined estimate still waits for SpO2
+
+  // Single transient SpO2 glitch (e.g. 42) must NOT wipe steady heart rate window!
+  pulse.onBeat(15400, 75, 42);
+  assert(pulse.estimatePartial(15500, bpm, hasBpm, spo2, hasSpo2));
+  assert(hasBpm && bpm == 74 && !hasSpo2);
+
+  // Single transient BPM motion artifact (e.g. 255) must NOT wipe steady heart rate window!
+  pulse.onBeat(16000, 255, 98);
+  assert(pulse.estimatePartial(16050, bpm, hasBpm, spo2, hasSpo2));
+  assert(hasBpm && bpm == 74);
+
+  // Valid SpO2 samples lock cleanly alongside HR.
+  pulse.onBeat(16600, 74, 97);
+  pulse.onBeat(17400, 75, 98);
+  pulse.onBeat(18200, 74, 97);
+  assert(pulse.estimate(18300, bpm, spo2) && bpm == 74 && spo2 == 97);
+
+  // Two consecutive implausible BPM artifacts clear the window (genuine instability).
+  pulse.onBeat(19000, 260, 97);
+  pulse.onBeat(19600, 270, 97);
+  assert(!pulse.estimatePartial(19700, bpm, hasBpm, spo2, hasSpo2));
+
+  // Finger removal (bpm == 0) clears immediately on first beat.
+  pulse.onBeat(20500, 72, 98);
+  pulse.onBeat(21300, 73, 98);
+  pulse.onBeat(22100, 72, 98);
+  assert(pulse.estimate(22200, bpm, spo2));
+  pulse.onBeat(22900, 0, 0);
+  assert(!pulse.estimatePartial(23000, bpm, hasBpm, spo2, hasSpo2));
+
+  // Stale gap > 3000 ms expires the window cleanly.
+  pulse.onBeat(24000, 72, 98);
+  pulse.onBeat(24800, 73, 98);
+  pulse.onBeat(25600, 72, 98);
+  assert(!pulse.estimate(28700, bpm, spo2));
+
+  // MLX90614 SurfaceFilter: ambient fault rejection, single I2C glitch tolerance, 2-glitch clear,
+  // and immediate clear when object leaves binary IR sensor.
+  SurfaceFilter sf;
+  float surfOut = 0;
+  sf.observe(true, 25.0, 34.2);
+  sf.observe(true, 25.0, 34.4);
+  sf.observe(true, 25.0, 34.3);
+  assert(sf.estimate(1.5f, surfOut) && surfOut > 34.2f && surfOut < 34.4f);
+  // Single shared-I2C read glitch (1037.55 C NACK or invalid ambient) does not wipe steady window
+  sf.observe(true, 25.0, 1037.55);
+  assert(sf.estimate(1.5f, surfOut));
+  // Valid read resets glitch counter
+  sf.observe(true, 25.1, 34.3);
+  assert(sf.estimate(1.5f, surfOut));
+  // Two consecutive invalid ambient/surface reads clear window
+  sf.observe(true, 1037.55, 34.3);
+  sf.observe(true, NAN, 34.3);
+  assert(!sf.estimate(1.5f, surfOut));
+  // Re-establish and verify target absence clears immediately
+  sf.observe(true, 25.0, 34.1);
+  sf.observe(true, 25.0, 34.2);
+  sf.observe(true, 25.0, 34.1);
+  assert(sf.estimate(1.5f, surfOut));
+  sf.observe(false, 25.0, 34.1);
+  assert(!sf.estimate(1.5f, surfOut));
+
+  std::cout << "PASS P16 sensor stability, independent HR/SpO2, artifact rejection, surface filter, debounce, expiry and rollover\n";
 }

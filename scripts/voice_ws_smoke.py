@@ -58,9 +58,14 @@ class WsConn:
         return out
 
     def send_text(self, text: str) -> None:
-        payload = text.encode("utf-8")
+        self._send_frame(0x81, text.encode("utf-8"))
+
+    def send_binary(self, payload: bytes) -> None:
+        self._send_frame(0x82, payload)
+
+    def _send_frame(self, first_byte: int, payload: bytes) -> None:
         mask = os.urandom(4)
-        header = bytearray([0x81])
+        header = bytearray([first_byte])
         length = len(payload)
         if length < 126:
             header.append(0x80 | length)
@@ -177,6 +182,21 @@ def main() -> int:
     assert op1 == 1 and m1.get("type") == "audio_stop", f"Expected audio_stop, got {m1}"
     assert op2 == 1 and m2.get("type") == "state" and m2.get("state") == "listening", f"Expected listening state, got {m2}"
     print("[PASS] 4. config and barge_in returned audio_stop + listening state")
+
+    # 4b. P16: suspend_mic drops binary PCM & speech_end without closing socket or running STT; resume_mic recovers
+    ws_u.send_text(json.dumps({"type": "suspend_mic", "reason": "exam_measurement"}))
+    ws_u.send_binary(b"\x01\x02" * 3200)
+    ws_u.send_text(json.dumps({"type": "speech_end"}))
+    # Socket must remain open and emit NO transcribing frame while suspended
+    ws_u.send_text(json.dumps({"type": "resume_mic"}))
+    ws_u.send_text(json.dumps({"type": "barge_in"}))
+    op_r1, pr1 = ws_u.recv_frame(timeout=3.0)
+    op_r2, pr2 = ws_u.recv_frame(timeout=3.0)
+    mr1 = json.loads(pr1.decode("utf-8"))
+    mr2 = json.loads(pr2.decode("utf-8"))
+    assert op_r1 == 1 and mr1.get("type") == "audio_stop", f"Unexpected frame during suspend_mic/resume_mic: {mr1}"
+    assert op_r2 == 1 and mr2.get("type") == "state" and mr2.get("state") == "listening", f"Expected listening after resume_mic: {mr2}"
+    print("[PASS] 4b. P16 suspend_mic dropped PCM/speech_end cleanly and resume_mic kept socket alive")
 
     # 5. Logout revokes user's active /ws/voice socket immediately
     st_out, _, _ = http_post_json(base_url, "/api/v1/auth/logout", {}, cookie=cookie_u)

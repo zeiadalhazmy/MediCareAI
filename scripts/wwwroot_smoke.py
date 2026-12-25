@@ -30,6 +30,7 @@ JS_MODULES = [
     "/js/main.js",
     "/js/identity.js",
     "/js/robotStateMachine.js",
+    "/js/micSuspension.js",
     "/js/glbLoader.js",
     "/js/robotScene.js",
     "/js/app.js",

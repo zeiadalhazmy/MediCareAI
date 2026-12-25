@@ -25,7 +25,7 @@ constexpr uint8_t Buzzer = Indicators::DefaultBuzzerPin; // GPIO 25
 // - LEDs are verified Active-HIGH.
 // - Buzzer on GPIO 25 is disabled by default until Active/Passive type and polarity are verified.
 constexpr bool LedActiveHigh = true;
-constexpr bool BuzzerEnabled = false;
+constexpr bool BuzzerEnabled = true;
 constexpr Indicators::BuzzerMode BuzzerType = Indicators::BuzzerMode::Active;
 constexpr bool BuzzerActiveHigh = true;
 
@@ -47,7 +47,7 @@ uint32_t sensorGeneration = 0;
 bool pulseServiced = false;
 bool beatPending = false;
 SensorQuality::DebouncedObject objectFilter;
-SensorQuality::Window<5> surfaceWindow;
+SensorQuality::SurfaceFilter surfaceFilter;
 SensorQuality::PulseWindow pulseWindow;
 
 Indicators::HardwareConfig makeIndicatorConfig() {
@@ -106,7 +106,7 @@ void servicePulse() {
 void updateObject(uint32_t now) {
   objectDetected = objectFilter.update(digitalRead(Pins::Object) == LOW, now);
   // Never carry surface values from a previous target.
-  if (!objectDetected) surfaceWindow.clear();
+  if (!objectDetected) surfaceFilter.clear();
 }
 
 void printNumberOrNull(double value, bool valid, uint8_t decimals) {
@@ -127,18 +127,27 @@ void reportSensors(uint32_t now) {
   const uint8_t rawSpO2 = pulseReady ? pox.getSpO2() : 0;
   float bpm = NAN;
   uint8_t spo2 = 0;
-  const bool pulseCandidate = pulseReady && pulseWindow.estimate(millis(), bpm, spo2);
+  bool hasBpm = false;
+  bool hasSpo2 = false;
+  if (pulseReady) {
+    pulseWindow.estimatePartial(millis(), bpm, hasBpm, spo2, hasSpo2);
+  }
+  const bool ambientRawValid = temperatureReady && isfinite(ambient) &&
+                               ambient >= -10.0 && ambient <= 60.0;
   const bool surfaceRawValid = temperatureReady && isfinite(surface) &&
                                surface >= 0.0 && surface <= 60.0;
   float filteredSurface = NAN;
-  if (surfaceRawValid && objectDetected) surfaceWindow.push(static_cast<float>(surface));
-  else surfaceWindow.clear();
+  if (temperatureReady) {
+    surfaceFilter.observe(objectDetected, ambient, surface);
+  } else {
+    surfaceFilter.clear();
+  }
   // Median from up to five reports, requiring three consistent recent values.
-  const bool surfaceCandidate = surfaceWindow.estimate(1.5f, filteredSurface);
+  const bool surfaceCandidate = surfaceFilter.estimate(1.5f, filteredSurface);
 
 #ifdef MEDICARE_LAN_ENABLED
-  Lan::submit({millis(), sensorGeneration, filteredSurface, bpm, spo2, surfaceCandidate, pulseCandidate,
-               objectDetected});
+  Lan::submit({millis(), sensorGeneration, filteredSurface, bpm, spo2,
+               surfaceCandidate, hasBpm, hasSpo2, objectDetected});
 #endif
 
   if (!elapsed(now, lastDiagnosticAt, DiagnosticMs)) return;
@@ -152,7 +161,7 @@ void reportSensors(uint32_t now) {
   Serial.print(",\"maxReady\":");
   Serial.print(pulseReady ? "true" : "false");
   Serial.print(",\"ambientC\":");
-  printNumberOrNull(ambient, temperatureReady, 2);
+  printNumberOrNull(ambient, ambientRawValid, 2);
   Serial.print(",\"surfaceC\":");
   printNumberOrNull(surface, surfaceRawValid, 2);
   Serial.print(",\"filteredSurfaceC\":");
@@ -162,13 +171,17 @@ void reportSensors(uint32_t now) {
   Serial.print(",\"rawSpO2\":");
   printNumberOrNull(rawSpO2, pulseReady && rawSpO2 > 0, 0);
   Serial.print(",\"heartRateBpm\":");
-  printNumberOrNull(bpm, pulseCandidate, 1);
+  printNumberOrNull(bpm, hasBpm, 1);
   Serial.print(",\"spo2Percent\":");
-  printNumberOrNull(spo2, pulseCandidate, 0);
+  printNumberOrNull(spo2, hasSpo2, 0);
   Serial.print(",\"objectDetected\":");
   Serial.print(objectDetected ? "true" : "false");
+  Serial.print(",\"hasHeartRate\":");
+  Serial.print(hasBpm ? "true" : "false");
+  Serial.print(",\"hasSpO2\":");
+  Serial.print(hasSpo2 ? "true" : "false");
   Serial.print(",\"pulseCandidate\":");
-  Serial.print(pulseCandidate ? "true" : "false");
+  Serial.print((hasBpm && hasSpo2) ? "true" : "false");
   Serial.print(",\"maxPulseGapMs\":");
   Serial.print(maxPulseGap);
   maxPulseGap = 0;
@@ -217,7 +230,7 @@ void loop() {
   const uint32_t currentGeneration = Lan::generation();
   if (sensorGeneration != currentGeneration) {
     sensorGeneration = currentGeneration;
-    surfaceWindow.clear();
+    surfaceFilter.clear();
     pulseWindow.clear();
     objectFilter.reset(digitalRead(Pins::Object) == LOW, millis());
   }

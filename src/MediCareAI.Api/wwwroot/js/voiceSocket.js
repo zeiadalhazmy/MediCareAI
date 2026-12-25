@@ -67,6 +67,7 @@ export function createVoiceSocketClient(host = globalThis) {
   let robotSpeakingSince = 0;
   let robotEndedAt = 0;
   let muted = false;
+  let suspended = false;
   let generation = 0;
 
   // Adaptive VAD & pre-roll ring buffer (RAM-only, bounded to 700ms).
@@ -178,7 +179,7 @@ export function createVoiceSocketClient(host = globalThis) {
       processor = proc;
 
       proc.onaudioprocess = (ev) => {
-        if (!connected || muted) return;
+        if (!connected || muted || suspended) return;
         const input = ev.inputBuffer.getChannelData(0);
         let sumSq = 0;
         for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
@@ -325,6 +326,7 @@ export function createVoiceSocketClient(host = globalThis) {
             reconnectAttempts = 0;
             serverReadyInfo = msg;
             if (lastConfig) sendJson({ type: 'config', ...lastConfig });
+            if (suspended) sendJson({ type: 'suspend_mic', reason: 'exam_measurement' });
             done(msg);
             if (isReconnect) activeCallbacks?.onReconnected?.(msg);
             else activeCallbacks?.onReady?.(msg);
@@ -406,6 +408,7 @@ export function createVoiceSocketClient(host = globalThis) {
     generation += 1;
     clearReconnectTimer();
     connected = false;
+    suspended = false;
     robotSpeaking = false;
     robotBusy = false;
     robotSpeakingSince = 0;
@@ -430,11 +433,30 @@ export function createVoiceSocketClient(host = globalThis) {
     getDiagnostics: () => ({
       connected,
       micActive: Boolean(micStream && processor),
+      suspended,
       sttEngine: serverReadyInfo?.sttEngine ?? 'none',
       ttsEngine: serverReadyInfo?.ttsEngine ?? 'none',
       vadEngine: serverReadyInfo?.vadEngine ?? 'none',
       device: serverReadyInfo?.device ?? 'none',
     }),
+    isSuspended: () => suspended,
+    setSuspended: (v, reason = 'exam_measurement') => {
+      const next = Boolean(v);
+      if (next === suspended) return;
+      suspended = next;
+      // Clear all in-flight VAD state and pre-roll buffers on BOTH suspend and resume
+      // so zero stale audio leaks before, during, or after a measurement window.
+      userSpeaking = false;
+      idleOnsetFrames = 0;
+      bargeInCandidateSince = 0;
+      preRollChunks = [];
+      preRollSamples = 0;
+      if (suspended) {
+        sendJson({ type: 'suspend_mic', reason });
+      } else {
+        sendJson({ type: 'resume_mic' });
+      }
+    },
     updateConfig: (cfg) => {
       lastConfig = { ...(lastConfig ?? {}), ...cfg };
       sendJson({ type: 'config', ...lastConfig });

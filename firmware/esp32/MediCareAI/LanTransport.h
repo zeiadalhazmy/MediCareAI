@@ -29,7 +29,8 @@ struct Sample {
   float bpm;
   uint8_t spo2;
   bool hasSurface;
-  bool hasPulse;
+  bool hasHeartRate;
+  bool hasSpO2;
   bool objectDetected;
 };
 
@@ -276,7 +277,7 @@ inline bool heartbeat(HeartbeatResult& out) {
     const String endedId = doc["lastEndedSession"]["id"].as<String>();
     const String endedStatus = doc["lastEndedSession"]["status"].as<String>();
     if (endedDev == DEVICE_ID && endedId.length() == 36 &&
-        (endedStatus == "completed" || endedStatus == "cancelled")) {
+        (endedStatus == "completed" || endedStatus == "cancelled" || endedStatus == "timed_out")) {
       out.lastEndedSession = endedId;
       out.lastEndedStatus = endedStatus;
     }
@@ -389,13 +390,11 @@ inline String makePayload(const Sample& s, const String& session, const String& 
   // HW-511 is a separate reflective detector, not a medical contact check.
   if (s.hasSurface && s.objectDetected) doc["temperatureC"] = s.surface;
   else doc["temperatureC"] = nullptr;
-  if (s.hasPulse) {
-    doc["heartRateBpm"] = static_cast<int>(lroundf(s.bpm));
-    doc["spo2Percent"] = s.spo2;
-  } else {
-    doc["heartRateBpm"] = nullptr;
-    doc["spo2Percent"] = nullptr;
-  }
+  // MAX30100 heart rate and SpO2 are validated and reported independently; never fabricate missing values.
+  if (s.hasHeartRate) doc["heartRateBpm"] = static_cast<int>(lroundf(s.bpm));
+  else doc["heartRateBpm"] = nullptr;
+  if (s.hasSpO2) doc["spo2Percent"] = s.spo2;
+  else doc["spo2Percent"] = nullptr;
   String json;
   serializeJson(doc, json);
   return json;

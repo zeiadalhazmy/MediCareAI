@@ -376,6 +376,14 @@
   background: #14996e;
   box-shadow: 0 0 0 3px rgba(20, 153, 110, 0.2);
 }
+.product-status.is-exam-paused {
+  border-color: #e6d19a;
+  background: rgba(255, 250, 236, 0.94);
+  color: #6e5214;
+}
+.product-status.is-exam-paused i {
+  background: #d4961a;
+}
 .product-caption-toggle {
   background: rgba(255, 255, 255, 0.9);
   border: 1px solid #cfe4e1;

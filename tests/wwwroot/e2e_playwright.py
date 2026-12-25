@@ -909,6 +909,58 @@ def main() -> int:
         )
         view.emulate_media(reduced_motion="no-preference")
 
+        # P16: Verify automatic microphone suspension during active measurement + UI safety escape controls
+        if device_key:
+            hb_p16 = product.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            )
+            assert hb_p16.status == 200
+            start_btn = view.locator("#product-exam-links [data-action='start-session']")
+            wait_until(view, lambda: start_btn.count() > 0 and not start_btn.first.is_disabled(), 10.0, "Expected enabled start-session button on Robot screen")
+            start_btn.first.click()
+            view.locator("#product-exam-links [data-action='cancel-session']").wait_for(state="visible", timeout=10000)
+            view.locator("#product-exam-links [data-action='trigger-emergency-help']").wait_for(state="visible", timeout=10000)
+
+            hb_sess = product.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            ).json()
+            p16_sid = (hb_sess.get("activeSession") or {}).get("id")
+            assert p16_sid, f"Expected active session id in P16 E2E: {hb_sess}"
+
+            # Send 2 fresh presence observations -> enters Step 2 (temperature acquisition -> mic suspended)
+            for idx in range(2):
+                r_p16 = product.request.post(
+                    f"{base_url}/api/v1/simulation/readings",
+                    headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                    data=json.dumps({
+                        "deviceId": args.device_id,
+                        "sessionId": p16_sid,
+                        "measurementId": f"p16-e2e-pres-{idx}",
+                        "objectDetected": True,
+                    }),
+                )
+                assert r_p16.status in (200, 201)
+                view.wait_for_timeout(120)
+
+            wait_until(
+                view,
+                lambda: "الاستماع متوقف مؤقتًا أثناء القياس" in view.locator("#product-voice-state").inner_text(),
+                10.0,
+                "Expected automatic microphone suspension indicator during measurement acquisition",
+            )
+            assert "جارٍ القياس، يرجى الثبات." in view.locator("#product-guided-progress").inner_text()
+
+            # Verify emergency escape button works immediately during suspended measurement
+            view.locator("#product-exam-links [data-action='trigger-emergency-help']").click()
+            wait_until(view, lambda: view.locator("#product-avatar").get_attribute("data-robot-state") == "emergency", 5.0)
+            assert "تنبيه سلامة فوري" in view.locator("#product-spoken-caption").inner_text()
+
+            # Cancel examination cleanly via UI escape button
+            view.locator("#product-exam-links [data-action='cancel-session']").click()
+            view.locator("#product-exam-links [data-action='start-session']").wait_for(state="visible", timeout=10000)
+
         # P13-09 / P15: Verify persistent preferences in Settings (grouped & collapsible diagnostics) & Results/Summaries UX
         view.locator(".product-nav-devices").click()
         view.locator("#auto-save-summaries-toggle").wait_for(state="visible", timeout=5000)

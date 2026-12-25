@@ -273,11 +273,9 @@ class Controller {
     }
 
     // 4e. Confirmed examination completion (once per distinct completedExamSeq).
-    bool wantCompletionAlert = false;
-    if (in.completedExamSeq != lastCompletedSeq_) {
-      lastCompletedSeq_ = in.completedExamSeq;
-      wantCompletionAlert = true;
-    }
+    // Only consume lastCompletedSeq_ when the completion alert actually fires so a completion
+    // arriving during the brief 340 ms technical-failure chirp is not silently dropped.
+    const bool wantCompletionAlert = (in.completedExamSeq != lastCompletedSeq_);
 
     // Start new non-blocking pulse if idle (never stack or endlessly restart pulses).
     if (activeEvent_ == BuzzerEvent::None) {
@@ -288,6 +286,7 @@ class Controller {
         lastFaultAlertAt_ = nowMs;
         out.triggeredEvent = BuzzerEvent::TechnicalFailure;
       } else if (wantCompletionAlert) {
+        lastCompletedSeq_ = in.completedExamSeq;
         activeEvent_ = BuzzerEvent::ExamCompleted;
         buzzerStartedAt_ = nowMs;
         out.triggeredEvent = BuzzerEvent::ExamCompleted;

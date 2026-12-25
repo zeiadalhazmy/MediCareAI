@@ -1555,3 +1555,251 @@ test('P15-B: original self-hosted Yaraani GLB parses cleanly with full articulat
     /HTTP 404/,
   );
 });
+
+test('P16: guidedExam supports independent HR/SpO2, timeout without auto-advance, explicit retry, out-of-order rejection, and partial-result preservation across finger removal & reconnect', () => {
+  const g = createGuidedExamController({ cooldownMs: 15000, stepTimeoutMs: 30000 });
+  const devOn = { deviceId: 'esp32-p16', active: true, connectionStatus: 'online' };
+  const devOff = { deviceId: 'esp32-p16', active: true, connectionStatus: 'offline' };
+  const sess = { id: 'sess-p16', deviceId: 'esp32-p16', status: 'active' };
+
+  const mk = (sec, fields = {}, id = `r-${sec}`) => ({
+    id,
+    receivedAtUtc: new Date(sec * 1000).toISOString(),
+    deviceId: 'esp32-p16',
+    sessionId: 'sess-p16',
+    objectDetected: true,
+    temperatureC: null,
+    heartRateBpm: null,
+    spo2Percent: null,
+    ...fields,
+  });
+
+  // Step 0: presence requires 2 fresh observations after instruction
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 1000 })?.key, 'presence');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(2), nowMs: 2000 }), null);
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(3), nowMs: 3000 })?.key, 'temperature');
+
+  // Step 1: unstable temperature jump resets window, then 2 consistent readings lock surface temperature
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(4, { temperatureC: 36.2 }), nowMs: 4000 }), null);
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(5, { temperatureC: 39.8 }), nowMs: 5000 }), null); // jump > 1.5 C
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(6, { temperatureC: 36.6 }), nowMs: 6000 }), null);
+  // Out-of-order delayed frame (older timestamp sec=4.5) must be ignored and not break stability!
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(4.5, { temperatureC: 25.0 }, 'delayed-old'), nowMs: 6500 }), null);
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(7, { temperatureC: 36.7 }), nowMs: 7000 })?.key, 'pulse');
+  assert.equal(g.progress().results.temperatureC, 36.7);
+
+  // Disconnect & reconnect mid-exam MUST preserve accepted temperatureC and resume Step 3 (pulse)!
+  assert.equal(g.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 8000 })?.key, 'offline');
+  assert.equal(g.progress().results.temperatureC, 36.7);
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 9000 })?.key, 'pulse');
+  assert.equal(g.progress().step, 2);
+  assert.equal(g.progress().results.temperatureC, 36.7);
+
+  // Step 2 (pulse): MAX30100 heart rate locks independently even with objectDetected=false and spo2Percent=null!
+  assert.equal(
+    g.evaluate({ device: devOn, session: sess, latestReading: mk(10, { objectDetected: false, heartRateBpm: 74, spo2Percent: null }), nowMs: 10000 }),
+    null,
+  );
+  assert.equal(
+    g.evaluate({ device: devOn, session: sess, latestReading: mk(11, { objectDetected: false, heartRateBpm: 75, spo2Percent: null }), nowMs: 11000 }),
+    null,
+  );
+  assert.equal(g.progress().results.heartRateBpm, 75, 'Valid HR must lock independently even when SpO2 is still acquiring');
+  assert.equal(g.progress().partialResultsAvailable, true);
+  assert.equal(g.progress().completionStatus, 'partial');
+  assert.deepEqual(g.progress().missingFields, ['spo2Percent']);
+
+  // Finger removal (all null) MUST NOT erase accepted temperatureC or heartRateBpm!
+  assert.equal(
+    g.evaluate({ device: devOn, session: sess, latestReading: mk(12, { objectDetected: false, temperatureC: null, heartRateBpm: null, spo2Percent: null }), nowMs: 12000 }),
+    null,
+  );
+  assert.equal(g.progress().results.temperatureC, 36.7);
+  assert.equal(g.progress().results.heartRateBpm, 75);
+
+  // Timeout elapses without SpO2: NEVER advances step automatically; sets timedOut=true with clear cue
+  const toCue = g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 42000 });
+  assert.equal(toCue?.key, 'timeout');
+  assert.equal(g.progress().step, 2, 'Timeout must never silently advance step without valid measurement');
+  assert.equal(g.progress().timedOut, true);
+  assert.equal(g.progress().metricStates.spo2Percent, 'timed_out');
+  assert.equal(g.progress().metricStates.heartRateBpm, 'accepted');
+
+  // Explicit retryStep clears timeout while preserving previously accepted temperatureC & heartRateBpm!
+  const retryCue = g.retryStep(43000);
+  assert.equal(retryCue?.key, 'pulse');
+  assert.equal(g.progress().timedOut, false);
+  assert.equal(g.progress().results.temperatureC, 36.7);
+  assert.equal(g.progress().results.heartRateBpm, 75);
+
+  // Two valid SpO2 readings now complete the examination cleanly!
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(44, { objectDetected: false, spo2Percent: 98 }), nowMs: 44000 }), null);
+  const doneCue = g.evaluate({ device: devOn, session: sess, latestReading: mk(45, { objectDetected: false, spo2Percent: 98 }), nowMs: 45000 });
+  assert.equal(doneCue?.key, 'complete');
+  assert.equal(g.progress().completionStatus, 'complete');
+  assert.deepEqual(g.progress().results, { temperatureC: 36.7, heartRateBpm: 75, spo2Percent: 98 });
+  assert.equal(g.progress().isAcquiringMeasurement, false, 'Completed exam must exit measurement suspension');
+});
+
+test('P16: micSuspension isolates exam_measurement from user_mute, user_stop, logout, and permission_revoked with epoch safety', async () => {
+  const { createMicSuspensionController, MIC_SUSPEND_REASONS } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/micSuspension.js'
+  );
+
+  const ctrl = createMicSuspensionController();
+  assert.equal(ctrl.isSuspended(), false);
+  assert.equal(ctrl.canListen(), true);
+
+  // Idempotent suspend & automatic recovery when exam_measurement is the sole reason
+  assert.equal(ctrl.suspend(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT).changed, true);
+  assert.equal(ctrl.suspend(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT).changed, false);
+  assert.equal(ctrl.isExamSuspended(), true);
+  assert.equal(ctrl.isExamOnly(), true);
+  const rec = ctrl.resume(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+  assert.equal(rec.changed, true);
+  assert.equal(rec.canListen, true);
+  assert.equal(ctrl.resume(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT).changed, false);
+
+  // Explicit user mute BEFORE or DURING measurement MUST NOT be overridden when exam ends
+  ctrl.suspend(MIC_SUSPEND_REASONS.USER_MUTE);
+  ctrl.suspend(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+  assert.equal(ctrl.isExamOnly(), false);
+  const afterExamWhileMuted = ctrl.resume(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+  assert.equal(afterExamWhileMuted.isSuspended, true);
+  assert.equal(afterExamWhileMuted.canListen, false);
+  assert.deepEqual(afterExamWhileMuted.reasons, [MIC_SUSPEND_REASONS.USER_MUTE]);
+  assert.equal(ctrl.resume(MIC_SUSPEND_REASONS.USER_MUTE).canListen, true);
+
+  // Explicit voice stop, logout, and revoked permission are likewise never overridden by exam resume
+  for (const stickyReason of [
+    MIC_SUSPEND_REASONS.USER_STOP,
+    MIC_SUSPEND_REASONS.LOGOUT,
+    MIC_SUSPEND_REASONS.PERMISSION_REVOKED,
+    MIC_SUSPEND_REASONS.PRIVACY_RESTRICTED,
+  ]) {
+    ctrl.reset();
+    ctrl.suspend(stickyReason);
+    ctrl.suspend(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+    const after = ctrl.resume(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+    assert.equal(after.canListen, false, `Resuming exam must NEVER override ${stickyReason}`);
+    assert.equal(ctrl.has(stickyReason), true);
+  }
+
+  // Stale epoch events are ignored cleanly
+  ctrl.reset();
+  const oldEpoch = ctrl.getEpoch();
+  ctrl.bumpEpoch();
+  assert.equal(ctrl.suspend(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT, { expectedEpoch: oldEpoch }).changed, false);
+  assert.equal(ctrl.isSuspended(), false);
+});
+
+test('P16: voiceSocket setSuspended stops PCM/VAD/barge-in forwarding, clears pre-roll, keeps WSS+TTS open, and resumes cleanly without stale audio', async () => {
+  const { createVoiceSocketClient } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceSocket.js');
+  let now = 10000;
+  const sentJson = [];
+  let sentBinaryCount = 0;
+  let bargeInFired = 0;
+  let speechStartFired = 0;
+  let getUserMediaCalls = 0;
+  let wsInstance = null;
+  let audioProc = null;
+
+  class FakeWebSocket {
+    constructor(url) { this.url = url; this.readyState = 1; wsInstance = this; }
+    send(data) {
+      if (typeof data === 'string') sentJson.push(JSON.parse(data));
+      else sentBinaryCount += 1;
+    }
+    close() { this.readyState = 3; }
+  }
+  class FakeMicContext {
+    constructor() { this.state = 'running'; this.sampleRate = 16000; }
+    resume() { return Promise.resolve(); }
+    close() { return Promise.resolve(); }
+    createMediaStreamSource() { return { connect() {} }; }
+    createGain() { return { gain: { value: 0 }, connect() {} }; }
+    createScriptProcessor() {
+      audioProc = { connect() {}, disconnect() {}, onaudioprocess: null };
+      return audioProc;
+    }
+  }
+
+  const fakeHost = {
+    location: { protocol: 'https:', host: '127.0.0.1:5443' },
+    performance: { now: () => now },
+    setTimeout,
+    clearTimeout,
+    WebSocket: FakeWebSocket,
+    AudioContext: FakeMicContext,
+    navigator: {
+      mediaDevices: {
+        getUserMedia: () => {
+          getUserMediaCalls += 1;
+          return Promise.resolve({ getTracks: () => [{ stop() {}, onended: null }] });
+        },
+      },
+    },
+  };
+
+  const client = createVoiceSocketClient(fakeHost);
+  const conn = client.connect({
+    onBargeIn: () => { bargeInFired += 1; },
+    onUserSpeechStart: () => { speechStartFired += 1; },
+  });
+  wsInstance.onmessage({ data: JSON.stringify({ type: 'ready', localSpeechAvailable: true }) });
+  await conn;
+  assert.equal(await client.startMicCapture(), true);
+  assert.equal(getUserMediaCalls, 1);
+
+  const loudSpeech = new Float32Array(1024).fill(0.25);
+  const silence = new Float32Array(1024).fill(0.001);
+
+  // Pre-roll buffer accumulates one quiet/noisy frame right before measurement begins
+  now += 25; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudSpeech } });
+
+  // Enter exam measurement suspension -> sends suspend_mic, clears pre-roll, keeps WSS + mic stream open!
+  client.setSuspended(true, 'exam_measurement');
+  assert.equal(client.isSuspended(), true);
+  assert.equal(client.isConnected(), true);
+  assert.equal(client.isMicActive(), true);
+  assert.equal(sentJson.at(-1).type, 'suspend_mic');
+
+  // Background speech, loud noise, and robot speaking during measurement MUST NOT forward PCM, trigger barge-in, or send speech_end
+  client.setRobotSpeaking(true);
+  for (let i = 0; i < 12; i++) {
+    now += 40;
+    audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudSpeech } });
+  }
+  assert.equal(sentBinaryCount, 0, 'Zero PCM audio frames may be forwarded while suspended');
+  assert.equal(bargeInFired, 0, 'Acoustic barge-in must be suspended during measurement');
+  assert.equal(speechStartFired, 0, 'VAD speech onset must be suspended during measurement');
+  assert.equal(sentJson.filter((m) => m.type === 'speech_end').length, 0, 'Zero STT speech_end triggers while suspended');
+
+  // Concurrent TTS examination instruction (`speak_local`) still works cleanly while mic is suspended!
+  client.speakLocal('جارٍ القياس، يرجى الثبات.', false);
+  assert.equal(sentJson.at(-1).type, 'speak_local');
+  client.setRobotSpeaking(false);
+  client.setRobotBusy(false);
+
+  // Resume automatically after measurement: NO second getUserMedia prompt, NO socket reconnect, NO stale audio!
+  now += 500;
+  client.setSuspended(false);
+  assert.equal(client.isSuspended(), false);
+  assert.equal(getUserMediaCalls, 1, 'Resuming must NOT re-prompt browser microphone permission');
+  assert.equal(sentJson.at(-1).type, 'resume_mic');
+
+  // Quiet frames after resume must NOT flush stale pre-roll audio from before suspension!
+  for (let i = 0; i < 5; i++) {
+    now += 25;
+    audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => silence } });
+  }
+  assert.equal(sentBinaryCount, 0, 'Zero stale audio may flush after resume');
+
+  // Fresh genuine user speech after resume works immediately!
+  now += 25; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudSpeech } });
+  now += 25; audioProc.onaudioprocess({ inputBuffer: { getChannelData: () => loudSpeech } });
+  assert.equal(speechStartFired, 1, 'Fresh user speech must be detected immediately after recovery');
+  assert.ok(sentBinaryCount >= 1, 'Fresh PCM frames must stream after recovery');
+
+  client.disconnect();
+});

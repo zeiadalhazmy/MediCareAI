@@ -3,8 +3,9 @@
 #include <stdint.h>
 #include <math.h>
 
-// Simple, bounded engineering stability checks for the educational prototype.
-// These do not calibrate the sensors or validate medical accuracy.
+// Bounded engineering stability checks for the educational prototype.
+// These improve signal stability and reject bus/motion artifacts; they do NOT
+// calibrate the sensors or provide clinical diagnostic accuracy.
 namespace SensorQuality {
 inline bool elapsed(uint32_t now, uint32_t since, uint32_t period) {
   return uint32_t(now - since) >= period;
@@ -28,6 +29,7 @@ class DebouncedObject {
 template <size_t N> class Window {
  public:
   void clear() { count_ = 0; next_ = 0; }
+  size_t count() const { return count_; }
   void push(float value) {
     if (!isfinite(value)) { clear(); return; }
     values_[next_] = value;
@@ -43,8 +45,8 @@ template <size_t N> class Window {
     float sorted[N];
     for (size_t i = 0; i < count_; ++i) {
       size_t j = i;
-      while (j > 0 && sorted[j-1] > values_[i]) {
-        sorted[j] = sorted[j-1]; --j;
+      while (j > 0 && sorted[j - 1] > values_[i]) {
+        sorted[j] = sorted[j - 1]; --j;
       }
       sorted[j] = values_[i];
     }
@@ -65,35 +67,137 @@ template <size_t N> class Window {
   size_t count_ = 0, next_ = 0;
 };
 
+// MLX90614 surface temperature filter:
+// - Never converts surface temperature to core body temperature.
+// - Verifies both ambient (-10..60 C) and surface (0..60 C) plausibility to catch I2C NACK/0xFFFF faults.
+// - Clears immediately when target leaves binary IR sensor (never carries prior target values).
+// - Tolerates a single transient shared-I2C read glitch without wiping an established window;
+//   clears after 2 consecutive invalid reads.
+class SurfaceFilter {
+ public:
+  void clear() {
+    window_.clear();
+    consecutiveInvalid_ = 0;
+  }
+
+  void observe(bool objectDetected, double ambientC, double surfaceC) {
+    if (!objectDetected) {
+      clear();
+      return;
+    }
+    const bool ambientOk = isfinite(ambientC) && ambientC >= -10.0 && ambientC <= 60.0;
+    const bool surfaceOk = isfinite(surfaceC) && surfaceC >= 0.0 && surfaceC <= 60.0;
+    if (ambientOk && surfaceOk) {
+      consecutiveInvalid_ = 0;
+      window_.push(static_cast<float>(surfaceC));
+    } else {
+      ++consecutiveInvalid_;
+      if (consecutiveInvalid_ >= 2) {
+        clear();
+      }
+    }
+  }
+
+  bool estimate(float maxSpread, float& result) const {
+    return window_.estimate(maxSpread, result);
+  }
+
+ private:
+  Window<5> window_;
+  uint8_t consecutiveInvalid_ = 0;
+};
+
+// MAX30100 optical pulse & SpO2 filter (independent of the separate binary IR sensor):
+// - Finger removal / signal loss (bpm <= 0, non-finite, or > 3000 ms without beats) clears both windows immediately.
+// - Single transient motion-artifact beat (implausible bpm or non-zero implausible SpO2) is dropped without
+//   wiping steady history; 2 consecutive artifact beats clear the affected window.
+// - Preliminary spo2 == 0 during initial MAX30100 lock-in preserves valid bpm beats and allows heart rate to
+//   report independently once 3 consistent beats arrive (never fabricating or clamping SpO2).
 class PulseWindow {
  public:
-  void clear() { bpm_.clear(); spo2_.clear(); lastBeat_ = 0; seen_ = false; }
+  void clear() {
+    bpm_.clear();
+    spo2_.clear();
+    lastBeat_ = 0;
+    seen_ = false;
+    bpmArtifacts_ = 0;
+    spo2Artifacts_ = 0;
+  }
+
   void onBeat(uint32_t now, float bpm, uint8_t spo2) {
     if (seen_ && elapsed(now, lastBeat_, 3000)) clear();
-    // Total signal loss or implausible heart rate invalidates the entire window.
-    if (!isfinite(bpm) || bpm < 30 || bpm > 220) {
-      clear(); return;
+
+    // True signal loss / finger removed: clear both windows immediately.
+    if (!isfinite(bpm) || bpm <= 0.0f) {
+      clear();
+      return;
     }
-    // Non-zero implausible SpO2 invalidates the window; preliminary spo2==0 during
-    // initial MAX30100 beat lock-in preserves valid bpm beats while still requiring
-    // three consistent valid SpO2 samples before estimate() returns true.
-    if (spo2 > 100 || (spo2 > 0 && spo2 < 50)) {
-      clear(); return;
+
+    // Implausible non-zero heart rate (e.g. brief motion artifact): reject sample; clear on 2 consecutive artifacts.
+    if (bpm < 30.0f || bpm > 220.0f) {
+      ++bpmArtifacts_;
+      if (bpmArtifacts_ >= 2) clear();
+      return;
     }
-    lastBeat_ = now; seen_ = true;
+
+    bpmArtifacts_ = 0;
+    lastBeat_ = now;
+    seen_ = true;
     bpm_.push(bpm);
-    if (spo2 >= 50) spo2_.push(float(spo2));
+
+    // Independent SpO2 validation: preliminary 0 keeps bpm_ intact without pushing fake SpO2.
+    if (spo2 == 0) {
+      spo2Artifacts_ = 0;
+      return;
+    }
+    if (spo2 > 100 || spo2 < 50) {
+      ++spo2Artifacts_;
+      if (spo2Artifacts_ >= 2) {
+        spo2_.clear();
+        spo2Artifacts_ = 0;
+      }
+      return;
+    }
+
+    spo2Artifacts_ = 0;
+    spo2_.push(static_cast<float>(spo2));
   }
+
+  // Independent heart rate and SpO2 estimation (returns true if at least one metric is ready).
+  bool estimatePartial(uint32_t now, float& bpm, bool& hasBpm, uint8_t& spo2, bool& hasSpo2) {
+    hasBpm = false;
+    hasSpo2 = false;
+    bpm = NAN;
+    spo2 = 0;
+    if (!seen_ || elapsed(now, lastBeat_, 3000)) {
+      clear();
+      return false;
+    }
+    float hrVal = 0.0f;
+    if (bpm_.estimate(15.0f, hrVal)) {
+      bpm = hrVal;
+      hasBpm = true;
+    }
+    float satVal = 0.0f;
+    if (spo2_.estimate(4.0f, satVal)) {
+      spo2 = static_cast<uint8_t>(satVal);
+      hasSpo2 = true;
+    }
+    return hasBpm || hasSpo2;
+  }
+
+  // Backward-compatible combined check (true only when both HR and SpO2 are stable).
   bool estimate(uint32_t now, float& bpm, uint8_t& spo2) {
-    if (!seen_ || elapsed(now, lastBeat_, 3000)) { clear(); return false; }
-    float saturation = 0;
-    if (!bpm_.estimate(15, bpm) || !spo2_.estimate(4, saturation)) return false;
-    spo2 = static_cast<uint8_t>(saturation);
-    return true;
+    bool hasBpm = false, hasSpo2 = false;
+    estimatePartial(now, bpm, hasBpm, spo2, hasSpo2);
+    return hasBpm && hasSpo2;
   }
+
  private:
   Window<5> bpm_, spo2_;
   uint32_t lastBeat_ = 0;
   bool seen_ = false;
+  uint8_t bpmArtifacts_ = 0;
+  uint8_t spo2Artifacts_ = 0;
 };
-}
+} // namespace SensorQuality

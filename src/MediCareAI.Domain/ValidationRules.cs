@@ -132,11 +132,17 @@ public static class ExamResultSnapshotEvaluator
         DateTimeOffset? latestReadingAt = null;
         int validOwnedCount = 0;
 
-        foreach (var r in details.Readings)
-        {
-            if (!string.Equals(r.DeviceId, session.DeviceId, StringComparison.Ordinal) || r.SessionId != session.Id)
-                continue;
+        // Order owned session readings chronologically (preserving arrival tie-break) so out-of-order
+        // deliveries cannot corrupt consecutive-stability checks or roll back latestReadingAt.
+        var orderedOwned = details.Readings
+            .Select((reading, index) => (reading, index))
+            .Where(x => string.Equals(x.reading.DeviceId, session.DeviceId, StringComparison.Ordinal) &&
+                        x.reading.SessionId == session.Id)
+            .OrderBy(x => x.reading.ReceivedAtUtc)
+            .ThenBy(x => x.index);
 
+        foreach (var (r, _) in orderedOwned)
+        {
             validOwnedCount++;
             latestReadingAt = r.ReceivedAtUtc;
             if (r.ObjectDetected is not null)
@@ -199,6 +205,11 @@ public static class ExamResultSnapshotEvaluator
         var isActive = string.Equals(session.Status, "active", StringComparison.OrdinalIgnoreCase);
         var isLiveCurrent = isActive && latestReadingAt is not null && (nowUtc - latestReadingAt.Value) <= staleThreshold;
         var hasAny = temp is not null || hr is not null || spo2 is not null;
+        var completionStatus = missing.Count == 0
+            ? "complete"
+            : hasAny
+                ? "partial"
+                : "empty";
 
         return new ExamResultSnapshot(
             session.Id,
@@ -214,6 +225,7 @@ public static class ExamResultSnapshotEvaluator
             latestReadingAt,
             isLiveCurrent,
             hasAny,
-            missing);
+            missing,
+            completionStatus);
     }
 }

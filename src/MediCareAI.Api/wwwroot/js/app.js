@@ -39,11 +39,14 @@ import { createConversationCoordinator, SPEECH_PRIORITY } from './conversationCo
 import { createBrowserVoiceAdapter } from './voice.js';
 import { createConfirmationGuard, parseVoiceCommand } from './voiceCommands.js';
 import { createVoiceSocketClient } from './voiceSocket.js';
+import { createMicSuspensionController, MIC_SUSPEND_REASONS } from './micSuspension.js';
 
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_MESSAGE_LENGTH = 1000;
 const MAX_NORMAL_TURNS = 20;
 const VOICE_DUPLICATE_WINDOW_MS = 1500;
+const LOCAL_EMERGENCY_GUIDANCE_AR =
+  'تنبيه سلامة فوري: إذا كنت تعاني أنت أو أي شخص معك من أعراض طارئة مثل ألم الصدر أو ضيق التنفس الشديد أو فقدان الوعي أو نزيف شديد، يرجى الاتصال فورًا بخدمات الطوارئ المحلية أو التوجه لأقرب قسم طوارئ. (ملاحظة: لا يكتشف النظام حالات الطوارئ تلقائيًا أثناء إيقاف الاستماع.)';
 
 export function mountApp(root, deps = {}) {
   const productExperience = deps.productExperience === true;
@@ -57,6 +60,7 @@ export function mountApp(root, deps = {}) {
   const cloudSpeech = deps.cloudSpeechPlayer ?? createCloudSpeechPlayer((text, signal) => api.synthesizeSpeech(text, signal));
   const localSpeech = deps.localSpeechPlayer ?? createCloudSpeechPlayer((text, signal) => api.synthesizeLocalSpeech(text, 'ar', signal), globalThis, { maxChunkChars: 650 });
   const coordinator = createConversationCoordinator();
+  const micSuspension = createMicSuspensionController();
   const voiceSocket = deps.voiceSocketClient ?? createVoiceSocketClient();
   let ephemeralVoiceHistory = [];
   let voiceRequest = null;
@@ -518,12 +522,43 @@ export function mountApp(root, deps = {}) {
     });
   }
 
+  function syncExamMicSuspension(shouldSuspendForExam) {
+    const want = Boolean(shouldSuspendForExam);
+    if (want) {
+      micSuspension.suspend(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+      voiceSocket.setSuspended?.(true, MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+      clearVoiceResumeTimer();
+      bargeIn.stop();
+      if (activeSttOp?.owner === 'voice-assistant') {
+        cancelListeningOps(false);
+      }
+      state.voiceInterimTranscript = '';
+      if (state.voiceAssistantActive && state.voiceAssistantStatus === 'listening') {
+        state.voiceAssistantStatus = 'ready';
+        coordinator.setState('ready');
+      }
+      return;
+    }
+
+    const res = micSuspension.resume(MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+    if (!res.changed) return;
+
+    // Automatic recovery ONLY when no user/system suspension reason (mute/stop/logout/revoked) remains.
+    if (res.canListen && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+      voiceSocket.setSuspended?.(false);
+      if (state.voiceAssistantStatus !== 'speaking' && state.voiceAssistantStatus !== 'processing') {
+        scheduleVoiceAutoResume(authEpoch, voiceModeSeq, 150);
+      }
+    }
+  }
+
   function scheduleVoiceAutoResume(opEpoch, expectedModeSeq, delay = voiceResumeDelayMs) {
     clearVoiceResumeTimer();
     if (
       !state.voiceAssistantActive ||
       state.voiceAssistantMuted ||
       state.voiceUserStopped ||
+      micSuspension.isSuspended() ||
       destroyed ||
       opEpoch !== authEpoch ||
       (typeof document !== 'undefined' && document.hidden)
@@ -752,7 +787,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function interruptVoiceReply(lease = null) {
-    if (!state.voiceAssistantActive || state.voiceAssistantMuted || destroyed || !state.auth) {
+    if (!state.voiceAssistantActive || state.voiceAssistantMuted || micSuspension.isExamSuspended() || destroyed || !state.auth) {
       lease?.release();
       return;
     }
@@ -767,6 +802,7 @@ export function mountApp(root, deps = {}) {
 
   function startVoiceAssistantListening(lease = null) {
     if (!state.voiceAssistantActive || destroyed || !state.auth || state.voiceAssistantMuted ||
+        micSuspension.isSuspended() ||
         state.voiceAssistantStatus === 'processing' || (typeof document !== 'undefined' && document.hidden)) {
       lease?.release();
       return;
@@ -944,7 +980,7 @@ export function mountApp(root, deps = {}) {
   }
 
   async function handleVoiceAssistantTranscript(transcript, opEpoch, modeSeq) {
-    if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
+    if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive || micSuspension.isExamSuspended()) return;
     const trimmed = String(transcript ?? '').trim();
     if (!trimmed) return;
 
@@ -992,6 +1028,7 @@ export function mountApp(root, deps = {}) {
     }
     if (cmd?.type === 'mute') {
       state.voiceAssistantMuted = true;
+      micSuspension.suspend(MIC_SUSPEND_REASONS.USER_MUTE);
       stopVoiceAssistantActivity('muted');
       render();
       return;
@@ -1218,15 +1255,16 @@ export function mountApp(root, deps = {}) {
           }
         },
         onUserSpeechStart: () => {
-          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted) return;
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted || micSuspension.isSuspended()) return;
           coordinator.noteUserActivity(serverNowMs());
           state.voiceAssistantStatus = 'user_speaking';
           coordinator.setState('user_speaking');
           render();
         },
         onBargeIn: () => {
-          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || micSuspension.isSuspended()) return;
           // Immediate local acoustic stop (< 5 ms) and stale audio/caption invalidation.
+          // Voice turn interruption NEVER cancels or resets an active physical examination.
           localSpeech.stop();
           cloudSpeech.stop();
           voice.stopSpeaking();
@@ -1245,7 +1283,7 @@ export function mountApp(root, deps = {}) {
           render();
         },
         onTranscript: (text) => {
-          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted) return;
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted || micSuspension.isSuspended()) return;
           const cleaned = String(text ?? '').trim();
           if (!cleaned) return;
           coordinator.noteUserActivity(serverNowMs());
@@ -1379,6 +1417,7 @@ export function mountApp(root, deps = {}) {
         },
         onMicEnded: () => {
           if (destroyed || opEpoch !== authEpoch || state.voiceUserStopped) return;
+          micSuspension.suspend(MIC_SUSPEND_REASONS.PERMISSION_REVOKED);
           state.voiceNeedsGesture = true;
           state.voiceAssistantActive = false;
           state.voiceAssistantError = 'تم إيقاف إذن الميكروفون. اضغط «ابدأ المحادثة» لإعادة التفعيل.';
@@ -1549,6 +1588,8 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantMuted = false;
       state.voicePendingConfirmation = null;
       state.voiceConsentModalOpen = false;
+      micSuspension.suspend(MIC_SUSPEND_REASONS.USER_STOP);
+      micSuspension.resume(MIC_SUSPEND_REASONS.USER_MUTE);
       voiceConfirm.clear();
       stopVoiceAssistantActivity('inactive');
       render();
@@ -1558,6 +1599,9 @@ export function mountApp(root, deps = {}) {
     if (productExperience) {
       state.voiceUserStopped = false;
       state.voiceAssistantMuted = false;
+      micSuspension.resume(MIC_SUSPEND_REASONS.USER_STOP);
+      micSuspension.resume(MIC_SUSPEND_REASONS.USER_MUTE);
+      micSuspension.resume(MIC_SUSPEND_REASONS.PERMISSION_REVOKED);
       void autoInitializeVoiceExperience(authEpoch, { fromUserGesture: true, skipConsentPrompt });
       return;
     }
@@ -1990,6 +2034,8 @@ export function mountApp(root, deps = {}) {
     localSpeech.dispose();
     voiceSocket.disconnect();
     coordinator.reset();
+    micSuspension.reset();
+    micSuspension.suspend(MIC_SUSPEND_REASONS.LOGOUT);
     state.voiceError = null;
     state.isListening = false;
     state.isStoppingListening = false;
@@ -2039,6 +2085,8 @@ export function mountApp(root, deps = {}) {
         render();
         return;
       }
+
+      micSuspension.resume(MIC_SUSPEND_REASONS.LOGOUT);
 
       const deviceList = await api.listDevices();
       if (destroyed || opEpoch !== authEpoch) return;
@@ -2933,9 +2981,35 @@ export function mountApp(root, deps = {}) {
       return { text: 'محاكاة', cls: 'pill-info' };
     };
 
-    const tempTag = metricTag('temperatureC', displayedReading !== null && displayedReading.temperatureC !== null);
-    const hrTag = metricTag('heartRateBpm', displayedReading !== null && displayedReading.heartRateBpm !== null);
-    const spo2Tag = metricTag('spo2Percent', displayedReading !== null && displayedReading.spo2Percent !== null);
+    const examSnap = active && state.selectedSessionDetails?.session.id === active.id
+      ? state.selectedSessionDetails.snapshot
+      : null;
+    const guidedProg = active && productExperience && examGuidance.progress?.()?.sessionId === active.id
+      ? examGuidance.progress()
+      : null;
+
+    // Authoritative accepted values persist even after the user removes their finger or steps away.
+    const acceptedTemp = examSnap?.surfaceTemperatureC?.value ?? guidedProg?.results?.temperatureC ?? null;
+    const acceptedHr = examSnap?.heartRateBpm?.value ?? guidedProg?.results?.heartRateBpm ?? null;
+    const acceptedSpo2 = examSnap?.spo2Percent?.value ?? guidedProg?.results?.spo2Percent ?? null;
+
+    const shownTemp = acceptedTemp ?? displayedReading?.temperatureC ?? null;
+    const shownHr = acceptedHr ?? displayedReading?.heartRateBpm ?? null;
+    const shownSpo2 = acceptedSpo2 ?? displayedReading?.spo2Percent ?? null;
+
+    const resolveMetricTag = (field, acceptedVal, livePresent) => {
+      if (acceptedVal !== null && acceptedVal !== undefined) {
+        return { text: 'مقبولة ومستقرة', cls: 'pill-ok' };
+      }
+      if (guidedProg?.metricStates?.[field] === 'timed_out') {
+        return { text: 'تعذّر التثبيت — أعد المحاولة', cls: 'pill-warn' };
+      }
+      return metricTag(field, livePresent);
+    };
+
+    const tempTag = resolveMetricTag('temperatureC', acceptedTemp, displayedReading !== null && displayedReading.temperatureC !== null);
+    const hrTag = resolveMetricTag('heartRateBpm', acceptedHr, displayedReading !== null && displayedReading.heartRateBpm !== null);
+    const spo2Tag = resolveMetricTag('spo2Percent', acceptedSpo2, displayedReading !== null && displayedReading.spo2Percent !== null);
     const objTag = metricTag('objectDetected', displayedReading !== null && displayedReading.objectDetected !== null);
 
     const reliabilityCls =
@@ -2945,12 +3019,15 @@ export function mountApp(root, deps = {}) {
           ? 'pill-danger'
           : 'pill-warn';
 
-    const examSnap = active && state.selectedSessionDetails?.session.id === active.id
-      ? state.selectedSessionDetails.snapshot
-      : null;
-    const step1Done = Boolean(active && (displayedReading?.objectDetected === true || examSnap?.surfaceTemperatureC || examSnap?.heartRateBpm));
-    const step2Done = Boolean(active && (examSnap?.surfaceTemperatureC || (displayedReading?.temperatureC != null && !assessment.unreliableFields.includes('temperatureC'))));
-    const step3Done = Boolean(active && ((examSnap?.heartRateBpm && examSnap?.spo2Percent) || (displayedReading?.heartRateBpm != null && displayedReading?.spo2Percent != null && !assessment.unreliableFields.includes('heartRateBpm') && !assessment.unreliableFields.includes('spo2Percent'))));
+    const step1Done = Boolean(active && (guidedProg ? guidedProg.step >= 1 : (displayedReading?.objectDetected === true || examSnap?.surfaceTemperatureC || examSnap?.heartRateBpm)));
+    const step2Done = Boolean(active && (acceptedTemp !== null || (displayedReading?.temperatureC != null && !assessment.unreliableFields.includes('temperatureC'))));
+    const step3Done = Boolean(active && ((acceptedHr !== null && acceptedSpo2 !== null) || (displayedReading?.heartRateBpm != null && displayedReading?.spo2Percent != null && !assessment.unreliableFields.includes('heartRateBpm') && !assessment.unreliableFields.includes('spo2Percent'))));
+    const hasPartialAccepted = Boolean(
+      active &&
+      (acceptedTemp !== null || acceptedHr !== null || acceptedSpo2 !== null) &&
+      (acceptedTemp === null || acceptedHr === null || acceptedSpo2 === null),
+    );
+    const canRetryStep = Boolean(active && guidedProg && guidedProg.step < 3 && !guidedProg.offline);
 
     return `
       <section class="card" aria-labelledby="exam-dashboard-heading">
@@ -2978,7 +3055,14 @@ export function mountApp(root, deps = {}) {
             </button>
             ${
               active
-                ? `<button type="button" class="btn btn-success" data-action="finish-session" ${
+                ? `${
+                    canRetryStep
+                      ? `<button type="button" class="btn btn-secondary" data-action="retry-exam-step" ${
+                          state.busyAction !== null ? 'disabled' : ''
+                        }>إعادة محاولة الخطوة</button>`
+                      : ''
+                  }
+                   <button type="button" class="btn btn-success" data-action="finish-session" ${
                     state.busyAction !== null ? 'disabled' : ''
                   }>${state.busyAction === 'finish-session' ? 'جارٍ الإتمام...' : 'إنهاء الجلسة'}</button>
                    <button type="button" class="btn btn-outline-danger" data-action="cancel-session" ${
@@ -2995,6 +3079,22 @@ export function mountApp(root, deps = {}) {
                 <div class="product-exam-step ${step1Done ? 'is-done' : 'is-active'}"><span class="product-exam-step-num">1</span><span>كشف وجود الهدف</span></div>
                 <div class="product-exam-step ${step2Done ? 'is-done' : step1Done ? 'is-active' : ''}"><span class="product-exam-step-num">2</span><span>قياس حرارة السطح</span></div>
                 <div class="product-exam-step ${step3Done ? 'is-done' : step2Done ? 'is-active' : ''}"><span class="product-exam-step-num">3</span><span>قياس النبض والأكسجين</span></div>
+              </div>`
+            : ''
+        }
+
+        ${
+          guidedProg?.timedOut
+            ? `<div class="alert alert-warn" role="status">
+                <strong>تعذّر تثبيت القراءة خلال المهلة:</strong> ${escapeHtml(guidedProg.instruction)}
+              </div>`
+            : ''
+        }
+
+        ${
+          hasPartialAccepted
+            ? `<div class="alert alert-info" role="status">
+                <strong>نتائج فحص جزئية متاحة:</strong> تم حفظ القياسات المستقرة أعلاه، ويمكنك استكمال القياس المتبقي أو إنهاء الفحص بهذه النتائج الجزئية.
               </div>`
             : ''
         }
@@ -3036,7 +3136,7 @@ export function mountApp(root, deps = {}) {
         }
 
         ${
-          !displayedReading
+          !displayedReading && !hasPartialAccepted
             ? `<div class="empty-state">
                 ${
                   active
@@ -3053,7 +3153,7 @@ export function mountApp(root, deps = {}) {
               <span class="metric-label">حرارة السطح (IR)</span>
               <span class="pill ${tempTag.cls}">${tempTag.text}</span>
             </div>
-            <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(displayedReading?.temperatureC, '°C', 1))}</div>
+            <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(shownTemp, '°C', 1))}</div>
             <p class="metric-hint">قراءة سطحية تجريبية وليست حرارة سريرية معتمدة</p>
           </article>
 
@@ -3062,7 +3162,7 @@ export function mountApp(root, deps = {}) {
               <span class="metric-label">معدل النبض</span>
               <span class="pill ${hrTag.cls}">${hrTag.text}</span>
             </div>
-            <div class="metric-value">${escapeHtml(formatMetricValue(displayedReading?.heartRateBpm, 'نبضة/دقيقة'))}</div>
+            <div class="metric-value">${escapeHtml(formatMetricValue(shownHr, 'نبضة/دقيقة'))}</div>
             <p class="metric-hint">القيمة 0 تُعرض صراحةً وتُفصل عن الغياب (غير متاح)</p>
           </article>
 
@@ -3071,7 +3171,7 @@ export function mountApp(root, deps = {}) {
               <span class="metric-label">تقدير تشبع الأكسجين</span>
               <span class="pill ${spo2Tag.cls}">${spo2Tag.text}</span>
             </div>
-            <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(displayedReading?.spo2Percent, '%'))}</div>
+            <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(shownSpo2, '%'))}</div>
             <p class="metric-hint">تقديري فقط ضمن المحاكاة حتى التحقق العتادي</p>
           </article>
 
@@ -4033,20 +4133,42 @@ export function mountApp(root, deps = {}) {
       guidance.hidden = !current;
       if (current) {
         const step = syncedProgress.step;
-        const heading = step >= 3 ? 'اكتملت القياسات التجريبية' : `الخطوة ${step + 1} من 3`;
-        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}</span><div class="product-guided-track" aria-hidden="true">${[0,1,2].map(i => `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('')}</div>`);
+        const heading = step >= 3
+          ? 'تم القياس بنجاح'
+          : syncedProgress.timedOut
+            ? `الخطوة ${step + 1} من 3 — تعذّر التثبيت`
+            : syncedProgress.acquiringBanner
+              ? `الخطوة ${step + 1} من 3 — ${syncedProgress.acquiringBanner}`
+              : `الخطوة ${step + 1} من 3`;
+        const retryBtn = syncedProgress.timedOut
+          ? ' <button type="button" class="btn btn-secondary btn-xs" data-action="retry-exam-step">إعادة المحاولة</button>'
+          : '';
+        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}</span><div class="product-guided-track" aria-hidden="true">${[0,1,2].map(i => `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('')}</div>`);
       } else setHtmlIfChanged(guidance, '');
     }
     const result = root.querySelector('#product-result');
     if (result) {
       result.hidden = results.length === 0;
       const isHistorical = !showLiveExam && Boolean(histSnap);
+      const isPartial = results.length > 0 && results.length < 3;
       const headerHtml = isHistorical
-        ? `<div class="product-result-head"><span>نتائج فحص سابق</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
-        : `<div class="product-result-head"><span>قياسات مباشرة</span></div>`;
+        ? `<div class="product-result-head"><span>${isPartial ? 'نتائج فحص سابق (جزئية)' : 'نتائج فحص سابق'}</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
+        : `<div class="product-result-head"><span>${isPartial ? 'قياسات مباشرة (جزئية)' : 'قياسات مباشرة'}</span></div>`;
       const resultFoot = isHistorical ? 'سجل تاريخي — ليست قراءة حالية' : 'قياسات تجريبية مباشرة';
       setHtmlIfChanged(result, headerHtml + results.join('') + `<small>${resultFoot}</small>`);
     }
+    // Automatically suspend microphone during active physical sensor acquisition/validation
+    // and automatically recover as soon as the window completes, times out, disconnects, or exits.
+    const shouldSuspendMicForExam = Boolean(
+      visible &&
+      showLiveExam &&
+      syncedProgress?.sessionId === active.id &&
+      syncedProgress.isAcquiringMeasurement &&
+      !state.voiceEmergencyActive,
+    );
+    syncExamMicSuspension(shouldSuspendMicForExam);
+    const isExamMicPaused = micSuspension.isExamSuspended();
+
     const activeExamStepKey =
       state.voiceExamStep === 'greeting'
         ? 'greeting'
@@ -4076,7 +4198,11 @@ export function mountApp(root, deps = {}) {
     avatarScene?.setVisible(visible);
     setHtmlIfChanged(root.querySelector('#product-device-state'), `<span class="product-status ${online?'on':''}"><i></i>${online?'الجهاز متصل':'الجهاز غير متصل'}</span>`);
     const statuses = {inactive: state.voiceUserStopped ? 'متوقف' : 'جاهز للبدء', ready:'جاهز', listening:'أستمع إليك', user_speaking:'أستمع إليك', transcribing:'جارٍ الفهم', processing:'أفكر', thinking:'أفكر', speaking:'أتحدث إليك', confirming:'بانتظار التأكيد', muted:'مكتوم'};
-    setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="product-status ${state.voiceAssistantActive && !state.voiceAssistantMuted ? 'on' : ''}"><i></i>${statuses[state.voiceAssistantStatus] ?? 'جاهز'}</span>`);
+    const voiceBadgeLabel = isExamMicPaused
+      ? 'الاستماع متوقف مؤقتًا أثناء القياس'
+      : (statuses[state.voiceAssistantStatus] ?? 'جاهز');
+    const voiceBadgeActive = state.voiceAssistantActive && !state.voiceAssistantMuted && !isExamMicPaused;
+    setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="product-status ${voiceBadgeActive ? 'on' : ''}${isExamMicPaused ? ' is-exam-paused' : ''}"><i></i>${voiceBadgeLabel}</span>`);
     const caption = root.querySelector('#product-spoken-caption');
     const captionToggle = root.querySelector('#product-caption-toggle');
     if (captionToggle) captionToggle.setAttribute('aria-pressed', String(state.showVoiceCaptions));
@@ -4094,9 +4220,10 @@ export function mountApp(root, deps = {}) {
     if (diagEl) {
       const d = state.speechDiagnostics;
       const m = d.lastMetrics;
+      const suspList = micSuspension.getReasons();
       setHtmlIfChanged(diagEl, `
         <strong>محرك الصوت الفعلي (تشخيص آمن)</strong>
-        <div>WSS: <code>${d.wssConnected ? 'connected' : 'inactive'}</code> • Mic: <code>${d.micActive ? 'active' : 'off'}</code> • Device: <code>${escapeHtml(d.device)}</code></div>
+        <div>WSS: <code>${d.wssConnected ? 'connected' : 'inactive'}</code> • Mic: <code>${d.micActive ? (suspList.length ? `suspended(${suspList.join(',')})` : 'active') : 'off'}</code> • Device: <code>${escapeHtml(d.device)}</code></div>
         <div>STT: <code>${escapeHtml(d.sttEngine)}</code></div>
         <div>TTS: <code>${escapeHtml(d.ttsEngine)}</code></div>
         ${m ? `<div>Latency: <code>TTFT=${m.llmTtftMs ?? '-'}ms | TTS1=${m.ttsFirstInferMs ?? '-'}ms | FirstAudio=${m.firstAudioMs ?? '-'}ms</code></div>` : ''}
@@ -4108,8 +4235,11 @@ export function mountApp(root, deps = {}) {
     const continueChipHtml = state.continueSummaryTitle
       ? `<span class="product-continue-chip">متابعة: ${escapeHtml(state.continueSummaryTitle)} <button type="button" class="product-result-close" data-action="clear-continue-summary" aria-label="إلغاء المتابعة">×</button></span>`
       : '';
+    const emergencyEscapeBtn = '<button type="button" class="btn btn-outline-danger btn-emergency-escape" data-action="trigger-emergency-help">طوارئ / مساعدة</button>';
     setHtmlIfChanged(root.querySelector('#product-exam-links'), continueChipHtml + (active
-      ? '<button type="button" class="btn btn-secondary" data-action="mobile-tab" data-tab="exam">عرض الفحص</button>'
+      ? `<button type="button" class="btn btn-secondary" data-action="mobile-tab" data-tab="exam">عرض الفحص</button>
+         <button type="button" class="btn btn-outline-danger" data-action="cancel-session" ${state.busyAction !== null ? 'disabled' : ''}>إلغاء الفحص</button>
+         ${emergencyEscapeBtn}`
       : `<button type="button" class="btn btn-primary" data-action="start-session" ${!online || state.busyAction !== null?'disabled':''}>بدء فحص</button>`));
   }
 
@@ -4367,12 +4497,20 @@ export function mountApp(root, deps = {}) {
         if (state.voiceAssistantActive) {
           state.voiceAssistantMuted = !state.voiceAssistantMuted;
           if (state.voiceAssistantMuted) {
+            micSuspension.suspend(MIC_SUSPEND_REASONS.USER_MUTE);
             stopVoiceAssistantActivity('muted');
           } else {
+            micSuspension.resume(MIC_SUSPEND_REASONS.USER_MUTE);
             voiceSocket.setMuted(false);
-            state.voiceAssistantStatus = voiceSocket.isMicActive?.() ? 'listening' : 'ready';
-            coordinator.setState(state.voiceAssistantStatus);
-            if (productExperience) scheduleVoiceAutoResume(authEpoch, voiceModeSeq);
+            if (!micSuspension.isSuspended()) {
+              voiceSocket.setSuspended?.(false);
+              state.voiceAssistantStatus = voiceSocket.isMicActive?.() ? 'listening' : 'ready';
+              coordinator.setState(state.voiceAssistantStatus);
+              if (productExperience) scheduleVoiceAutoResume(authEpoch, voiceModeSeq);
+            } else {
+              state.voiceAssistantStatus = 'ready';
+              coordinator.setState('ready');
+            }
           }
           render();
         }
@@ -4431,6 +4569,34 @@ export function mountApp(root, deps = {}) {
       case 'start-session':
         void handleStartSession();
         break;
+      case 'retry-exam-step': {
+        const retryCue = examGuidance.retryStep?.(serverNowMs());
+        if (retryCue) {
+          state.voiceLastGuidance = retryCue.text;
+          if (state.voiceAssistantActive && !state.voiceEmergencyActive) {
+            speakVoiceAssistant(retryCue.text, { resumeAfter: true, allowCloud: productExperience });
+          }
+          render();
+        }
+        break;
+      }
+      case 'trigger-emergency-help': {
+        // Immediate deterministic safety escape control while microphone listening is suspended.
+        state.voiceEmergencyActive = true;
+        state.showVoiceCaptions = true;
+        state.voiceCaption = LOCAL_EMERGENCY_GUIDANCE_AR;
+        syncExamMicSuspension(false);
+        if (state.voiceAssistantActive && !state.voiceAssistantMuted) {
+          speakVoiceAssistant(LOCAL_EMERGENCY_GUIDANCE_AR, {
+            resumeAfter: true,
+            allowCloud: false,
+            priority: SPEECH_PRIORITY.EMERGENCY,
+            cacheable: true,
+          });
+        }
+        render();
+        break;
+      }
       case 'finish-session':
         void handleEndSession('completed');
         break;

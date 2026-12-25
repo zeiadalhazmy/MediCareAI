@@ -287,6 +287,21 @@ public static class VoiceWebSocketEndpoint
             }
         }
 
+        void CancelActiveSttOnly()
+        {
+            CancellationTokenSource? prevStt;
+            lock (stateLock)
+            {
+                prevStt = activeSttCts;
+                activeSttCts = null;
+            }
+            if (prevStt is not null)
+            {
+                try { prevStt.Cancel(); } catch { }
+                prevStt.Dispose();
+            }
+        }
+
         long CancelActiveTurn()
         {
             CancellationTokenSource? prev;
@@ -819,6 +834,7 @@ public static class VoiceWebSocketEndpoint
 
         var recvBuffer = new byte[MaxBinaryFrameBytes];
         var cleanCloseRequested = false;
+        var micSuspended = false;
         try
         {
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
@@ -858,6 +874,7 @@ public static class VoiceWebSocketEndpoint
 
                 if (result.MessageType == WebSocketMessageType.Binary)
                 {
+                    if (micSuspended) continue;
                     var chunk = msgStream.ToArray();
                     if (pcmBuffer.Length + chunk.Length <= MaxPcmUtteranceBytes)
                         pcmBuffer.Write(chunk, 0, chunk.Length);
@@ -928,8 +945,28 @@ public static class VoiceWebSocketEndpoint
                         break;
                     }
 
+                    case "suspend_mic":
+                    {
+                        micSuspended = true;
+                        pcmBuffer.SetLength(0);
+                        CancelActiveSttOnly();
+                        break;
+                    }
+
+                    case "resume_mic":
+                    {
+                        micSuspended = false;
+                        pcmBuffer.SetLength(0);
+                        break;
+                    }
+
                     case "speech_end":
                     {
+                        if (micSuspended)
+                        {
+                            pcmBuffer.SetLength(0);
+                            break;
+                        }
                         var audioBytes = pcmBuffer.ToArray();
                         pcmBuffer.SetLength(0);
                         if (audioBytes.Length < 4800) break;

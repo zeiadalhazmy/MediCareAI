@@ -101,7 +101,8 @@ public sealed record ExamResultSnapshot(
     DateTimeOffset? LatestReadingAtUtc,
     bool IsLiveCurrent,
     bool HasAnyAcceptedMeasurement,
-    IReadOnlyList<string> MissingFields);
+    IReadOnlyList<string> MissingFields,
+    string CompletionStatus = "empty");
 
 public sealed record ExamDetails(
     ExamSession Session,
