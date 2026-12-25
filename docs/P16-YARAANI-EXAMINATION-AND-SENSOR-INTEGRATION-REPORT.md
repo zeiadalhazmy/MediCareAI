@@ -66,7 +66,9 @@ Verified against `firmware/esp32/MediCareAI/MediCareAI.ino` and `Indicators.h`:
 - **`micSuspension.js` (new):** Deterministic, idempotent, epoch-guarded multi-reason suspension controller (`exam_measurement`, `user_mute`, `user_stop`, `logout`, `permission_revoked`, `privacy_restricted`).
 - **`voiceSocket.js`:** Added `setSuspended(v, reason)` — stops PCM forwarding, VAD, and barge-in, clears pre-roll ring buffer on BOTH suspend and resume, keeps `WebSocket` and `MediaStream` open (zero repeated browser permission prompts, TTS preserved), and re-asserts `suspend_mic` if socket reconnects mid-measurement.
 - **`guidedExam.js`:** Independent HR & SpO2 acceptance, chronological out-of-order & duplicate ID guard, bounded step acquisition timeout (`stepTimeoutMs = 45000 ms`, never auto-advancing on timer!), explicit `retryStep()`, reconnection preservation of accepted metrics, `isAcquiringMeasurement` signal, `acquiringBanner` (`"جارٍ القياس، يرجى الثبات."`), and concise Arabic guidance prompts.
-- **`app.js` & `product.css`:** Wired `syncExamMicSuspension()` across all lifecycle boundaries; added subtle `"الاستماع متوقف مؤقتًا أثناء القياس"` pill (never covering Yaraani's face); added accessible `"إلغاء الفحص"` and `"طوارئ / مساعدة"` escape buttons during active exam (plus `"إعادة محاولة الخطوة"` in Exam UI and on timeout); preserved accepted measurements in Exam UI cards after finger removal; displayed clear `"نتائج جزئية"` badges for partial examinations.
+- **`app.js`, `robotScene.js` & `product.css`:**
+  - Wired `syncExamMicSuspension()` across all lifecycle boundaries; added subtle `"الاستماع متوقف مؤقتًا أثناء القياس"` pill (never covering Yaraani's face); added accessible `"إلغاء الفحص"` and `"طوارئ / مساعدة"` escape buttons during active exam (plus `"إعادة محاولة الخطوة"` in Exam UI and on timeout); preserved accepted measurements in Exam UI cards after finger removal; displayed clear `"نتائج جزئية"` badges for partial examinations.
+  - Hardened `robotScene.js` reduced-motion lifecycle (`resume()`, `setState()`, `setAnimationState()`) to defensively cancel any active `requestAnimationFrame` handle immediately whenever `prefers-reduced-motion: reduce` is active, paired with a strengthened deterministic zero-extra-frame check in `tests/wwwroot/e2e_playwright.py` (eliminating the SwiftShader single-frame timing race seen in CI run `51781525224`).
 
 ---
 
@@ -135,7 +137,7 @@ Examination state (`guidedExam.js` + backend `ExamSession`) is decoupled from co
 | `scripts/p16_exam_smoke.py` | Cross-device ownership isolation (`409`), independent HR + null SpO2, HW-511 independence, finger-removal snapshot preservation (`completionStatus="partial"`), duplicate idempotency vs `409` conflict, post-completion immutability (`409`), server restart SQLite durability, and live Groq mock prompt verification (`capturedUtc`, units, `partial`, `hardwareScope`) | **PASS** |
 | `scripts/wwwroot_smoke.py` + `scripts/voice_ws_smoke.py` | Standalone `dotnet publish` asset serving (`/js/micSuspension.js`, `/models/yaraani-character.glb`), strict CSP, cookie auth, RBAC, AND live `/ws/voice` `suspend_mic` dropping PCM/`speech_end` + `resume_mic` keeping socket alive + logout revocation | **PASS** |
 | `xtensa-esp32-elf-g++ -fsyntax-only -std=c++11 -Wall -Wextra -Werror` | Local ESP32 toolchain strict syntax verification of `SensorQuality.h` and `Indicators.h` | **PASS** |
-| GitHub Actions `Backend CI` (Linux `g++` native C++ firmware tests + full backend/MQTT/SQLite/HTTPS/WSS + Playwright E2E including P16 suspended-mic UI & emergency escape) | Native execution of `sensor_quality_test.cpp`, `indicators_test.cpp`, `mqtt5_packet_test.cpp`, `tls_verify_test.cpp`, plus all API/MQTT/SQLite/Playwright E2E tests | Verified in CI run below |
+| GitHub Actions `Backend CI` (Linux `g++` native C++ firmware tests + full backend/MQTT/SQLite/HTTPS/WSS + Playwright E2E including P16 suspended-mic UI, emergency escape, and strengthened reduced-motion zero-extra-frame check) | Native execution of `sensor_quality_test.cpp`, `indicators_test.cpp`, `mqtt5_packet_test.cpp`, `tls_verify_test.cpp`, `wwwroot.test.mjs` (`35/35`), `p16_exam_smoke.py`, `groq_mock_smoke.py`, `voice_ws_smoke.py`, `wwwroot_smoke.py`, R05 SQLite compatibility, and Playwright E2E (`p16-exam-suspended-desktop.png` verified) | **PASS** ([Run #51785917178](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/51785917178), `2m39s`) |
 
 ---
 
@@ -203,6 +205,33 @@ Based on observed limitations of the current educational hardware:
 
 ---
 
-## 13. Final Commit SHA & CI Links
+## 13. Launching the Updated Application & Local Speech Worker
 
-- See Draft PR `#14` update comment for the final P16 commit SHA and verified green `Backend CI` run URL.
+Run in two PowerShell terminals on the host workstation (`D:\IoT Project\MediCareAI`):
+
+### Terminal 1 — Local Speech Worker (Faster-Whisper + SILMA TTS on RTX A3000)
+```powershell
+cd "D:\IoT Project\MediCareAI"
+.\scripts\speech\start_speech_worker.ps1 -BaseDir "D:\IoT Project\MediCareAI-Speech" -Port 5109 -Device auto -TtsEngine auto
+```
+Optional readiness check in another shell:
+```powershell
+.\scripts\speech\check_speech_health.ps1 -Port 5109
+```
+
+### Terminal 2 — Updated Yaraani Backend & Web Application (LAN HTTPS/WSS + MQTT TLS)
+*(Ensure `GROQ_API_KEY` is set in the server environment if using live Groq conversational intelligence; replace `-ServerIp` and `-AllowedCidr` with your LAN IP/subnet.)*
+```powershell
+cd "D:\IoT Project\MediCareAI"
+$env:MEDICARE_AI_PROVIDER = "Groq"
+.\scripts\start_lan_demo.ps1 -ServerIp 192.168.8.111 -AllowedCidr 192.168.8.0/24 -SpeechWorkerUrl http://127.0.0.1:5109
+```
+Then open `https://192.168.8.111:5443` on your laptop or mobile browser (with the local LAN CA trusted).
+
+---
+
+## 14. Final Verification Commits & CI Links
+
+- **Code & Test Verification Commit:** `99cbe955b9446f17f8e35b6a71c0132f301ae41e`
+- **Verified Green `Backend CI` Run:** [Run #51785917178](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/51785917178) — **PASS** (`2m39s`, all 17 steps green including native C++ firmware tests, `35/35` JS unit tests, `p16_exam_smoke.py`, `voice_ws_smoke.py`, `wwwroot_smoke.py`, R05 SQLite compatibility, and Playwright E2E with `p16-exam-suspended-desktop.png`)
+- **Draft PR:** [#14](https://github.com/zeiadalhazmy/MediCareAI/pull/14) (kept open and unmerged pending owner physical hardware acceptance)
