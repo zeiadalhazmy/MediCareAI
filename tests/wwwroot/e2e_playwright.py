@@ -924,6 +924,14 @@ def main() -> int:
 
         # P16: Verify automatic microphone suspension during active measurement + UI safety escape controls
         if device_key:
+            # Ensure args.device_id is selected (earlier CI smoke tests may have registered alphabetically earlier devices)
+            view.locator(".product-nav-devices").click()
+            p16_dev_btn = view.locator(f"[data-action='select-device'][data-device-id='{args.device_id}']")
+            p16_dev_btn.wait_for(state="visible", timeout=10000)
+            p16_dev_btn.first.click()
+            view.locator(".product-nav-voice").click()
+            view.locator("#product-avatar").wait_for(state="visible", timeout=10000)
+
             hb_p16 = product.request.post(
                 f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
                 headers={"X-Device-Key": device_key},
