@@ -465,13 +465,13 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
                 sb.AppendLine($"- examCompletedMinutesAgo: {endedMins}");
             }
             sb.AppendLine(snapshot.SurfaceTemperatureC is not null
-                ? $"- acceptedSurfaceTemperature: {snapshot.SurfaceTemperatureC.Value.ToString("0.0", CultureInfo.InvariantCulture)} °C (surface only — NOT core body temp; quality={snapshot.SurfaceTemperatureC.Provenance}; capturedUtc={snapshot.SurfaceTemperatureC.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
+                ? $"- acceptedSurfaceTemperatureC: {snapshot.SurfaceTemperatureC.Value.ToString("0.0", CultureInfo.InvariantCulture)} °C (surface only — NOT core body temp; quality={snapshot.SurfaceTemperatureC.Provenance}; capturedUtc={snapshot.SurfaceTemperatureC.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
                 : "- surfaceTemperatureC: missing (not yet measured)");
             sb.AppendLine(snapshot.HeartRateBpm is not null
-                ? $"- acceptedHeartRate: {snapshot.HeartRateBpm.Value.ToString("0", CultureInfo.InvariantCulture)} bpm (experimental MAX30100; quality={snapshot.HeartRateBpm.Provenance}; capturedUtc={snapshot.HeartRateBpm.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
+                ? $"- acceptedHeartRateBpm: {snapshot.HeartRateBpm.Value.ToString("0", CultureInfo.InvariantCulture)} bpm (experimental MAX30100; quality={snapshot.HeartRateBpm.Provenance}; capturedUtc={snapshot.HeartRateBpm.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
                 : "- heartRateBpm: missing (not yet measured)");
             sb.AppendLine(snapshot.Spo2Percent is not null
-                ? $"- acceptedSpo2: {snapshot.Spo2Percent.Value.ToString("0", CultureInfo.InvariantCulture)} % (experimental MAX30100; quality={snapshot.Spo2Percent.Provenance}; capturedUtc={snapshot.Spo2Percent.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
+                ? $"- acceptedSpo2Percent: {snapshot.Spo2Percent.Value.ToString("0", CultureInfo.InvariantCulture)} % (experimental MAX30100; quality={snapshot.Spo2Percent.Provenance}; capturedUtc={snapshot.Spo2Percent.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
                 : "- spo2Percent: missing (not yet measured)");
             if (snapshot.MissingFields.Count > 0)
                 sb.AppendLine($"- missingExamFields: {string.Join(", ", snapshot.MissingFields)}");

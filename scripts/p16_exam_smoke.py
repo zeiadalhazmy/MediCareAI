@@ -224,8 +224,8 @@ def main() -> int:
         assert len(CaptureGroqHandler.captured_prompts) == 1
         prompt_text = CaptureGroqHandler.captured_prompts[0]
         assert "measurementCompleteness: partial" in prompt_text, f"Missing partial completeness in prompt: {prompt_text}"
-        assert "acceptedSurfaceTemperature: 36.7 °C" in prompt_text, f"Missing accepted surface temp in prompt: {prompt_text}"
-        assert "acceptedHeartRate: 74 bpm" in prompt_text, f"Missing accepted HR in prompt: {prompt_text}"
+        assert "acceptedSurfaceTemperatureC: 36.7 °C" in prompt_text, f"Missing accepted surface temp in prompt: {prompt_text}"
+        assert "acceptedHeartRateBpm: 74 bpm" in prompt_text, f"Missing accepted HR in prompt: {prompt_text}"
         assert "capturedUtc=" in prompt_text, f"Missing per-metric capturedUtc timestamp in prompt: {prompt_text}"
         assert "missingExamFields: spo2Percent" in prompt_text, f"Missing missingExamFields in prompt: {prompt_text}"
         assert "no blood pressure, ECG, or glucose" in prompt_text, f"Missing hardwareScope limitation in prompt: {prompt_text}"
