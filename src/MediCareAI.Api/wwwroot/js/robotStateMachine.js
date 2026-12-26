@@ -57,10 +57,11 @@ export function detectRenderTier(host = typeof window !== 'undefined' ? window :
   const dpr = Number(host.devicePixelRatio ?? 1);
 
   if (mem <= 2 || cores <= 2) {
-    return { tier: 'low', maxDpr: 1.0, antialias: false, activeFps: 30, idleFps: 15 };
+    return { tier: 'low', maxDpr: 1.0, antialias: false, activeFps: 24, idleFps: 15 };
   }
   if (isMobile || mem <= 4 || cores <= 4) {
-    return { tier: 'balanced', maxDpr: Math.min(dpr, 1.35), antialias: true, activeFps: 30, idleFps: 20 };
+    return { tier: 'balanced', maxDpr: Math.min(dpr, 1.25), antialias: true, activeFps: 30, idleFps: 18 };
   }
-  return { tier: 'high', maxDpr: Math.min(dpr, 1.75), antialias: true, activeFps: 60, idleFps: 30 };
+  // Cap DPR at 1.5 and active FPS at 45 to preserve GPU headroom for local SILMA & Faster-Whisper
+  return { tier: 'high', maxDpr: Math.min(dpr, 1.5), antialias: true, activeFps: 45, idleFps: 24 };
 }

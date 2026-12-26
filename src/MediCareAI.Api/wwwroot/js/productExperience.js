@@ -1,4 +1,4 @@
-import { escapeHtml } from './format.js';
+import { escapeHtml, formatMetricValue } from './format.js';
 import { PRODUCT_IDENTITY } from './identity.js';
 
 const icons = {
@@ -8,12 +8,25 @@ const icons = {
   history: '<rect x="5" y="3" width="14" height="19" rx="2"/><path d="M9 7h6M8 16l3-4 3 3 3-5"/>',
   devices: '<circle cx="12" cy="12" r="3"/><path d="m9 3 6 0 1 3 3 1 2 5-2 5-3 1-1 3H9l-1-3-3-1-2-5 2-5 3-1z"/>',
   exam: '<path d="M2 13h5l3-8 4 14 3-6h5"/>',
+  temperature: '<path d="M14 14.76V5a2 2 0 1 0-4 0v9.76a4 4 0 1 0 4 0Z"/><path d="M12 11v5"/>',
+  pulse: '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78Z"/>',
+  oxygen: '<path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/><path d="M9.5 14.5a2.5 2.5 0 0 0 5 0"/>',
+  presence: '<circle cx="12" cy="12" r="2.2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>',
   about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7h.01"/>',
 };
+
 const icon = (name) =>
-  '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">' +
-  icons[name] +
+  '<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">' +
+  (icons[name] ?? icons.exam) +
   '</svg>';
+
+export function sensorIcon(kind) {
+  return `<span class="metric-icon" aria-hidden="true">${icon(kind)}</span>`;
+}
+
+export function productBrandMark() {
+  return `<span class="product-brand-mark" aria-hidden="true">${icon('voice')}</span>`;
+}
 
 export function productLoginEmblem() {
   return `<span class="product-login-emblem" aria-hidden="true">${icon('voice')}</span>`;
@@ -23,8 +36,8 @@ export function productNav(active) {
   return [
     ['home', 'الرئيسية'],
     ['chat', 'الدردشة'],
-    ['voice', 'الروبوت'],
-    ['history', 'النتائج'],
+    ['voice', PRODUCT_IDENTITY.publicNameAr],
+    ['history', 'السجل'],
     ['devices', 'الإعدادات'],
   ]
     .map(
@@ -34,35 +47,106 @@ export function productNav(active) {
     .join('');
 }
 
-export function productHome({ username = '', deviceOnline = false, activeExam = false, summariesCount = 0 } = {}) {
+export function productHome({
+  username = '',
+  deviceOnline = false,
+  activeExam = false,
+  summariesCount = 0,
+  latestConfirmed = null,
+} = {}) {
   const greetingName = username ? `مرحبًا، ${escapeHtml(username)}` : 'مرحبًا بك';
-  return `<section class="product-home">
+  const latestMetrics = [];
+  if (latestConfirmed?.temperatureC != null) {
+    latestMetrics.push(
+      `<div class="product-home-metric"><span>حرارة السطح</span><strong dir="ltr">${escapeHtml(formatMetricValue(latestConfirmed.temperatureC, '°C', 1))}</strong></div>`,
+    );
+  }
+  if (latestConfirmed?.heartRateBpm != null) {
+    latestMetrics.push(
+      `<div class="product-home-metric"><span>نبض القلب</span><strong dir="rtl">${escapeHtml(formatMetricValue(latestConfirmed.heartRateBpm, 'نبضة/د', 0))}</strong></div>`,
+    );
+  }
+  if (latestConfirmed?.spo2Percent != null) {
+    latestMetrics.push(
+      `<div class="product-home-metric"><span>تشبع الأكسجين</span><strong dir="ltr">${escapeHtml(formatMetricValue(latestConfirmed.spo2Percent, '%', 0))}</strong></div>`,
+    );
+  }
+
+  return `<section class="product-home" aria-label="الخدمات الرئيسية في ${PRODUCT_IDENTITY.publicNameAr}">
     <div class="product-home-hero">
       <div>
         <span class="product-home-slogan">${PRODUCT_IDENTITY.publicNameAr} • ${PRODUCT_IDENTITY.sloganAr}</span>
-        <h2>${greetingName} — كيف يمكنني مساعدتك اليوم؟</h2>
-        <p>تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو اختر الخدمة المتاحة أدناه.</p>
+        <h2>${greetingName} — كيف يمكنني رعايتك اليوم؟</h2>
+        <p>تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو اختر الفحص والخدمة المناسبة أدناه.</p>
         <div class="product-home-stats" aria-label="ملخص الحالة الحالية">
           <span class="product-home-stat"><i class="product-home-stat-dot ${deviceOnline ? 'online' : ''}"></i>${deviceOnline ? 'جهاز الفحص متصل' : 'جهاز الفحص غير متصل'}</span>
-          <span class="product-home-stat">${activeExam ? 'توجد جلسة فحص نشطة' : 'لا توجد جلسة فحص نشطة'}</span>
+          <span class="product-home-stat">${activeExam ? 'توجد جلسة فحص نشطة' : 'جاهز لبدء فحص جديد'}</span>
           <span class="product-home-stat">الملخصات المحفوظة: ${Number(summariesCount) || 0}</span>
         </div>
-        <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">التحدث مع ${PRODUCT_IDENTITY.publicNameAr}</button>
+        <div class="product-home-cta-row">
+          <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">التحدث مع ${PRODUCT_IDENTITY.publicNameAr}</button>
+          <button type="button" class="btn btn-secondary" data-action="start-scoped-exam" data-exam-scope="full" ${!deviceOnline && !activeExam ? 'disabled' : ''}>${activeExam ? 'متابعة الفحص النشط' : 'بدء فحص شامل'}</button>
+        </div>
       </div>
       <span class="product-home-mark" aria-hidden="true">${icon('voice')}</span>
     </div>
+
+    <div class="product-home-latest" aria-label="آخر نتائج مؤكدة">
+      <div class="product-home-latest-head">
+        <h3>آخر نتائج فحص مؤكدة</h3>
+        ${
+          latestMetrics.length > 0 && latestConfirmed?.dateLabel
+            ? `<span class="product-home-latest-date">${escapeHtml(latestConfirmed.dateLabel)}</span>`
+            : `<button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="history">عرض السجل</button>`
+        }
+      </div>
+      ${
+        latestMetrics.length > 0
+          ? `<div class="product-home-latest-grid">${latestMetrics.join('')}</div>`
+          : `<p class="product-home-latest-empty">لا توجد نتائج فحص مؤكدة بعد. عند إتمام أي فحص بحساسات الجهاز ستظهر نتائجه المؤكدة وتاريخه هنا.</p>`
+      }
+    </div>
+
+    <div class="product-home-section-head">
+      <h3>خدمات الفحص والمتابعة</h3>
+    </div>
+
     <div class="product-service-grid">
-      ${[
-        ['exam', 'جلسة الفحص', 'ابدأ فحصًا تجريبيًا خطوة بخطوة مع توجيه مباشر'],
-        ['chat', 'الدردشة الكتابية', 'اطرح سؤالك الصحي كتابيًا ضمن سجل منفصل'],
-        ['history', 'النتائج والملخصات', 'استعرض قياساتك وملخصات محادثاتك السابقة'],
-        ['about', `عن ${PRODUCT_IDENTITY.publicNameAr}`, 'التعرف على الرفيق الصحي ونطاقه التعليمي'],
-      ]
-        .map(
-          ([tab, title, desc]) =>
-            `<button type="button" class="product-service" data-action="mobile-tab" data-tab="${tab}"><span>${icon(tab)}</span><strong>${title}</strong><small>${desc}</small></button>`,
-        )
-        .join('')}
+      <button type="button" class="product-service" data-action="mobile-tab" data-tab="exam">
+        <span>${icon('exam')}</span>
+        <strong>فحص شامل</strong>
+        <small>قياس حرارة السطح والنبض وتشبع الأكسجين خطوة بخطوة مع توجيه مباشر</small>
+      </button>
+      <button type="button" class="product-service" data-action="start-scoped-exam" data-exam-scope="temperature">
+        <span>${icon('temperature')}</span>
+        <strong>قياس الحرارة</strong>
+        <small>قياس حرارة السطح بالأشعة تحت الحمراء بشكل مخصص وسريع</small>
+      </button>
+      <button type="button" class="product-service" data-action="start-scoped-exam" data-exam-scope="pulse">
+        <span>${icon('pulse')}</span>
+        <strong>قياس نبض القلب</strong>
+        <small>متابعة معدل النبض التجريبي بوضع الإصبع بثبات على الحساس</small>
+      </button>
+      <button type="button" class="product-service" data-action="start-scoped-exam" data-exam-scope="pulse">
+        <span>${icon('oxygen')}</span>
+        <strong>قياس تشبع الأكسجين</strong>
+        <small>تقدير نسبة تشبع الأكسجين التجريبي عبر حساس النبض والأكسجين</small>
+      </button>
+      <button type="button" class="product-service" data-action="mobile-tab" data-tab="chat">
+        <span>${icon('chat')}</span>
+        <strong>الدردشة الصحية</strong>
+        <small>محادثة كتابية مستقلة لشرح القراءات وطرح الأسئلة التوعوية</small>
+      </button>
+      <button type="button" class="product-service" data-action="mobile-tab" data-tab="history">
+        <span>${icon('history')}</span>
+        <strong>السجل والملخصات</strong>
+        <small>استعراض نتائج الفحوصات السابقة وملخصات محادثاتك الصوتية</small>
+      </button>
+    </div>
+
+    <div class="product-home-footer">
+      <span>${PRODUCT_IDENTITY.educationalBadgeAr} — لا تُعرض إلا القياسات الفعلية المؤكدة ولا تُغني عن استشارة الطبيب.</span>
+      <button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="about">عن ${PRODUCT_IDENTITY.publicNameAr}</button>
     </div>
   </section>`;
 }
@@ -70,15 +154,15 @@ export function productHome({ username = '', deviceOnline = false, activeExam = 
 export function productAbout() {
   return `<section class="card">
     <h2>${PRODUCT_IDENTITY.selfIntroductionAr}</h2>
-    <p>نموذج جامعي للتوعية الصحية وتوجيه القياسات التجريبية للنبض وتشبع الأكسجين وحرارة السطح بأسلوب بسيط وواضح.</p>
-    <p>لا أقدم تشخيصًا طبيًا مؤكدًا أو وصفات دوائية، وتبقى القياسات تعليمية تجريبية ولا تغني عن استشارة الطبيب المختص.</p>
-    <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">العودة إلى الروبوت</button>
+    <p>نموذج جامعي للتوعية الصحية وتوجيه القياسات التجريبية لحرارة السطح ومعدل النبض وتشبع الأكسجين بأسلوب عربي هادئ وواضح.</p>
+    <p>لا يقدم ${PRODUCT_IDENTITY.publicNameAr} تشخيصًا طبيًا مؤكدًا أو وصفات دوائية، وحرارة السطح لا تعادل حرارة الجسم الأساسية، وتبقى جميع القياسات تعليمية تجريبية ولا تغني عن استشارة الطبيب المختص.</p>
+    <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">العودة إلى ${PRODUCT_IDENTITY.publicNameAr}</button>
   </section>`;
 }
 
 export function robotStage() {
   return `<div class="product-stage">
-    <div id="product-avatar" class="product-avatar" role="img" aria-label="روبوت ${PRODUCT_IDENTITY.publicNameAr} ثلاثي الأبعاد">
+    <div id="product-avatar" class="product-avatar" role="img" aria-label="شخصية ${PRODUCT_IDENTITY.publicNameAr} التفاعلية ثلاثية الأبعاد">
       <div class="product-avatar-fallback">${icon('voice')}<span>${PRODUCT_IDENTITY.publicNameAr}</span></div>
     </div>
     <div class="product-stage-top">

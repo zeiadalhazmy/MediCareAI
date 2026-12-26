@@ -2454,3 +2454,38 @@ test('P20-R01: api client enforces end-to-end timeout across headers AND text/bi
   const okBuf = await clientCancel.synthesizeLocalSpeech('جديد 3', 'ar', ac3.signal);
   assert.equal(okBuf.byteLength, 8);
 });
+
+test('P22: product experience 2.0 unifies 5-tab navigation, real Home service hub, confirmed-only latest results, and GPU-friendly render tiers', async () => {
+  const { productNav, productHome } = await import('../../src/MediCareAI.Api/wwwroot/js/productExperience.js');
+  const { detectRenderTier } = await import('../../src/MediCareAI.Api/wwwroot/js/robotStateMachine.js');
+
+  const navHtml = productNav('voice');
+  for (const label of ['الرئيسية', 'الدردشة', 'يرعاني', 'السجل', 'الإعدادات']) {
+    assert.ok(navHtml.includes(label), `Navigation missing expected Arabic label: ${label}`);
+  }
+
+  // Home with NO confirmed results must show honest empty state (NEVER fake numbers or unsupported sensors!)
+  const emptyHome = productHome({ username: 'أحمد', deviceOnline: true, activeExam: false, summariesCount: 2, latestConfirmed: null });
+  assert.ok(emptyHome.includes('لا توجد نتائج فحص مؤكدة بعد'));
+  for (const svc of ['فحص شامل', 'قياس الحرارة', 'قياس نبض القلب', 'قياس تشبع الأكسجين', 'الدردشة الصحية', 'السجل والملخصات']) {
+    assert.ok(emptyHome.includes(svc), `Home missing real service card: ${svc}`);
+  }
+  assert.equal(/ضغط الدم|الوزن|المسافة بالسنتيمتر/.test(emptyHome), false, 'Home must NOT advertise unsupported hardware features');
+
+  // Home with confirmed results renders actual values & date with correct RTL direction on Arabic pulse unit
+  const populatedHome = productHome({
+    username: 'أحمد',
+    deviceOnline: true,
+    activeExam: false,
+    summariesCount: 3,
+    latestConfirmed: { temperatureC: 36.6, heartRateBpm: 74, spo2Percent: 98, dateLabel: '27 ديسمبر، 12:13 ص' },
+  });
+  assert.ok(populatedHome.includes('36.6 °C'));
+  assert.ok(populatedHome.includes('<strong dir="rtl">74 نبضة/د</strong>'));
+  assert.ok(populatedHome.includes('98 %'));
+  assert.ok(populatedHome.includes('27 ديسمبر، 12:13 ص'));
+
+  // GPU budget guard: high-tier WebGL caps DPR <= 1.5 and activeFps <= 45 to protect SILMA & Faster-Whisper
+  const highTier = detectRenderTier({ navigator: { deviceMemory: 16, hardwareConcurrency: 12, userAgent: 'Chrome' }, innerWidth: 1920, devicePixelRatio: 2 });
+  assert.ok(highTier.maxDpr <= 1.5 && highTier.activeFps <= 45, `Unexpected GPU budget: ${JSON.stringify(highTier)}`);
+});

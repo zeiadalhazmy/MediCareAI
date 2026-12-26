@@ -1,88 +1,91 @@
 /*
- * Yaraani (يرعاني — نرعاك بين أهلك) Design System Tokens
- * Healthcare-oriented palette: Teal, Deep Navy, Soft Mint, Warm White & Accessible Neutrals.
- * Offline-only (zero CDN), strict CSP (style-src 'self'), RTL-first.
+ * Yaraani 2.0 (يرعاني — نرعاك بين أهلك) Unified Design System Tokens
+ * Healthcare-oriented palette: Deep Teal, Warm Alabaster, Deep Navy & Soft Mint.
+ * WCAG AA+ contrast for elderly readability, offline-only (zero CDN), strict CSP, RTL-first.
  */
 :root {
   /* Brand & palette */
-  --yr-teal-700: #07595d;
-  --yr-teal-600: #0a7478;
-  --yr-teal-500: #119194;
-  --yr-teal-100: #d4ece8;
-  --yr-teal-50: #ebf7f5;
+  --yr-teal-800: #054d52;
+  --yr-teal-700: #066166;
+  --yr-teal-600: #08767b;
+  --yr-teal-500: #119397;
+  --yr-teal-100: #d1ece8;
+  --yr-teal-50: #eaf7f5;
 
-  --yr-navy-900: #0d2230;
-  --yr-navy-800: #163447;
-  --yr-navy-700: #254b60;
+  --yr-navy-900: #0b212e;
+  --yr-navy-800: #153447;
+  --yr-navy-700: #244a60;
 
-  --yr-mint-500: #1db496;
-  --yr-mint-300: #7be2cc;
-  --yr-mint-100: #def6f0;
+  --yr-mint-500: #18a88b;
+  --yr-mint-300: #7be0ca;
+  --yr-mint-100: #dcf6ef;
   --yr-mint-50: #f2fbf8;
 
-  --yr-bg: #f5f9f9;
+  --yr-bg: #f3f8f8;
   --yr-surface: #ffffff;
-  --yr-surface-warm: #fafcfc;
-  --yr-surface-subtle: #f1f7f7;
-  --yr-border: #d5e3e6;
-  --yr-border-strong: #b6ced3;
+  --yr-surface-warm: #f9fcfc;
+  --yr-surface-subtle: #eef5f5;
+  --yr-border: #d0e0e3;
+  --yr-border-strong: #aec8ce;
 
-  --yr-text: #0f2533;
-  --yr-text-secondary: #456070;
-  --yr-text-muted: #5a7382;
+  /* High-contrast text (WCAG AA+ >= 7:1 primary, >= 5.5:1 secondary) */
+  --yr-text: #0b212e;
+  --yr-text-secondary: #395566;
+  --yr-text-muted: #4b6778;
 
   /* Semantic healthcare states (WCAG AA+ contrast) */
-  --yr-ok: #0e6f4a;
-  --yr-ok-bg: #e6f6ef;
-  --yr-ok-border: #b3e1cd;
+  --yr-ok: #0c6844;
+  --yr-ok-bg: #e5f6ee;
+  --yr-ok-border: #a9dec6;
 
-  --yr-info: #0b5a68;
-  --yr-info-bg: #e6f4f7;
-  --yr-info-border: #b5dfe7;
+  --yr-info: #095361;
+  --yr-info-bg: #e4f3f6;
+  --yr-info-border: #addce5;
 
-  --yr-warn: #8c4a08;
-  --yr-warn-bg: #fef5e1;
-  --yr-warn-border: #f3d48c;
+  --yr-warn: #854406;
+  --yr-warn-bg: #fef4de;
+  --yr-warn-border: #f0ce82;
 
-  --yr-danger: #9e1c20;
+  --yr-danger: #99191d;
   --yr-danger-bg: #fdebec;
-  --yr-danger-border: #f5b9bc;
+  --yr-danger-border: #f3b1b5;
 
-  /* Typography */
+  /* Typography — Arabic-first readable scale for all ages */
   --yr-font-sans: 'Tajawal', 'Cairo', 'Segoe UI', 'Tahoma', 'Arial', system-ui, sans-serif;
   --yr-font-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
-  --yr-text-xs: 0.75rem;
-  --yr-text-sm: 0.85rem;
-  --yr-text-base: 0.94rem;
-  --yr-text-lg: 1.12rem;
-  --yr-text-xl: 1.38rem;
-  --yr-text-2xl: 1.65rem;
+  --yr-text-xs: 0.8rem;
+  --yr-text-sm: 0.88rem;
+  --yr-text-base: 0.98rem;
+  --yr-text-lg: 1.15rem;
+  --yr-text-xl: 1.42rem;
+  --yr-text-2xl: 1.72rem;
 
-  /* Spacing & radii */
+  /* Spacing, touch targets & radii */
   --yr-space-1: 4px;
   --yr-space-2: 8px;
   --yr-space-3: 12px;
   --yr-space-4: 16px;
   --yr-space-5: 20px;
   --yr-space-6: 24px;
+  --yr-touch-min: 44px;
 
-  --yr-radius-sm: 8px;
-  --yr-radius-md: 12px;
-  --yr-radius-lg: 18px;
-  --yr-radius-xl: 24px;
+  --yr-radius-sm: 10px;
+  --yr-radius-md: 14px;
+  --yr-radius-lg: 20px;
+  --yr-radius-xl: 26px;
   --yr-radius-pill: 999px;
 
-  /* Subtle accessible elevation */
-  --yr-shadow-sm: 0 2px 8px rgba(13, 34, 48, 0.05);
-  --yr-shadow-md: 0 8px 24px rgba(13, 34, 48, 0.08);
-  --yr-shadow-lg: 0 16px 40px rgba(13, 34, 48, 0.14);
+  /* Calm, layered elevation */
+  --yr-shadow-sm: 0 2px 8px rgba(11, 33, 46, 0.05);
+  --yr-shadow-md: 0 8px 24px rgba(11, 33, 46, 0.08);
+  --yr-shadow-lg: 0 18px 44px rgba(11, 33, 46, 0.13);
 
   /* Motion */
   --yr-dur-fast: 140ms;
   --yr-dur-base: 220ms;
   --yr-ease: cubic-bezier(0.22, 1, 0.36, 1);
 
-  /* Legacy variable aliases for backward compatibility with management view */
+  /* Legacy variable aliases for management view compatibility */
   --bg: var(--yr-bg);
   --surface: var(--yr-surface);
   --surface-subtle: var(--yr-surface-warm);

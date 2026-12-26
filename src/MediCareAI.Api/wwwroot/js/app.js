@@ -1,5 +1,13 @@
 import { PRODUCT_IDENTITY } from './identity.js';
-import { productNav, productHome, productAbout, productLoginEmblem, robotStage } from './productExperience.js';
+import {
+  productAbout,
+  productBrandMark,
+  productHome,
+  productLoginEmblem,
+  productNav,
+  robotStage,
+  sensorIcon,
+} from './productExperience.js';
 import { resolveRobotAnimationState } from './robotStateMachine.js';
 import { ApiError, createApiClient } from './api.js';
 import {
@@ -3283,8 +3291,11 @@ export function mountApp(root, deps = {}) {
     if (productExperience && state.auth) {
       return `<header class="top-header"><div class="product-header-main">
         <div class="product-brand-lockup">
-          <span class="product-logo">${PRODUCT_IDENTITY.publicNameAr}</span>
-          <span class="product-brand-slogan">${PRODUCT_IDENTITY.sloganAr}</span>
+          ${productBrandMark()}
+          <div class="product-brand-text">
+            <span class="product-logo">${PRODUCT_IDENTITY.publicNameAr}</span>
+            <span class="product-brand-slogan">${PRODUCT_IDENTITY.sloganAr}</span>
+          </div>
         </div>
         <div class="product-header-right">
           <span class="product-legal-pill">${PRODUCT_IDENTITY.educationalBadgeAr}</span>
@@ -3408,6 +3419,64 @@ export function mountApp(root, deps = {}) {
   }
 
   function buildLoginShellHtml() {
+    if (productExperience) {
+      return `
+        <section class="card login-card" aria-labelledby="login-heading">
+          <div class="card-header">
+            <div class="product-login-brand">
+              ${productLoginEmblem()}
+              <div>
+                <h2 id="login-heading">مرحبًا بك في ${PRODUCT_IDENTITY.publicNameAr}</h2>
+                <p class="product-login-slogan">${PRODUCT_IDENTITY.sloganAr}</p>
+              </div>
+            </div>
+            <p class="product-login-desc">
+              سجّل الدخول للمتابعة الصوتية وإجراء الفحوصات التجريبية والاطلاع على نتائجك وملخصاتك بخصوصية وأمان.
+            </p>
+          </div>
+
+          <div id="slot-login-alerts"></div>
+
+          <form class="login-form" id="login-form" novalidate>
+            <div class="field-group">
+              <label for="login-username">اسم المستخدم</label>
+              <input
+                id="login-username"
+                name="username"
+                type="text"
+                dir="ltr"
+                autocomplete="username"
+                value="${escapeHtml(state.loginUsername)}"
+                placeholder="أدخل اسم المستخدم"
+                maxlength="64"
+              />
+            </div>
+
+            <div class="field-group">
+              <label for="login-password">كلمة المرور</label>
+              <input
+                id="login-password"
+                name="password"
+                type="password"
+                dir="ltr"
+                autocomplete="current-password"
+                placeholder="أدخل كلمة المرور"
+                maxlength="256"
+              />
+            </div>
+
+            <div class="login-actions">
+              <button type="submit" class="btn btn-primary" id="login-submit-btn">تسجيل الدخول</button>
+            </div>
+          </form>
+
+          <div class="product-login-footer">
+            <span>${PRODUCT_IDENTITY.educationalBadgeAr}</span>
+            <span class="pill pill-info" id="slot-login-network-pill"></span>
+          </div>
+        </section>
+      `;
+    }
     return `
       <section class="card login-card" aria-labelledby="login-heading">
         <div class="card-header">
@@ -3470,8 +3539,11 @@ export function mountApp(root, deps = {}) {
     const webAuthEnabled = state.capabilities?.webAuth ?? true;
     const netPill = root.querySelector('#slot-login-network-pill');
     if (netPill) {
-      netPill.textContent =
-        state.capabilities?.networkMode === 'lan-demo'
+      netPill.textContent = productExperience
+        ? state.capabilities?.networkMode === 'lan-demo'
+          ? 'اتصال محلي مشفّر'
+          : 'اتصال محلي آمن'
+        : state.capabilities?.networkMode === 'lan-demo'
           ? 'الوضع الشبكي: LAN آمن (HTTPS/TLS)'
           : 'الوضع الشبكي: Loopback محلي';
     }
@@ -3732,20 +3804,27 @@ export function mountApp(root, deps = {}) {
     );
     const canRetryStep = Boolean(active && guidedProg && guidedProg.step < 3 && !guidedProg.offline);
 
+    const examMicPaused = micSuspension.isExamSuspended();
     return `
       <section class="card" aria-labelledby="exam-dashboard-heading">
         <div class="card-header">
           <div>
-            <h2 id="exam-dashboard-heading">لوحة جلسة الفحص والقياسات اللحظية</h2>
+            <h2 id="exam-dashboard-heading">${productExperience ? 'الفحص الصحي المباشر' : 'لوحة جلسة الفحص والقياسات اللحظية'}</h2>
             <p class="muted-text">
               ${
                 dev
-                  ? `الجهاز المحدد: ${escapeHtml(dev.deviceId)} • ${escapeHtml(
-                      formatDeviceConnectionStatus(
-                        dev.connectionStatus ?? (dev.lastSeenUtc ? 'offline' : 'never_seen'),
-                      ),
-                    )}${dev.lastSeenUtc ? ` (آخر اتصال: ${escapeHtml(formatUtcTimestamp(dev.lastSeenUtc))})` : ''}`
-                  : 'اختر جهازًا مفعّلًا من لوحة الأجهزة لبدء جلسة فحص أو متابعة قياساته.'
+                  ? productExperience
+                    ? `حالة جهاز الفحص: ${escapeHtml(
+                        formatDeviceConnectionStatus(
+                          dev.connectionStatus ?? (dev.lastSeenUtc ? 'offline' : 'never_seen'),
+                        ),
+                      )}${dev.lastSeenUtc ? ` • آخر تواصل: ${escapeHtml(formatUtcTimestamp(dev.lastSeenUtc))}` : ''}`
+                    : `الجهاز المحدد: ${escapeHtml(dev.deviceId)} • ${escapeHtml(
+                        formatDeviceConnectionStatus(
+                          dev.connectionStatus ?? (dev.lastSeenUtc ? 'offline' : 'never_seen'),
+                        ),
+                      )}${dev.lastSeenUtc ? ` (آخر اتصال: ${escapeHtml(formatUtcTimestamp(dev.lastSeenUtc))})` : ''}`
+                  : 'لا يوجد جهاز فحص محدد حاليًا. تحقّق من الإعدادات للبدء.'
               }
             </p>
           </div>
@@ -3775,6 +3854,24 @@ export function mountApp(root, deps = {}) {
             }
           </div>
         </div>
+
+        ${
+          productExperience && !active
+            ? `<div class="product-exam-quickbar" aria-label="اختيار نوع الفحص">
+                <button type="button" class="btn btn-secondary btn-sm" data-action="start-scoped-exam" data-exam-scope="temperature" ${!canStart ? 'disabled' : ''}>قياس الحرارة فقط</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="start-scoped-exam" data-exam-scope="pulse" ${!canStart ? 'disabled' : ''}>قياس النبض والأكسجين فقط</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="voice">العودة إلى ${PRODUCT_IDENTITY.publicNameAr}</button>
+              </div>`
+            : ''
+        }
+
+        ${
+          examMicPaused
+            ? `<div class="alert alert-info" role="status">
+                <strong>الاستماع متوقف مؤقتًا أثناء القياس:</strong> يرجى الثبات حتى يثبت القياس وينتهي ${PRODUCT_IDENTITY.publicNameAr} من عرض النتائج.
+              </div>`
+            : ''
+        }
 
         ${
           active
@@ -3853,38 +3950,38 @@ export function mountApp(root, deps = {}) {
         <div class="metrics-grid" aria-label="المؤشرات الحيوية التجريبية">
           <article class="metric-card">
             <div class="metric-top">
-              <span class="metric-label">حرارة السطح (IR)</span>
+              <span class="metric-title-wrap">${sensorIcon('temperature')}<span class="metric-label">حرارة السطح</span></span>
               <span class="pill ${tempTag.cls}">${tempTag.text}</span>
             </div>
             <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(shownTemp, '°C', 1))}</div>
-            <p class="metric-hint">قراءة سطحية تجريبية وليست حرارة سريرية معتمدة</p>
+            <p class="metric-hint">قراءة سطحية بالأشعة تحت الحمراء وليست حرارة الجسم الأساسية</p>
           </article>
 
           <article class="metric-card">
             <div class="metric-top">
-              <span class="metric-label">معدل النبض</span>
+              <span class="metric-title-wrap">${sensorIcon('pulse')}<span class="metric-label">معدل النبض</span></span>
               <span class="pill ${hrTag.cls}">${hrTag.text}</span>
             </div>
             <div class="metric-value">${escapeHtml(formatMetricValue(shownHr, 'نبضة/دقيقة'))}</div>
-            <p class="metric-hint">القيمة 0 تُعرض صراحةً وتُفصل عن الغياب (غير متاح)</p>
+            <p class="metric-hint">ضع إصبعك بهدوء وثبات على حساس النبض حتى يستقر القياس</p>
           </article>
 
           <article class="metric-card">
             <div class="metric-top">
-              <span class="metric-label">تقدير تشبع الأكسجين</span>
+              <span class="metric-title-wrap">${sensorIcon('oxygen')}<span class="metric-label">تقدير تشبع الأكسجين</span></span>
               <span class="pill ${spo2Tag.cls}">${spo2Tag.text}</span>
             </div>
             <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(shownSpo2, '%'))}</div>
-            <p class="metric-hint">تقديري فقط ضمن المحاكاة حتى التحقق العتادي</p>
+            <p class="metric-hint">تقدير تجريبي للأكسجين لأغراض التوعية الأولية فقط</p>
           </article>
 
           <article class="metric-card">
             <div class="metric-top">
-              <span class="metric-label">كشف الأجسام (IR)</span>
+              <span class="metric-title-wrap">${sensorIcon('presence')}<span class="metric-label">وجود الهدف أمام الحساس</span></span>
               <span class="pill ${objTag.cls}">${objTag.text}</span>
             </div>
             <div class="metric-value">${escapeHtml(formatObjectDetected(displayedReading?.objectDetected))}</div>
-            <p class="metric-hint">إشارة وجود جسم فقط (لا يوجد حساس مسافة)</p>
+            <p class="metric-hint">يكشف وجود الهدف أمام حساس الحرارة فقط دون قياس المسافة</p>
           </article>
         </div>
 
@@ -4147,7 +4244,11 @@ export function mountApp(root, deps = {}) {
                               isSelected ? 'session-item-selected' : ''
                             }" data-action="select-session" data-session-id="${escapeHtml(s.id)}" aria-pressed="${isSelected}">
                               <div class="session-item-top">
-                                <span class="mono" dir="ltr">${escapeHtml(shortId(s.id))}</span>
+                                ${
+                                  productExperience
+                                    ? `<strong>جلسة فحص</strong>`
+                                    : `<span class="mono" dir="ltr">${escapeHtml(shortId(s.id))}</span>`
+                                }
                                 <span class="pill ${statusCls}">${escapeHtml(formatSessionStatus(s.status))}</span>
                               </div>
                               <div class="session-item-dates">
@@ -4172,9 +4273,13 @@ export function mountApp(root, deps = {}) {
               ${
                 state.historyView === 'session'
                   ? state.selectedSessionDetails
-                    ? `قراءات الجلسة ${escapeHtml(shortId(state.selectedSessionDetails.session.id))}`
+                    ? productExperience
+                      ? 'قراءات الجلسة المحددة'
+                      : `قراءات الجلسة ${escapeHtml(shortId(state.selectedSessionDetails.session.id))}`
                     : 'اختر جلسة لعرض قراءاتها'
-                  : `السجل العام للجهاز ${escapeHtml(state.selectedDeviceId ?? '')}`
+                  : productExperience
+                    ? 'السجل العام للقراءات'
+                    : `السجل العام للجهاز ${escapeHtml(state.selectedDeviceId ?? '')}`
               }
             </h3>
             ${
@@ -4202,7 +4307,7 @@ export function mountApp(root, deps = {}) {
                                 <td>${escapeHtml(formatMetricValue(r.heartRateBpm, 'نبضة/د'))}</td>
                                 <td dir="ltr">${escapeHtml(formatMetricValue(r.spo2Percent, '%'))}</td>
                                 <td>${escapeHtml(formatObjectDetected(r.objectDetected))}</td>
-                                <td><span class="pill pill-info">${escapeHtml(r.source)}</span></td>
+                                <td><span class="pill pill-info">${escapeHtml(productExperience && r.source === 'simulation' ? 'تجريبي' : r.source)}</span></td>
                               </tr>
                             `,
                           )
@@ -4456,9 +4561,13 @@ export function mountApp(root, deps = {}) {
           </label>
         </div>
 
-        <p class="muted-text">
+        ${
+          productExperience
+            ? ''
+            : `<p class="muted-text">
           حدود الخصوصية ودعم المتصفح: لا يبدأ ${PRODUCT_IDENTITY.publicNameAr} التسجيل تلقائيًا ولا يحفظ الصوت أو يرفعه لخادمه أو لمزود مدفوع، لكن قد يعالج المتصفح الكلام عبر خدمة Web Speech الخاصة به، كما يختلف دعم العربية وجودة النطق حسب المتصفح ونظام التشغيل.
-        </p>
+        </p>`
+        }
 
         <div id="slot-chat-alerts"></div>
         <div class="chat-thread" id="slot-chat-thread" aria-live="polite" aria-label="سجل المحادثة"></div>
@@ -4515,7 +4624,30 @@ export function mountApp(root, deps = {}) {
     const draft = sid ? (state.draftsBySession[sid] ?? '') : '';
     const isSending = sid !== null && state.sendingSessionId === sid;
 
-    const headerHtml = `
+    const headerHtml = productExperience
+      ? `
+      <div>
+        <h2 id="chat-heading">الدردشة الصحية مع ${PRODUCT_IDENTITY.publicNameAr}</h2>
+        <p class="muted-text">
+          ${
+            sess
+              ? `محادثة كتابية مستقلة مرتبطة بآخر جلسة فحص (${escapeHtml(formatSessionStatus(sess.status))}) — لا تُحفظ فيها المحادثات الصوتية الخام.`
+              : 'ابدأ فحصًا أو اختر جلسة من السجل لطرح أسئلتك الكتابية حول القراءات.'
+          }
+        </p>
+      </div>
+      <div class="chat-badges">
+        <span class="pill ${limitReached ? 'pill-warn' : 'pill-neutral'}">
+          الرسائل: ${persistedTurns} / ${MAX_NORMAL_TURNS}
+        </span>
+        ${
+          state.speakingMessageId !== null
+            ? `<button type="button" class="btn btn-outline-danger btn-sm" data-action="stop-tts">إيقاف الصوت</button>`
+            : ''
+        }
+      </div>
+    `
+      : `
       <div>
         <h2 id="chat-heading">المساعد الصحي التوعوي (نصي وصوتي — محاكاة)</h2>
         <p class="muted-text">
@@ -4999,20 +5131,24 @@ export function mountApp(root, deps = {}) {
                 </label>
               </div>
               <details class="settings-advanced-details">
-                <summary>خيارات متقدمة وتشخيص تقني</summary>
+                <summary>خيارات متقدمة وإدارة الأجهزة والتشخيص التقني</summary>
                 <div class="settings-advanced-body">
                   <div id="product-speech-diagnostics" class="product-speech-diag"></div>
-                  <a href="?view=management">لوحة إدارة الأجهزة المتقدمة</a>
+                  ${buildDevicesShellHtml(canManage)}
+                  <a href="?view=management">فتح لوحة الإدارة التقنية الكاملة</a>
                 </div>
               </details>
-            </div>` : ''}${buildDevicesShellHtml(canManage)}</div>
+            </div>` : buildDevicesShellHtml(canManage)}</div>
             <div class="panel-slot" id="panel-slot-history"><div id="slot-history"></div></div>
           </div>
         </main>
       `;
     }
 
-    root.innerHTML = `<div class="app-shell ${productExperience && targetMode.startsWith('dashboard:') ? 'product-experience' : ''}"><div id="slot-top-banner"></div>${mainSkeleton}</div>`;
+    const shellClasses = ['app-shell'];
+    if (productExperience && targetMode.startsWith('dashboard:')) shellClasses.push('product-experience');
+    if (productExperience && targetMode === 'login') shellClasses.push('product-login-page');
+    root.innerHTML = `<div class="${shellClasses.join(' ')}"><div id="slot-top-banner"></div>${mainSkeleton}</div>`;
   }
 
   function updateMobileTabsAndSlots() {
@@ -5052,6 +5188,20 @@ export function mountApp(root, deps = {}) {
       updateMobileTabsAndSlots();
       if (productExperience) {
         const dev = selectedDevice();
+        const latestSnap =
+          state.lastCompletedSnapshot?.deviceId === dev?.deviceId
+            ? state.lastCompletedSnapshot
+            : state.selectedSessionDetails?.session?.status === 'completed'
+              ? state.selectedSessionDetails.snapshot
+              : null;
+        const confirmedHome = latestSnap ? extractAuthoritativeScopedMetrics(latestSnap, 'full') : null;
+        const latestConfirmed =
+          confirmedHome?.hasConfirmedResults
+            ? {
+                ...confirmedHome.values,
+                dateLabel: formatUtcTimestamp(latestSnap.endedAtUtc ?? latestSnap.startedAtUtc),
+              }
+            : null;
         setHtmlIfChanged(
           root.querySelector('#panel-slot-home'),
           productHome({
@@ -5059,6 +5209,7 @@ export function mountApp(root, deps = {}) {
             deviceOnline: Boolean(dev?.active && dev.connectionStatus === 'online'),
             activeExam: Boolean(activeSession()),
             summariesCount: state.conversationSummaries.length,
+            latestConfirmed,
           }),
         );
         const capSettingsInput = root.querySelector('#settings-captions-toggle');
@@ -5099,6 +5250,21 @@ export function mountApp(root, deps = {}) {
       case 'logout':
         void handleLogout();
         break;
+      case 'start-scoped-exam': {
+        const rawScope = target.dataset.examScope;
+        const scope = rawScope === 'temperature' || rawScope === 'pulse' ? rawScope : 'full';
+        const dev = selectedDevice();
+        const online = Boolean(dev?.active && dev.connectionStatus === 'online');
+        if (activeSession() || !online) {
+          state.mobileTab = 'exam';
+          render();
+          break;
+        }
+        state.mobileTab = 'voice';
+        render();
+        void handleStartSession({ scope });
+        break;
+      }
       case 'mobile-tab': {
         const nextTab = target.dataset.tab;
         if (nextTab && nextTab !== state.mobileTab) {

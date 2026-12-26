@@ -353,27 +353,28 @@ export function mountRobotScene(container, options = {}) {
   renderer.setPixelRatio(renderTier.maxDpr);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.02;
+  renderer.toneMappingExposure = 0.96;
   renderer.domElement.setAttribute('aria-hidden', 'true');
   container.appendChild(renderer.domElement);
   container.dataset.renderer = 'webgl';
   container.dataset.renderTier = renderTier.tier;
   container.dataset.modelSource = 'loading';
+  container.dataset.robotState = ROBOT_STATES.IDLE;
 
   const scene = new THREE.Scene();
   const envTarget = renderTier.tier !== 'low' ? createStudioEnvironment(renderer) : null;
   if (envTarget) scene.environment = envTarget.texture;
 
-  const camera = new THREE.PerspectiveCamera(30, 1, 0.1, 40);
-  camera.position.set(0, 1.66, 6.15);
+  const camera = new THREE.PerspectiveCamera(29, 1, 0.1, 40);
+  camera.position.set(0, 1.64, 6.25);
   camera.lookAt(0, 1.44, 0);
 
-  // Sculptural 3-point product studio lighting (balanced contrast so pearl ceramic models cleanly)
-  scene.add(new THREE.HemisphereLight(0xf0fafb, 0x264e5e, 0.95));
+  // Sculptural 3-point healthcare studio lighting: warm key, cool-teal rim, deep-navy bounce for crisp ceramic depth
+  scene.add(new THREE.HemisphereLight(0xeef9fa, 0x1a3e4d, 0.82));
   for (const [color, power, pos] of [
-    [0xfffbf5, 1.75, [3.4, 5.8, 5.2]],
-    [0x5ce2d6, 1.10, [-4.4, 2.8, 1.4]],
-    [0xb8e6ff, 1.55, [-0.6, 4.6, -5.0]],
+    [0xfff8ee, 1.92, [3.6, 5.6, 4.8]],
+    [0x3ed8cc, 1.35, [-4.6, 2.7, 1.6]],
+    [0xa8deff, 1.65, [-0.5, 4.4, -5.2]],
   ]) {
     const light = new THREE.DirectionalLight(color, power);
     light.position.set(...pos);
@@ -487,16 +488,20 @@ export function mountRobotScene(container, options = {}) {
 
     const targetGazeX =
       animState === ROBOT_STATES.THINKING || animState === ROBOT_STATES.CONNECTION_RECOVERY
-        ? 0.5 * Math.sin(t * 0.9)
+        ? 0.52 * Math.sin(t * 0.9)
         : animState === ROBOT_STATES.PRESENTING_RESULTS
-          ? 0.5
-          : motion * 0.22 * Math.sin(t * 0.55);
+          ? 0.62
+          : animState === ROBOT_STATES.GUIDING_EXAM
+            ? 0.18 * Math.sin(t * 1.1)
+            : motion * 0.24 * Math.sin(t * 0.55);
     const targetGazeY =
       animState === ROBOT_STATES.THINKING
-        ? -0.42
-        : animState === ROBOT_STATES.WAITING_MEASUREMENTS
-          ? 0.32
-          : 0;
+        ? -0.44
+        : animState === ROBOT_STATES.WAITING_MEASUREMENTS || animState === ROBOT_STATES.GUIDING_EXAM
+          ? 0.34
+          : animState === ROBOT_STATES.PRESENTING_RESULTS
+            ? 0.08
+            : 0;
     gazeX = THREE.MathUtils.lerp(gazeX, targetGazeX, k * 0.85);
     gazeY = THREE.MathUtils.lerp(gazeY, targetGazeY, k * 0.85);
 
@@ -504,7 +509,9 @@ export function mountRobotScene(container, options = {}) {
       (animState === ROBOT_STATES.SPEAKING || animState === ROBOT_STATES.EMERGENCY) && motion
         ? THREE.MathUtils.clamp(readSpeechLevel(), 0, 1)
         : 0;
-    smoothLevel = THREE.MathUtils.lerp(smoothLevel, rawLevel, instant ? 1 : 1 - Math.exp(-18 * d));
+    // Fast attack, smooth decay for crisp audio-driven mouth synchronization
+    const mouthRate = rawLevel > smoothLevel ? 24 : 14;
+    smoothLevel = THREE.MathUtils.lerp(smoothLevel, rawLevel, instant ? 1 : 1 - Math.exp(-mouthRate * d));
 
     faceCanvas.draw({
       animState,
@@ -524,17 +531,26 @@ export function mountRobotScene(container, options = {}) {
       const crestGlowMat = rig.materialsByName.get('YaraaniCrestGlow');
 
       if (body) {
-        body.position.y = motion * 0.040 * Math.sin(t * 1.75);
+        const breathAmp = animState === ROBOT_STATES.WAITING_MEASUREMENTS ? 0.025 : 0.042;
+        body.position.y = motion * breathAmp * Math.sin(t * 1.75);
+        // Subtle attentive body lean when presenting results or listening
+        const targetBodyYRot =
+          animState === ROBOT_STATES.PRESENTING_RESULTS
+            ? 0.12
+            : animState === ROBOT_STATES.LISTENING
+              ? -0.04
+              : 0;
+        body.rotation.y = THREE.MathUtils.lerp(body.rotation.y, targetBodyYRot, k * 0.6);
       }
 
       if (statusRingMat) {
         statusRingMat.color.setHex(haloHexForState(animState));
         statusRingMat.opacity =
           animState === ROBOT_STATES.SPEAKING
-            ? 0.65 + 0.3 * smoothLevel
+            ? 0.65 + 0.32 * smoothLevel
             : animState === ROBOT_STATES.EMERGENCY
-              ? 0.72 + 0.25 * Math.sin(t * 5.0)
-              : 0.60 + 0.16 * Math.sin(t * 2.1);
+              ? 0.74 + 0.24 * Math.sin(t * 5.0)
+              : 0.62 + 0.16 * Math.sin(t * 2.1);
       }
       if (crestGlowMat) {
         crestGlowMat.color.setHex(animState === ROBOT_STATES.EMERGENCY ? 0xff9f96 : 0x7efcf0);
@@ -542,9 +558,11 @@ export function mountRobotScene(container, options = {}) {
 
       if (head) {
         const hp = headPoses[animState] ?? headPoses[ROBOT_STATES.IDLE];
+        const speechNod = animState === ROBOT_STATES.SPEAKING ? motion * 0.045 * smoothLevel * Math.sin(t * 6.5) : 0;
+        const resultTurn = animState === ROBOT_STATES.PRESENTING_RESULTS ? 0.16 : 0;
         head.rotation.z = THREE.MathUtils.lerp(head.rotation.z, hp[0] + motion * 0.024 * Math.sin(t * 1.2), k);
-        head.rotation.y = THREE.MathUtils.lerp(head.rotation.y, hp[1] + motion * 0.038 * Math.sin(t * 0.8), k);
-        head.rotation.x = THREE.MathUtils.lerp(head.rotation.x, hp[2] + motion * 0.018 * Math.sin(t * 1.55), k);
+        head.rotation.y = THREE.MathUtils.lerp(head.rotation.y, hp[1] + resultTurn + motion * 0.036 * Math.sin(t * 0.8), k);
+        head.rotation.x = THREE.MathUtils.lerp(head.rotation.x, hp[2] + speechNod + motion * 0.018 * Math.sin(t * 1.55), k);
       }
 
       for (const side of [-1, 1]) {
@@ -565,28 +583,30 @@ export function mountRobotScene(container, options = {}) {
         if (animState === ROBOT_STATES.EMERGENCY) {
           shZ = side * 0.24; shX = -0.24; elX = -0.52; fingerCurl = -0.05;
         } else if (animState === ROBOT_STATES.PRESENTING_RESULTS && isRight) {
-          shZ = 0.92; shX = -0.18; elX = -0.72; handZ = 0.22; fingerCurl = 0.10;
+          // Clear open-palm pointing gesture toward the docked results card
+          shZ = 1.08 + motion * 0.04 * Math.sin(t * 2.2); shX = -0.22; elX = -0.64; handZ = 0.28; fingerCurl = 0.14;
         } else if (animState === ROBOT_STATES.GREETING && isRight && motion) {
-          shZ = 1.32 + 0.15 * Math.sin(t * 5.2); shX = -0.20; elX = -0.90; handZ = 0.16 * Math.sin(t * 5.2); fingerCurl = 0.12;
+          shZ = 1.34 + 0.16 * Math.sin(t * 5.2); shX = -0.20; elX = -0.92; handZ = 0.18 * Math.sin(t * 5.2); fingerCurl = 0.12;
         } else if (animState === ROBOT_STATES.GUIDING_EXAM) {
-          shZ = side * 0.36; shX = -0.32 + motion * 0.06 * Math.sin(t * 2.3); elX = -0.58; fingerCurl = 0.06;
+          // Pointing gently downward-forward toward examination instruction panel
+          shZ = isRight ? 0.56 : -0.28; shX = isRight ? -0.44 + motion * 0.06 * Math.sin(t * 2.2) : -0.22; elX = isRight ? -0.52 : -0.42; handZ = isRight ? 0.18 : -0.06; fingerCurl = 0.10;
         } else if (animState === ROBOT_STATES.WAITING_MEASUREMENTS) {
           if (examStep === 'temperature' && isRight) {
-            shZ = 0.50; shX = -0.56; elX = -0.42; fingerCurl = 0.08;
+            shZ = 0.54; shX = -0.58; elX = -0.44; handZ = 0.14; fingerCurl = 0.10;
           } else {
-            shZ = side * 0.28; shX = -0.34; elX = -0.76; fingerCurl = 0.04;
+            shZ = side * 0.30; shX = -0.36; elX = -0.78; fingerCurl = 0.06;
           }
         } else if (animState === ROBOT_STATES.INTERRUPTED) {
-          shZ = side * 0.24; shX = -0.16; elX = -0.36; fingerCurl = 0.02;
+          shZ = side * 0.26; shX = -0.18; elX = -0.38; fingerCurl = 0.04;
         } else if (animState === ROBOT_STATES.SPEAKING) {
-          shZ = side * (0.23 + motion * (0.07 + 0.11 * smoothLevel) * Math.sin(t * 2.9 + (isRight ? 1.4 : 0)));
-          shX = -0.10 - motion * 0.10 * smoothLevel;
-          elX = -0.24 - motion * 0.15 * Math.abs(Math.sin(t * 2.5 + (isRight ? 1 : 0)));
-          fingerCurl = -0.08 + 0.12 * smoothLevel;
+          shZ = side * (0.24 + motion * (0.08 + 0.12 * smoothLevel) * Math.sin(t * 3.0 + (isRight ? 1.4 : 0)));
+          shX = -0.12 - motion * 0.11 * smoothLevel;
+          elX = -0.26 - motion * 0.16 * Math.abs(Math.sin(t * 2.6 + (isRight ? 1 : 0)));
+          fingerCurl = -0.06 + 0.14 * smoothLevel;
         } else if (animState === ROBOT_STATES.LISTENING) {
-          shZ = side * 0.20; shX = -0.09; elX = -0.22; fingerCurl = -0.14;
+          shZ = side * 0.21; shX = -0.11; elX = -0.26; fingerCurl = -0.12;
         } else if (animState === ROBOT_STATES.THINKING) {
-          shZ = side * 0.19; shX = isRight ? -0.42 : -0.06; elX = isRight ? -0.90 : -0.16; fingerCurl = isRight ? -0.30 : -0.20;
+          shZ = side * 0.19; shX = isRight ? -0.44 : -0.06; elX = isRight ? -0.92 : -0.16; fingerCurl = isRight ? -0.28 : -0.20;
         } else if (animState === ROBOT_STATES.CONNECTION_RECOVERY) {
           shZ = side * 0.22; shX = -0.14; elX = -0.30;
         }
@@ -611,7 +631,8 @@ export function mountRobotScene(container, options = {}) {
     if (!w || !h) return;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
-    camera.position.z = camera.aspect < 0.85 ? 7.45 : 6.15;
+    camera.position.z = camera.aspect < 0.72 ? 7.85 : camera.aspect < 0.92 ? 7.25 : 6.25;
+    camera.lookAt(0, 1.44, 0);
     camera.updateProjectionMatrix();
     renderPose(performance.now(), true);
   }
