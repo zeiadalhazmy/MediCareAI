@@ -1001,21 +1001,25 @@ def main() -> int:
             # 4) Readings arriving DURING step instruction TTS do NOT skip the step
             # 5) Presence -> Temp -> Pulse auto-finishes session ONCE, narrates authoritative snapshot,
             #    and automatically resumes listening ONLY AFTER result narration completes!
+            def finish_one_tts_chunk():
+                fired = view.evaluate("""
+                  (() => {
+                    const pending = window.__fakeUtterances.filter(u => !u.__done);
+                    if (!pending.length) return false;
+                    const u = pending[0];
+                    u.__done = true;
+                    if (u.onend) u.onend();
+                    return true;
+                  })()
+                """)
+                if fired:
+                    view.wait_for_timeout(40)
+                return fired
+
             def finish_product_tts():
                 for _ in range(16):
-                    fired = view.evaluate("""
-                      (() => {
-                        const pending = window.__fakeUtterances.filter(u => !u.__done);
-                        if (!pending.length) return false;
-                        const u = pending[0];
-                        u.__done = true;
-                        if (u.onend) u.onend();
-                        return true;
-                      })()
-                    """)
-                    if not fired:
+                    if not finish_one_tts_chunk():
                         break
-                    view.wait_for_timeout(40)
 
             # Re-enable hands-free voice (was explicitly stopped in earlier P13-08D test)
             recs_before_p17 = view.evaluate("window.__fakeRecognitions.length")
@@ -1076,9 +1080,9 @@ def main() -> int:
             p17_sid = (hb_p17.get("activeSession") or {}).get("id")
             assert p17_sid, f"Expected active P17 session id: {hb_p17}"
 
-            # Complete exam_intro TTS -> Yaraani speaks Step 1 (presence)
+            # Complete ONLY exam_intro TTS -> Yaraani starts speaking Step 1 (presence) and stays in speaking state
             utts_before_pres = view.evaluate("window.__fakeUtterances.length")
-            finish_product_tts()
+            assert finish_one_tts_chunk(), "Expected exam_intro utterance to complete"
             wait_until(
                 view,
                 lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_pres}).some(u => (u.text || '').includes('حساس الأجسام'))"),
@@ -1101,9 +1105,9 @@ def main() -> int:
                 view.wait_for_timeout(150)
             assert "الخطوة 1 من 3" in view.locator("#product-guided-progress").inner_text(), "Mid-speech readings must NOT skip presence step!"
 
-            # Complete presence TTS -> send 2 fresh presence readings -> advances to Step 2 (temperature)
+            # Complete ONLY presence TTS -> send 2 fresh presence readings -> advances to Step 2 (temperature)
             utts_before_temp = view.evaluate("window.__fakeUtterances.length")
-            finish_product_tts()
+            assert finish_one_tts_chunk(), "Expected presence utterance to complete"
             for idx in range(2):
                 r = product.request.post(
                     f"{base_url}/api/v1/simulation/readings",
@@ -1126,9 +1130,9 @@ def main() -> int:
             if shot_dir:
                 view.screenshot(path=str(shot_dir / "p17-exam-guidance-desktop.png"))
 
-            # Complete temperature TTS -> send 2 consistent surface temp readings -> advances to Step 3 (pulse)
+            # Complete ONLY temperature TTS -> send 2 consistent surface temp readings -> advances to Step 3 (pulse)
             utts_before_pulse = view.evaluate("window.__fakeUtterances.length")
-            finish_product_tts()
+            assert finish_one_tts_chunk(), "Expected temperature utterance to complete"
             for idx, val in enumerate([36.6, 36.7]):
                 r = product.request.post(
                     f"{base_url}/api/v1/simulation/readings",
@@ -1150,9 +1154,9 @@ def main() -> int:
                 "Expected pulse step instruction after temperature confirmed",
             )
 
-            # Complete pulse TTS -> send 2 consistent pulse/SpO2 readings -> AUTO-FINISH + AUTHORITATIVE NARRATION!
+            # Complete ONLY pulse TTS -> send 2 consistent pulse/SpO2 readings -> AUTO-FINISH + AUTHORITATIVE NARRATION!
             utts_before_narration = view.evaluate("window.__fakeUtterances.length")
-            finish_product_tts()
+            assert finish_one_tts_chunk(), "Expected pulse utterance to complete"
             for idx, (hr, sp) in enumerate([(75, 98), (76, 98)]):
                 r = product.request.post(
                     f"{base_url}/api/v1/simulation/readings",
