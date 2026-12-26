@@ -1,11 +1,14 @@
 /**
- * Deterministic Arabic (MSA + Yemeni/Gulf dialects) and English voice intent classifier
- * & confirmation guard for authorized MediCareAI exam lifecycle operations.
+ * Deterministic Arabic (MSA + Yemeni/Gulf/Levantine/Egyptian dialects) and English voice
+ * intent classifier, emergency priority detector, & confirmation guard for authorized
+ * MediCareAI exam lifecycle operations.
  *
  * Security & Safety invariants:
+ * - Emergency symptoms ALWAYS take priority over any exam command so urgent care is never delayed.
  * - Commands execute strictly through deterministic client/server logic and Cookie-authenticated RBAC APIs.
- * - Rejects negations ("لا أريد أن أبدأ الفحص"), questions ("هل أبدأ الفحص؟"), casual mentions,
- *   and robot self-speech echoes so exams NEVER start unintentionally.
+ * - Distinguishes explicit measurement requests from treatment/explanation/symptom-lowering requests.
+ * - Rejects MSA + Yemeni/colloquial negations ("ما أريدش أقيس الحرارة", "لا أريد أن أبدأ الفحص"),
+ *   questions ("هل أبدأ الفحص؟"), casual mentions, and robot self-speech echoes.
  * - Supports explicit full-exam requests, single-metric targeted requests (temperature / pulse),
  *   and contextual short affirmatives ("نعم" / "أيوه" / "تمام") ONLY when answering an active offer.
  */
@@ -25,6 +28,21 @@ export function normalizeArabic(text) {
     .trim();
 }
 
+// Mirrors AssistantPolicy.EmergencyMarkers plus normalized Arabic/Yemeni urgent variants.
+const EMERGENCY_SYMPTOM_PATTERNS = [
+  /(?:^|\s)(?:الم|وجع)\s+(?:شديد\s+)?(?:في\s+)?(?:ال)?صدر(?:ي)?(?=\s|$)/,
+  /(?:^|\s)صدري\s+(?:يوجعني|يؤلمني|مشدود|يحرقني)(?=\s|$)/,
+  /(?:^|\s)(?:ضيق\s+(?:شديد\s+)?(?:في\s+)?(?:ال)?تنفس|لا\s+استطيع\s+التنفس|ما\s+(?:اقدر|استطيع|قدرش)\s+اتنفس|مخنوق|اختناق|انقطاع\s+النفس)(?=\s|$)/,
+  /(?:^|\s)(?:فقدان\s+الوعي|فقد\s+الوعي|اغماء|اغمي\s+علي|مغمي\s+عليه|نزيف\s+شديد|تشنج|تشنجات|جلطه|سكته|تسمم|انتحار)(?=\s|$)/,
+  /(?:^|\s)(?:chest\s+pain|cannot\s+breathe|can\s*t\s+breathe|shortness\s+of\s+breath|unconscious|severe\s+bleeding|stroke|heart\s+attack|emergency)(?=\s|$)/,
+];
+
+export function hasEmergencySymptoms(rawTranscript) {
+  const norm = normalizeArabic(rawTranscript);
+  if (!norm) return false;
+  return EMERGENCY_SYMPTOM_PATTERNS.some((re) => re.test(norm));
+}
+
 const CONFIRM_YES_PATTERNS = [
   /^(?:نعم|ايوه|ايوة|ايوا|اي|اكيد|موافق|تاكيد|نفذ|تمام|حسنا|طيب|حاضر|يلا|يللا|ماشي|زين|ابشر|yes|confirm|ok|okay|sure|proceed)$/,
   /^(?:نعم|ايوه|تمام|اكيد)\s+(?:اكد|تاكيد|نفذ|ابدا|انهي|الغي|افحص|فحص|تفضل|يلا|يللا)(?:\s+الفحص)?$/,
@@ -35,14 +53,20 @@ const CONFIRM_NO_PATTERNS = [
   /^(?:لا|كلا|تراجع|لا\s+تنفذ|لا\s+تنهي|لا\s+تلغي|لا\s+تبدا|الغاء\s+الامر|مش\s+الحين|مو\s+الحين|ليس\s+الان|no|cancel|abort|nevermind|stop)$/,
 ];
 
+// MSA + Yemeni/Gulf/Levantine/Egyptian negation forms (including -ش suffix negations)
 const NEGATION_PATTERN =
-  /(?:^|\s)(?:لا\s+(?:اريد|ابغي|ابي|اشتي|ارغب|تبدا|تبدء|تعمل|تفحص|تشغل|تفتح|احتاج|داعي)|ما\s+(?:اريد|ابغي|ابي|اشتي|بدي|عايز|احتاج|في\s+داعي|داعي)|مشتي|مابغي|مابي|مش\s+(?:عايز|محتاج|حابب|اريد|الان|الحين)|مو\s+(?:حابب|محتاج|الان|الحين|لازم)|لست\s+(?:اريد|راغبا)|بدون\s+(?:فحص|قياس)|بلا\s+(?:فحص|قياس)|لا\s+اريد\s+ان|don\s*t|do\s+not|not\s+now|no\s+exam|dont\s+start)(?=\s|$)/;
+  /(?:^|\s)(?:لا\s+(?:اريد|ابغي|ابي|اشتي|ارغب|تبدا|تبدء|تعمل|تفحص|تقيس|تشغل|تفتح|احتاج|داعي)|ما\s+(?:اريد|اريدش|ابغي|ابغاش|ابي|ابيش|اشتي|اشتيش|بدي|بديش|عايز|عايزش|ودي|حابب|محتاج|اقيس|اقيسش|افحص|افحصش|في\s+داعي|داعي)|مشتي|مشتيش|مابغي|مابغاش|مابي|مابيش|ماريدش|مااريدش|ما\s+\S+ش|مش\s+(?:عايز|محتاج|حابب|اريد|ناوي|الان|الحين|هقيس|حاقيس|هفحص|حافحص)|مو\s+(?:حابب|محتاج|ناوي|الان|الحين|لازم)|لست\s+(?:اريد|راغبا)|بدون\s+(?:فحص|قياس)|بلا\s+(?:فحص|قياس)|لا\s+اريد\s+ان|don\s*t|do\s+not|not\s+now|no\s+exam|dont\s+start)(?=\s|$)/;
 
 const QUESTION_LEAD_PATTERN =
   /^(?:هل|كيف|ليش|لماذا|ايش|وش|شو|ما\s+هو|ما\s+هي|متي|كم|وين|اين|ايه\s+هو|should\s+i|do\s+i|how|what|why|when|can\s+you\s+explain|is\s+the\s+exam)(?=\s|$)/;
 
 const QUESTION_ABOUT_EXAM_PATTERN =
   /(?:^|\s)(?:هل\s+(?:ابدا|افحص|احتاج|يوجد|يمكنني\s+ان\s+اعرف|الفحص)|كيف\s+(?:ابدا|افحص|الفحص|يتم|يعمل)|ايش\s+(?:الفحص|هو\s+الفحص)|ما\s+(?:هو\s+الفحص|فائده\s+الفحص)|ليش\s+الفحص|لماذا\s+الفحص|كم\s+يستغرق)(?=\s|$)/;
+
+// Non-measurement health consultation intents (treatment, explanation, lowering fever, symptom cause)
+// MUST NEVER be mistaken for a sensor measurement command.
+const NON_MEASUREMENT_INTENT_PATTERN =
+  /(?:^|\s)(?:علاج|اعالج|تعالج|دواء|ادويه|وصفه|مسكن|خافض|اخفض|خفض|تخفيض|انزل|تنزيل|تهدئه|تخفيف|سبب|اسباب|لماذا|ليش|كيف\s+(?:اخفض|انزل|اعالج|اتعامل)|ما\s+سبب|ايش\s+سبب|وش\s+سبب|treat|treatment|cure|lower|reduce|medicine|medication|why\s+do\s+i\s+have|cause\s+of)(?=\s|$)/;
 
 const FINISH_EXAM_PATTERNS = [
   /(?:^|\s)(?:انهي|انه|انهاء|اكمل|اكمال|اختم|خلص)\s+(?:الفحص|الجلسه|جلسه\s*الفحص)(?=\s|$)/,
@@ -72,9 +96,10 @@ const FULL_EXAM_PATTERNS = [
   /(?:^|\s)(?:start|begin|open|run|do)\s+(?:an?\s+|the\s+|my\s+)?(?:health\s+)?(?:exam|examination|session|checkup)(?=\s|$)/,
 ];
 
-// Targeted single-metric measurement requests (temperature OR pulse/SpO2)
-const METRIC_ACTION_LEAD =
-  /(?:^|\s)(?:اريد|اشتي|ابغي|ابي|بدي|عايز|ودي|حابب|قيس|اقيس|قس|قياس|افحص|فحص|شوف|اعرف|ابدا\s+قياس|اعمل\s+قياس|سوي\s+قياس|check|measure|test)(?=\s|$)/;
+// Targeted single-metric measurement requests REQUIRE an explicit measurement action verb
+// (never bare "أريد + حرارة" which would falsely match "أريد علاج السخونة" or "أريد أخفض الحرارة").
+const EXPLICIT_MEASURE_VERB =
+  /(?:^|\s)(?:قيس|اقيس|نقيس|قس|قياس|افحص|فحص|اخذ\s+قياس|عمل\s+قياس|اعمل\s+قياس|سوي\s+قياس|ابدا\s+قياس|measure|check\s+(?:my|the)|test\s+(?:my|the))(?=\s|$)/;
 const TEMP_METRIC_NOUN =
   /(?:^|\s)(?:الحراره|حراره|حرارتي|حراره\s+السطح|درجه\s+الحراره|السخونه|سخونتي|temperature|temp)(?=\s|$)/;
 const PULSE_METRIC_NOUN =
@@ -126,6 +151,11 @@ export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
     return null;
   }
 
+  // Emergency symptoms ALWAYS preempt any exam command or confirmation.
+  if (hasEmergencySymptoms(norm)) {
+    return null;
+  }
+
   const wordCount = norm.split(' ').length;
 
   // Short direct controls & confirmations (always safe & concise)
@@ -136,9 +166,10 @@ export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
     if (MUTE_PATTERNS.some((re) => re.test(norm))) return { type: 'mute' };
   }
 
-  // Never trigger exam actions on negations or questions/inquiries about exams
+  // Never trigger exam actions on negations, questions/inquiries, or treatment/explanation requests
   if (NEGATION_PATTERN.test(norm)) return null;
   if (QUESTION_LEAD_PATTERN.test(norm) || QUESTION_ABOUT_EXAM_PATTERN.test(norm)) return null;
+  if (NON_MEASUREMENT_INTENT_PATTERN.test(norm)) return null;
   if (/[?؟]\s*$/.test(raw)) return null;
 
   // Keep command detection scoped to concise utterances so long symptom stories aren't hijacked.
@@ -146,11 +177,11 @@ export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
     if (CANCEL_EXAM_PATTERNS.some((re) => re.test(norm))) return { type: 'cancel_exam' };
     if (FINISH_EXAM_PATTERNS.some((re) => re.test(norm))) return { type: 'finish_exam' };
 
-    // Targeted single-metric requests checked before generic full-exam patterns
-    const hasActionLead = METRIC_ACTION_LEAD.test(norm);
+    // Targeted single-metric requests require an explicit measurement verb + metric noun
+    const hasMeasureVerb = EXPLICIT_MEASURE_VERB.test(norm);
     const asksTemp = TEMP_METRIC_NOUN.test(norm);
     const asksPulse = PULSE_METRIC_NOUN.test(norm);
-    if (hasActionLead && (asksTemp || asksPulse)) {
+    if (hasMeasureVerb && (asksTemp || asksPulse)) {
       if (asksTemp && asksPulse) {
         return { type: 'start_exam', scope: 'full', direct: true };
       }

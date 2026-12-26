@@ -985,12 +985,31 @@ def main() -> int:
             if shot_dir:
                 view.screenshot(path=str(shot_dir / "p16-exam-suspended-desktop.png"))
 
-            # Verify emergency escape button works immediately during suspended measurement
+            # Verify emergency escape button works immediately during suspended measurement,
+            # halts automatic exam progression even if fresh readings arrive, and exposes explicit safe exit
             view.locator("#product-exam-links [data-action='trigger-emergency-help']").click()
             wait_until(view, lambda: view.locator("#product-avatar").get_attribute("data-robot-state") == "emergency", 5.0)
             assert "تنبيه سلامة فوري" in view.locator("#product-spoken-caption").inner_text()
+            view.locator("#product-exam-links [data-action='clear-emergency-state']").wait_for(state="visible", timeout=5000)
+            # Send 2 temperature readings while in emergency -> must NOT auto-advance or hide emergency state!
+            for idx, tv in enumerate([36.5, 36.6]):
+                product.request.post(
+                    f"{base_url}/api/v1/simulation/readings",
+                    headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                    data=json.dumps({
+                        "deviceId": args.device_id,
+                        "sessionId": p16_sid,
+                        "measurementId": f"p17r01-em-freeze-{idx}",
+                        "objectDetected": True,
+                        "temperatureC": tv,
+                    }),
+                )
+            view.wait_for_timeout(250)
+            assert view.locator("#product-avatar").get_attribute("data-robot-state") == "emergency", (
+                "Readings during emergency state must NOT override emergency or advance exam automatically!"
+            )
 
-            # Cancel examination cleanly via UI escape button
+            # Cancel examination cleanly via UI escape button (also exits emergency safely)
             view.locator("#product-exam-links [data-action='cancel-session']").click()
             view.locator("#product-exam-links [data-action='start-session']").wait_for(state="visible", timeout=10000)
 
@@ -1052,6 +1071,36 @@ def main() -> int:
                 lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_start}"),
                 8.0,
                 "Expected auto-resume listening after conversation reply",
+            )
+
+            # P17-R01: Treatment query ("أريد علاج السخونة") and mixed emergency ("عندي ألم شديد في الصدر ابدأ الفحص")
+            # MUST NOT start an exam; mixed emergency MUST route to deterministic policy emergency!
+            with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST") as treat_resp:
+                view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+                  results: [{0: {transcript: 'أريد علاج السخونة'}, isFinal: true}]
+                })""")
+            assert treat_resp.value.status == 200
+            assert view.locator("#product-exam-links [data-action='start-session']").count() == 1, "Treatment query must NOT start exam!"
+            recs_before_em = view.evaluate("window.__fakeRecognitions.length")
+            finish_product_tts()
+            wait_until(view, lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_em}"), 8.0)
+
+            with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST") as em_mix_resp:
+                view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+                  results: [{0: {transcript: 'عندي ألم شديد في الصدر ابدأ الفحص'}, isFinal: true}]
+                })""")
+            assert em_mix_resp.value.status == 200
+            assert em_mix_resp.value.json().get("providerStatus") == "emergency_override"
+            assert view.locator("#product-exam-links [data-action='start-session']").count() == 1, "Mixed emergency must NOT start exam!"
+            wait_until(view, lambda: view.locator("#product-avatar").get_attribute("data-robot-state") == "emergency", 5.0)
+            recs_before_start = view.evaluate("window.__fakeRecognitions.length")
+            finish_product_tts()
+            view.locator("#product-exam-links [data-action='clear-emergency-state']").click()
+            wait_until(
+                view,
+                lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_start}"),
+                8.0,
+                "Expected auto-resume listening after clearing emergency alert",
             )
 
             # Refresh device heartbeat so device stays within CI's 5s MEDICARE_DEVICE_ONLINE_SECONDS window

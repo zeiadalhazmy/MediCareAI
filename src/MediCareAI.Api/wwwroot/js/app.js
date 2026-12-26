@@ -16,7 +16,11 @@ import {
 } from './format.js';
 import { createGuidedExamController } from './guidedExam.js';
 import { createExamGuidanceController } from './examGuidance.js';
-import { buildAuthoritativeResultNarration, extractRecentSymptomsAr } from './examNarration.js';
+import {
+  buildAuthoritativeResultNarration,
+  extractAuthoritativeScopedMetrics,
+  extractRecentSymptomsAr,
+} from './examNarration.js';
 import { createSimulationHubClient } from './realtime.js';
 import { assessReading } from './reliability.js';
 import { detectSpokenLang } from './speechFormat.js';
@@ -40,6 +44,7 @@ import { createConversationCoordinator, SPEECH_PRIORITY } from './conversationCo
 import { createBrowserVoiceAdapter } from './voice.js';
 import {
   createConfirmationGuard,
+  hasEmergencySymptoms,
   isExamOfferText,
   isLikelyRobotEcho,
   parseVoiceCommand,
@@ -152,6 +157,8 @@ export function mountApp(root, deps = {}) {
     voiceExamStep: null,
     examVoiceCyclePhase: null, // null | 'starting' | 'guiding' | 'finishing' | 'narrating_results'
     conversationExamSessionId: null,
+    lastCompletedExamScope: 'full',
+    examFinishFailedSessionId: null,
     voiceEmergencyActive: false,
     voiceInterruptedUntilMs: 0,
     lastCompletedSnapshot: null,
@@ -190,7 +197,10 @@ export function mountApp(root, deps = {}) {
   let voiceModeSeq = 0;
   let voiceResumeTimerId = null;
   let lastVoiceSubmission = { key: '', atMs: 0 };
-  let activeExamSpeakRole = null; // null | 'exam_intro' | 'step_instruction' | 'result_narration'
+  let speakCycleSeq = 0;
+  let activeExamSpeak = null; // { token, role: 'exam_intro'|'step_instruction'|'result_narration', sessionId, resumeAfter }
+  let pendingWsSpeakToken = null;
+  let examSpeakWatchdogId = null;
   let lastSpokenAssistantText = '';
   let examOfferExpiresAtMs = 0;
   let autoFinishInFlightSessionId = null;
@@ -336,7 +346,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function markExamOfferActive(nowMs = serverNowMs()) {
-    examOfferExpiresAtMs = nowMs + 90_000;
+    examOfferExpiresAtMs = nowMs + 45_000;
   }
 
   function clearExamOffer() {
@@ -345,6 +355,86 @@ export function mountApp(root, deps = {}) {
 
   function isExamOfferActive(nowMs = serverNowMs()) {
     return examOfferExpiresAtMs > 0 && nowMs <= examOfferExpiresAtMs;
+  }
+
+  function clearExamSpeakWatchdog() {
+    if (examSpeakWatchdogId !== null) {
+      clearTimeout(examSpeakWatchdogId);
+      examSpeakWatchdogId = null;
+    }
+  }
+
+  function armExamSpeakWatchdog(opEpoch, modeSeq, speakToken, resumeAfter, timeoutMs = 25000) {
+    clearExamSpeakWatchdog();
+    examSpeakWatchdogId = setTimeout(() => {
+      examSpeakWatchdogId = null;
+      if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq) return;
+      recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, speakToken, 'tts_timeout');
+    }, timeoutMs);
+  }
+
+  function recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, expectedToken, reason = 'tts_error') {
+    if (destroyed || opEpoch !== authEpoch) return;
+    if (expectedToken !== null && expectedToken !== speakCycleSeq) return;
+    clearExamSpeakWatchdog();
+    const stuck = activeExamSpeak && activeExamSpeak.token === speakCycleSeq ? activeExamSpeak : null;
+    activeExamSpeak = null;
+    pendingWsSpeakToken = null;
+    bargeIn.stop();
+    voiceSocket.setRobotSpeaking(false);
+    voiceSocket.setRobotBusy?.(false);
+    activeTtsOp = null;
+
+    if (reason && reason !== 'cancelled') {
+      refreshSpeechDiagnostics({ lastFallbackReason: reason });
+    }
+
+    if (stuck && productExperience && !state.voiceEmergencyActive) {
+      if (stuck.role === 'exam_intro') {
+        state.examVoiceCyclePhase = 'guiding';
+        state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
+        coordinator.setState(state.voiceAssistantStatus);
+        render();
+        processExamOrchestration();
+        return;
+      }
+      if (stuck.role === 'step_instruction') {
+        examGuidance.setInstructionSpeaking?.(false, serverNowMs());
+        state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
+        coordinator.setState(state.voiceAssistantStatus);
+        render();
+        processExamOrchestration();
+        return;
+      }
+      if (stuck.role === 'result_narration') {
+        state.examVoiceCyclePhase = null;
+        state.voiceExamStep = null;
+        syncExamMicSuspension(false);
+      }
+    } else if (state.examVoiceCyclePhase === 'narrating_results') {
+      state.examVoiceCyclePhase = null;
+      syncExamMicSuspension(false);
+    }
+
+    const nextSt = state.voiceAssistantMuted
+      ? 'muted'
+      : micSuspension.isSuspended()
+        ? 'ready'
+        : (productExperience && voiceSocket.isConnected() && voiceSocket.isMicActive?.())
+          ? 'listening'
+          : 'ready';
+    coordinator.setState(nextSt);
+    state.voiceAssistantStatus = nextSt;
+    render();
+    if (
+      productExperience &&
+      state.voiceAssistantActive &&
+      !state.voiceAssistantMuted &&
+      !state.voiceUserStopped &&
+      !micSuspension.isSuspended()
+    ) {
+      scheduleVoiceAutoResume(opEpoch, modeSeq);
+    }
   }
 
   function currentSessionId() {
@@ -445,7 +535,10 @@ export function mountApp(root, deps = {}) {
     if (nextStatus === 'inactive' || nextStatus === 'muted') {
       ephemeralVoiceHistory = [];
       lastVoiceSubmission = { key: '', atMs: 0 };
-      activeExamSpeakRole = null;
+      clearExamSpeakWatchdog();
+      speakCycleSeq += 1;
+      activeExamSpeak = null;
+      pendingWsSpeakToken = null;
       examGuidance.setInstructionSpeaking?.(false, serverNowMs());
       if (state.examVoiceCyclePhase === 'starting' || state.examVoiceCyclePhase === 'narrating_results') {
         state.examVoiceCyclePhase = null;
@@ -522,10 +615,11 @@ export function mountApp(root, deps = {}) {
   }
 
   async function completeExamAndNarrateResults(sessionId, opEpoch = authEpoch) {
-    if (!productExperience || !sessionId || destroyed || opEpoch !== authEpoch) return;
+    if (!productExperience || !sessionId || destroyed || opEpoch !== authEpoch || state.voiceEmergencyActive) return;
     if (autoFinishInFlightSessionId === sessionId || autoFinishedSessionIds.has(sessionId)) return;
 
     autoFinishInFlightSessionId = sessionId;
+    state.examFinishFailedSessionId = null;
     state.examVoiceCyclePhase = 'finishing';
     syncExamMicSuspension(true);
     render();
@@ -540,6 +634,7 @@ export function mountApp(root, deps = {}) {
         state.selectedSessionDetails = { ...state.selectedSessionDetails, session: updated };
       }
       state.conversationExamSessionId = updated.id;
+      state.lastCompletedExamScope = finishedScope;
 
       let snap = null;
       try {
@@ -552,19 +647,19 @@ export function mountApp(root, deps = {}) {
       }
       if (destroyed || opEpoch !== authEpoch) return;
 
-      if (snap) {
-        state.lastCompletedSnapshot = snap;
-        state.showHistoricalResults = Boolean(snap.hasAnyAcceptedMeasurement);
-      }
-      if (voiceSocket.isConnected()) {
-        voiceSocket.updateConfig({ sessionId: updated.id, linkExamId: updated.id });
-      }
-
       const reportedSymptoms = extractRecentSymptomsAr(ephemeralVoiceHistory);
       const narration = buildAuthoritativeResultNarration(snap, {
         scope: finishedScope,
         reportedSymptoms,
       });
+
+      if (snap) {
+        state.lastCompletedSnapshot = snap;
+        state.showHistoricalResults = Boolean(narration.hasConfirmedResults);
+      }
+      if (voiceSocket.isConnected()) {
+        voiceSocket.updateConfig({ sessionId: updated.id, linkExamId: updated.id });
+      }
 
       // Reset guided controller cleanly so a repeated exam starts with zero stale readings.
       examGuidance.reset();
@@ -579,7 +674,7 @@ export function mountApp(root, deps = {}) {
         { role: 'assistant', content: narration.spokenText.slice(0, MAX_MESSAGE_LENGTH) },
       ].slice(-6);
 
-      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped && !state.voiceEmergencyActive) {
         speakVoiceAssistant(narration.spokenText, {
           resumeAfter: true,
           allowCloud: productExperience,
@@ -595,12 +690,13 @@ export function mountApp(root, deps = {}) {
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      // Preserve accepted measurements on server finish failure — NEVER reset exam from step 0!
       state.sessionError = err instanceof Error ? err.message : 'تعذر إنهاء الجلسة تلقائيًا.';
+      state.examFinishFailedSessionId = sessionId;
       state.examVoiceCyclePhase = null;
-      examGuidance.reset();
       syncExamMicSuspension(false);
-      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
-        speakVoiceAssistant('تم أخذ القياسات لكن تعذر حفظ إنهاء الجلسة على الخادم مؤقتًا. يمكنك إعادة المحاولة.', {
+      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped && !state.voiceEmergencyActive) {
+        speakVoiceAssistant('تم أخذ القياسات وحفظها مؤقتًا، لكن تعذر إنهاء الجلسة على الخادم الآن. يمكنك إعادة محاولة الإنهاء.', {
           resumeAfter: true,
           allowCloud: productExperience,
           priority: SPEECH_PRIORITY.COMMAND,
@@ -683,14 +779,30 @@ export function mountApp(root, deps = {}) {
   function processExamOrchestration() {
     if (!productExperience || destroyed || !state.auth) return;
 
+    // Emergency safety priority: halt ALL automatic exam progression and conflicting exam speech
+    // until the user explicitly exits emergency state or cancels/restarts the exam.
+    if (state.voiceEmergencyActive) {
+      syncExamMicSuspension(false);
+      updateProductRobot();
+      return;
+    }
+
     const actSess = activeSession();
     const dev = selectedDevice();
     if (!actSess) {
       if (state.examVoiceCyclePhase !== 'starting' && state.examVoiceCyclePhase !== 'finishing' && state.examVoiceCyclePhase !== 'narrating_results') {
         examGuidance.reset();
         state.examVoiceCyclePhase = null;
+        state.examFinishFailedSessionId = null;
         syncExamMicSuspension(false);
       }
+      return;
+    }
+
+    // If auto-finish previously failed, keep accepted measurements intact and wait for explicit retry/cancel.
+    if (state.examFinishFailedSessionId === actSess.id) {
+      syncExamMicSuspension(false);
+      updateProductRobot();
       return;
     }
 
@@ -900,40 +1012,52 @@ export function mountApp(root, deps = {}) {
     }, delay);
   }
 
-  function finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter) {
+  function finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, expectedSpeakToken = null) {
     if (destroyed || opEpoch !== authEpoch) return;
+    if (modeSeq !== voiceModeSeq) return;
+    if (expectedSpeakToken !== null && expectedSpeakToken !== speakCycleSeq) return;
+
+    clearExamSpeakWatchdog();
     bargeIn.stop();
     voiceSocket.setRobotSpeaking(false);
     voiceSocket.setRobotBusy?.(false);
     activeTtsOp = null;
-    const finishedRole = activeExamSpeakRole;
-    activeExamSpeakRole = null;
+    pendingWsSpeakToken = null;
+    const finishedSpeak = activeExamSpeak && activeExamSpeak.token === speakCycleSeq ? activeExamSpeak : null;
+    activeExamSpeak = null;
 
     if (state.voiceExamStep === 'greeting') state.voiceExamStep = null;
 
-    if (productExperience && finishedRole === 'exam_intro') {
-      state.examVoiceCyclePhase = 'guiding';
-      processExamOrchestration();
-      return;
-    }
+    if (productExperience && finishedSpeak && !state.voiceEmergencyActive) {
+      if (finishedSpeak.role === 'exam_intro') {
+        state.examVoiceCyclePhase = 'guiding';
+        processExamOrchestration();
+        return;
+      }
 
-    if (productExperience && finishedRole === 'step_instruction') {
-      examGuidance.setInstructionSpeaking?.(false, serverNowMs());
-      state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
-      coordinator.setState(state.voiceAssistantStatus);
-      render();
-      processExamOrchestration();
-      return;
-    }
+      if (finishedSpeak.role === 'step_instruction') {
+        examGuidance.setInstructionSpeaking?.(false, serverNowMs());
+        state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
+        coordinator.setState(state.voiceAssistantStatus);
+        render();
+        processExamOrchestration();
+        return;
+      }
 
-    if (productExperience && finishedRole === 'result_narration') {
+      if (finishedSpeak.role === 'result_narration') {
+        state.examVoiceCyclePhase = null;
+        state.voiceExamStep = null;
+        syncExamMicSuspension(false);
+      }
+    } else if (finishedSpeak?.role === 'result_narration') {
       state.examVoiceCyclePhase = null;
       state.voiceExamStep = null;
       syncExamMicSuspension(false);
     }
 
-    // Drain any deferred exam-stage cue queued while user or higher-priority speech was active.
-    const queued = coordinator.consumeQueuedCue();
+    // Drain any deferred exam-stage cue queued while user or higher-priority speech was active
+    // (never fire exam cues during active emergency state).
+    const queued = state.voiceEmergencyActive ? null : coordinator.consumeQueuedCue();
     if (queued && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
       state.voiceLastGuidance = queued.text;
       state.voiceExamStep = queued.key;
@@ -990,18 +1114,23 @@ export function mountApp(root, deps = {}) {
     if (!state.voiceAssistantActive || destroyed) return;
     const opEpoch = authEpoch;
     const modeSeq = ++voiceModeSeq;
+    const speakToken = ++speakCycleSeq;
+    clearExamSpeakWatchdog();
     clearVoiceResumeTimer();
     if (activeSttOp) cancelListeningOps(false);
     stopTtsOps();
     lastSpokenAssistantText = String(text ?? '');
-    activeExamSpeakRole = examRole;
+    pendingWsSpeakToken = null;
+    activeExamSpeak = examRole
+      ? { token: speakToken, role: examRole, sessionId: activeSession()?.id ?? state.conversationExamSessionId, resumeAfter }
+      : null;
     if (productExperience && isExamOfferText(text)) {
       markExamOfferActive(serverNowMs());
     }
 
     if (state.voiceAssistantMuted) {
       state.voiceCaption = text;
-      activeExamSpeakRole = null;
+      activeExamSpeak = null;
       if (examRole === 'step_instruction') examGuidance.setInstructionSpeaking?.(false, serverNowMs());
       if (examRole === 'result_narration') {
         state.examVoiceCyclePhase = null;
@@ -1017,12 +1146,16 @@ export function mountApp(root, deps = {}) {
     // Caption updates synchronously when audio_segment playback starts rather than dumping full text early.
     const isArabic = detectSpokenLang(text) === 'ar-SA';
     if (productExperience && voiceSocket.isConnected() && state.localSpeechReady && isArabic) {
+      pendingWsSpeakToken = speakToken;
       coordinator.setState('speaking', priority);
       state.voiceAssistantStatus = 'speaking';
       state.voiceAssistantError = null;
       voiceSocket.setRobotBusy?.(true);
       syncVoiceSocketConfig();
       render();
+      if (examRole) {
+        armExamSpeakWatchdog(opEpoch, modeSeq, speakToken, resumeAfter, 25000);
+      }
       voiceSocket.speakLocal(text, allowCloud);
       return;
     }
@@ -1034,12 +1167,12 @@ export function mountApp(root, deps = {}) {
     if (!voiceCaps.ttsSupported && !useCloud && !useLocalWorkerTts) {
       state.voiceCaption = text;
       state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا.';
-      finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter);
+      finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
       return;
     }
 
     const opId = ++ttsSeq;
-    activeTtsOp = { opId, authEpoch: opEpoch, owner: 'voice-assistant' };
+    activeTtsOp = { opId, authEpoch: opEpoch, owner: 'voice-assistant', speakToken };
     coordinator.setState('speaking', priority);
     state.voiceAssistantStatus = 'speaking';
     state.voiceAssistantError = null;
@@ -1048,18 +1181,18 @@ export function mountApp(root, deps = {}) {
     render();
 
     const finishSpeaking = () => {
-      if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-      finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter);
+      if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
+      finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
     };
 
     const callbacks = {
       onStart: () => {
-        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
         state.voiceAssistantStatus = 'speaking';
         render();
       },
       onSegmentStart: (_idx, segText) => {
-        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
+        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
         if (segText) {
           state.voiceCaption = segText;
           updateProductRobot();
@@ -1067,15 +1200,9 @@ export function mountApp(root, deps = {}) {
       },
       onEnd: finishSpeaking,
       onError: (err) => {
-        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId) return;
-        bargeIn.stop();
-        voiceSocket.setRobotSpeaking(false);
-        activeTtsOp = null;
-        coordinator.setState(state.voiceAssistantMuted ? 'muted' : 'ready');
-        state.voiceAssistantError = err.message;
-        state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
-        render();
-        if (productExperience) scheduleVoiceAutoResume(opEpoch, modeSeq);
+        if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
+        state.voiceAssistantError = err?.message ?? 'تعذر تشغيل الصوت حاليًا.';
+        recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, speakToken, err?.code ?? 'tts_error');
       },
     };
     if (productExperience && !voiceSocket.isConnected()) {
@@ -1347,10 +1474,31 @@ export function mountApp(root, deps = {}) {
     }
     lastVoiceSubmission = { key: dedupKey, atMs: nowMs };
 
-    const cmd = parseVoiceCommand(trimmed, { lastSpokenText: lastSpokenAssistantText });
+    // 0. Deterministic emergency priority ALWAYS preempts exam commands & pending confirmations!
+    // Never start an exam when urgent symptoms are mentioned (e.g. "عندي ألم شديد في الصدر ابدأ الفحص").
+    const isUrgentTranscript = hasEmergencySymptoms(trimmed);
+    if (isUrgentTranscript) {
+      clearExamOffer();
+      voiceConfirm.clear();
+      state.voicePendingConfirmation = null;
+      state.voiceEmergencyActive = true;
+      state.examVoiceCyclePhase = null;
+      clearExamSpeakWatchdog();
+      speakCycleSeq += 1;
+      activeExamSpeak = null;
+      pendingWsSpeakToken = null;
+      examGuidance.setInstructionSpeaking?.(false, nowMs);
+      syncExamMicSuspension(false);
+    }
 
-    // 1. Check pending explicit confirmation first
-    const pendingResolution = voiceConfirm.resolve(cmd?.type ?? '', nowMs);
+    const cmd = isUrgentTranscript
+      ? null
+      : parseVoiceCommand(trimmed, { lastSpokenText: lastSpokenAssistantText });
+
+    // 1. Check pending explicit confirmation first (skipped when emergency preempts)
+    const pendingResolution = isUrgentTranscript
+      ? { status: 'none' }
+      : voiceConfirm.resolve(cmd?.type ?? '', nowMs);
     if (pendingResolution.status === 'confirmed') {
       await executeConfirmedVoiceCommand(pendingResolution.action, opEpoch);
       return;
@@ -1715,10 +1863,16 @@ export function mountApp(root, deps = {}) {
             voiceSocket.cancel();
             return;
           }
+          clearExamSpeakWatchdog();
           activeWsTurnId = msg.turnId;
           pendingSegmentMeta = [];
           const myTurn = msg.turnId;
           const mySeq = voiceModeSeq;
+          const mySpeakToken = pendingWsSpeakToken ?? speakCycleSeq;
+          const myResumeAfter = activeExamSpeak && activeExamSpeak.token === mySpeakToken
+            ? activeExamSpeak.resumeAfter
+            : true;
+          pendingWsSpeakToken = null;
           refreshSpeechDiagnostics({ ttsEngine: msg.provider ?? state.speechDiagnostics.ttsEngine, lastFallbackReason: null });
           wsStreamToken = localSpeech.beginStream({
             onStart: () => {
@@ -1740,7 +1894,7 @@ export function mountApp(root, deps = {}) {
               if (activeWsTurnId === myTurn) activeWsTurnId = null;
               wsStreamToken = null;
               pendingSegmentMeta = [];
-              finishVoiceSpeakingCycle(opEpoch, mySeq, true);
+              finishVoiceSpeakingCycle(opEpoch, mySeq, myResumeAfter, mySpeakToken);
             },
             onError: (err) => {
               if (destroyed || opEpoch !== authEpoch) return;
@@ -1752,7 +1906,7 @@ export function mountApp(root, deps = {}) {
                 state.voiceNeedsGesture = true;
                 state.voiceAssistantError = 'اضغط «ابدأ المحادثة» للسماح بتشغيل الصوت في المتصفح.';
               }
-              finishVoiceSpeakingCycle(opEpoch, mySeq, true);
+              recoverActiveExamSpeakOnFailure(opEpoch, mySeq, mySpeakToken, err?.message ?? 'ws_audio_error');
             },
           });
         },
@@ -1777,6 +1931,10 @@ export function mountApp(root, deps = {}) {
           activeWsTurnId = null;
           wsStreamToken = null;
           pendingSegmentMeta = [];
+          // If an exam speak_local was stopped externally without being superseded, recover cleanly.
+          if (activeExamSpeak && pendingWsSpeakToken === null) {
+            recoverActiveExamSpeakOnFailure(opEpoch, voiceModeSeq, activeExamSpeak.token, 'audio_stopped');
+          }
         },
         onMetrics: (msg) => {
           if (destroyed || opEpoch !== authEpoch) return;
@@ -1784,15 +1942,27 @@ export function mountApp(root, deps = {}) {
         },
         onTtsFallback: (text, lang, turnId, reason) => {
           if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          clearExamSpeakWatchdog();
           state.voiceCaption = text;
           const voiceCaps = voice.getCapabilities();
           const mySeq = voiceModeSeq;
+          const mySpeakToken = pendingWsSpeakToken ?? speakCycleSeq;
+          const myResumeAfter = activeExamSpeak && activeExamSpeak.token === mySpeakToken
+            ? activeExamSpeak.resumeAfter
+            : true;
+          pendingWsSpeakToken = null;
           handleSafeTtsFallback(
             text,
             {
               onStart: () => { state.voiceAssistantStatus = 'speaking'; render(); },
-              onEnd: () => finishVoiceSpeakingCycle(opEpoch, mySeq, true),
-              onError: () => finishVoiceSpeakingCycle(opEpoch, mySeq, true),
+              onSegmentStart: (_idx, segText) => {
+                if (segText) {
+                  state.voiceCaption = segText;
+                  updateProductRobot();
+                }
+              },
+              onEnd: () => finishVoiceSpeakingCycle(opEpoch, mySeq, myResumeAfter, mySpeakToken),
+              onError: () => recoverActiveExamSpeakOnFailure(opEpoch, mySeq, mySpeakToken, 'tts_fallback_error'),
             },
             reason,
             voiceCaps,
@@ -1800,6 +1970,7 @@ export function mountApp(root, deps = {}) {
         },
         onError: (msg) => {
           if (destroyed || opEpoch !== authEpoch) return;
+          clearExamSpeakWatchdog();
           voiceSocket.setRobotSpeaking(false);
           voiceSocket.setRobotBusy?.(false);
           if (msg?.code === 'external_ai_consent_required') {
@@ -1809,6 +1980,10 @@ export function mountApp(root, deps = {}) {
             return;
           }
           if (msg?.message) state.voiceAssistantError = msg.message;
+          if (activeExamSpeak) {
+            recoverActiveExamSpeakOnFailure(opEpoch, voiceModeSeq, activeExamSpeak.token, msg?.code ?? 'ws_error');
+            return;
+          }
           if (state.voiceAssistantActive && !state.voiceAssistantMuted) {
             state.voiceAssistantStatus = voiceSocket.isMicActive?.() ? 'listening' : 'ready';
             coordinator.setState(state.voiceAssistantStatus);
@@ -1827,6 +2002,10 @@ export function mountApp(root, deps = {}) {
         onClose: () => {
           if (destroyed || opEpoch !== authEpoch) return;
           refreshSpeechDiagnostics({ wssConnected: false });
+          if (activeExamSpeak) {
+            recoverActiveExamSpeakOnFailure(opEpoch, voiceModeSeq, activeExamSpeak.token, 'ws_closed');
+            return;
+          }
           render();
         },
       });
@@ -2435,7 +2614,12 @@ export function mountApp(root, deps = {}) {
     state.voiceExamStep = null;
     state.examVoiceCyclePhase = null;
     state.conversationExamSessionId = null;
-    activeExamSpeakRole = null;
+    state.lastCompletedExamScope = 'full';
+    state.examFinishFailedSessionId = null;
+    clearExamSpeakWatchdog();
+    speakCycleSeq += 1;
+    activeExamSpeak = null;
+    pendingWsSpeakToken = null;
     lastSpokenAssistantText = '';
     examOfferExpiresAtMs = 0;
     autoFinishInFlightSessionId = null;
@@ -2728,6 +2912,8 @@ export function mountApp(root, deps = {}) {
       };
       state.persistedBySession[created.id] = [];
       if (productExperience) {
+        state.voiceEmergencyActive = false;
+        state.examFinishFailedSessionId = null;
         syncVoiceSocketConfig();
         if (!skipAutoOrchestrate) {
           state.examVoiceCyclePhase = 'guiding';
@@ -2772,9 +2958,10 @@ export function mountApp(root, deps = {}) {
       if (outcome === 'completed') {
         autoFinishedSessionIds.add(updated.id);
         state.conversationExamSessionId = updated.id;
+        state.lastCompletedExamScope = examGuidance.getScope?.() ?? 'full';
         try {
           const snap = await api.getSessionSnapshot(updated.id);
-          if (!destroyed && opEpoch === authEpoch && snap?.hasAnyAcceptedMeasurement) {
+          if (!destroyed && opEpoch === authEpoch && snap?.hasConfirmedStableMeasurement) {
             state.lastCompletedSnapshot = snap;
           }
         } catch {}
@@ -2787,7 +2974,12 @@ export function mountApp(root, deps = {}) {
       if (productExperience) {
         examGuidance.reset();
         state.examVoiceCyclePhase = null;
-        activeExamSpeakRole = null;
+        state.examFinishFailedSessionId = null;
+        state.voiceEmergencyActive = false;
+        clearExamSpeakWatchdog();
+        speakCycleSeq += 1;
+        activeExamSpeak = null;
+        pendingWsSpeakToken = null;
         syncExamMicSuspension(false);
         syncVoiceSocketConfig();
       }
@@ -4547,30 +4739,37 @@ export function mountApp(root, deps = {}) {
       ? state.lastCompletedSnapshot
       : null;
 
+    const liveScope = syncedProgress?.scope ?? 'full';
+    const histScope = histSnap
+      ? (state.conversationExamSessionId === histSnap.sessionId ? state.lastCompletedExamScope : 'full')
+      : 'full';
+    const liveScoped = showLiveExam
+      ? extractAuthoritativeScopedMetrics(liveSnap, liveScope)
+      : null;
+    const histScoped = !showLiveExam && histSnap
+      ? extractAuthoritativeScopedMetrics(histSnap, histScope)
+      : null;
+
     const resolvedMetrics = showLiveExam
       ? {
           temperatureC:
-            (liveSnap?.surfaceTemperatureC?.provenance === 'confirmed_stable'
-              ? liveSnap.surfaceTemperatureC.value
-              : null) ??
-            (syncedProgress?.sessionId === active.id ? syncedProgress.results.temperatureC : null),
+            liveScoped?.values.temperatureC ??
+            (syncedProgress?.sessionId === active.id && liveScoped?.requiredFields.includes('temperatureC')
+              ? syncedProgress.results.temperatureC
+              : null),
           heartRateBpm:
-            (liveSnap?.heartRateBpm?.provenance === 'confirmed_stable'
-              ? liveSnap.heartRateBpm.value
-              : null) ??
-            (syncedProgress?.sessionId === active.id ? syncedProgress.results.heartRateBpm : null),
+            liveScoped?.values.heartRateBpm ??
+            (syncedProgress?.sessionId === active.id && liveScoped?.requiredFields.includes('heartRateBpm')
+              ? syncedProgress.results.heartRateBpm
+              : null),
           spo2Percent:
-            (liveSnap?.spo2Percent?.provenance === 'confirmed_stable'
-              ? liveSnap.spo2Percent.value
-              : null) ??
-            (syncedProgress?.sessionId === active.id ? syncedProgress.results.spo2Percent : null),
+            liveScoped?.values.spo2Percent ??
+            (syncedProgress?.sessionId === active.id && liveScoped?.requiredFields.includes('spo2Percent')
+              ? syncedProgress.results.spo2Percent
+              : null),
         }
-      : histSnap
-        ? {
-            temperatureC: histSnap.surfaceTemperatureC?.value ?? null,
-            heartRateBpm: histSnap.heartRateBpm?.value ?? null,
-            spo2Percent: histSnap.spo2Percent?.value ?? null,
-          }
+      : histScoped
+        ? histScoped.values
         : { temperatureC: null, heartRateBpm: null, spo2Percent: null };
 
     for (const [field, label, unit, decimals] of [
@@ -4587,21 +4786,26 @@ export function mountApp(root, deps = {}) {
     // Never display disconnected examination banners over the robot during ordinary conversation.
     const guidance = root.querySelector('#product-guided-progress');
     if (guidance) {
-      const current = showLiveExam && syncedProgress?.sessionId === active.id && !syncedProgress.offline;
+      const current = showLiveExam && syncedProgress?.sessionId === active.id && !syncedProgress.offline && !state.voiceEmergencyActive;
       guidance.hidden = !current;
       if (current) {
         const step = syncedProgress.step;
         const totalSteps = Math.max(1, syncedProgress.totalSteps ?? 3);
-        const heading = step >= totalSteps
-          ? 'تم القياس بنجاح'
+        const finishFailed = state.examFinishFailedSessionId === active.id;
+        const heading = finishFailed
+          ? 'تعذر إنهاء الجلسة — القياسات محفوظة'
+          : step >= totalSteps
+            ? 'تم القياس بنجاح'
+            : syncedProgress.timedOut
+              ? `الخطوة ${step + 1} من ${totalSteps} — تعذّر التثبيت`
+              : syncedProgress.acquiringBanner
+                ? `الخطوة ${step + 1} من ${totalSteps} — ${syncedProgress.acquiringBanner}`
+                : `الخطوة ${step + 1} من ${totalSteps}`;
+        const retryBtn = finishFailed
+          ? ' <button type="button" class="btn btn-secondary btn-xs" data-action="retry-finish-exam">إعادة محاولة إنهاء الفحص</button>'
           : syncedProgress.timedOut
-            ? `الخطوة ${step + 1} من ${totalSteps} — تعذّر التثبيت`
-            : syncedProgress.acquiringBanner
-              ? `الخطوة ${step + 1} من ${totalSteps} — ${syncedProgress.acquiringBanner}`
-              : `الخطوة ${step + 1} من ${totalSteps}`;
-        const retryBtn = syncedProgress.timedOut
-          ? ' <button type="button" class="btn btn-secondary btn-xs" data-action="retry-exam-step">إعادة المحاولة</button>'
-          : '';
+            ? ' <button type="button" class="btn btn-secondary btn-xs" data-action="retry-exam-step">إعادة المحاولة</button>'
+            : '';
         const trackDots = Array.from({ length: totalSteps }, (_, i) =>
           `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('');
         setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}</span><div class="product-guided-track" aria-hidden="true">${trackDots}</div>`);
@@ -4612,7 +4816,10 @@ export function mountApp(root, deps = {}) {
       result.hidden = results.length === 0;
       const isJustCompleted = !showLiveExam && Boolean(histSnap) && state.conversationExamSessionId === histSnap.sessionId;
       const isHistorical = !showLiveExam && Boolean(histSnap) && !isJustCompleted;
-      const isPartial = results.length > 0 && results.length < 3;
+      const expectedTotal = showLiveExam
+        ? (liveScoped?.requiredFields.length ?? 3)
+        : (histScoped?.requiredFields.length ?? 3);
+      const isPartial = results.length > 0 && results.length < expectedTotal;
       const headerHtml = isJustCompleted
         ? `<div class="product-result-head"><span>${isPartial ? 'نتائج الفحص (جزئية)' : 'نتائج الفحص'}</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
         : isHistorical
@@ -4695,12 +4902,17 @@ export function mountApp(root, deps = {}) {
     const continueChipHtml = state.continueSummaryTitle
       ? `<span class="product-continue-chip">متابعة: ${escapeHtml(state.continueSummaryTitle)} <button type="button" class="product-result-close" data-action="clear-continue-summary" aria-label="إلغاء المتابعة">×</button></span>`
       : '';
-    const emergencyEscapeBtn = '<button type="button" class="btn btn-outline-danger btn-emergency-escape" data-action="trigger-emergency-help">طوارئ / مساعدة</button>';
+    const clearEmergencyBtn = state.voiceEmergencyActive
+      ? '<button type="button" class="btn btn-secondary" data-action="clear-emergency-state">إنهاء حالة الطوارئ</button>'
+      : '';
+    const emergencyEscapeBtn = state.voiceEmergencyActive
+      ? clearEmergencyBtn
+      : '<button type="button" class="btn btn-outline-danger btn-emergency-escape" data-action="trigger-emergency-help">طوارئ / مساعدة</button>';
     setHtmlIfChanged(root.querySelector('#product-exam-links'), continueChipHtml + (active
       ? `<button type="button" class="btn btn-secondary" data-action="mobile-tab" data-tab="exam">عرض الفحص</button>
          <button type="button" class="btn btn-outline-danger" data-action="cancel-session" ${state.busyAction !== null ? 'disabled' : ''}>إلغاء الفحص</button>
          ${emergencyEscapeBtn}`
-      : `<button type="button" class="btn btn-primary" data-action="start-session" ${!online || state.busyAction !== null?'disabled':''}>بدء فحص</button>`));
+      : `<button type="button" class="btn btn-primary" data-action="start-session" ${!online || state.busyAction !== null?'disabled':''}>بدء فحص</button>${clearEmergencyBtn}`));
   }
 
   function ensureShell(targetMode) {
@@ -4845,6 +5057,7 @@ export function mountApp(root, deps = {}) {
       case 'mobile-tab': {
         const nextTab = target.dataset.tab;
         if (nextTab && nextTab !== state.mobileTab) {
+          clearExamOffer();
           if (nextTab !== 'chat' && activeSttOp?.owner === 'text-chat') {
             cancelListeningOps(false);
           }
@@ -5002,6 +5215,7 @@ export function mountApp(root, deps = {}) {
       case 'select-device': {
         const deviceId = target.dataset.deviceId;
         if (deviceId && deviceId !== state.selectedDeviceId) {
+          clearExamOffer();
           resetSessionVoiceAndErrors();
           state.deviceError = null;
           state.sessionError = null;
@@ -5051,11 +5265,31 @@ export function mountApp(root, deps = {}) {
         }
         break;
       }
+      case 'retry-finish-exam': {
+        const act = activeSession();
+        if (act && !state.voiceEmergencyActive) {
+          state.examFinishFailedSessionId = null;
+          void completeExamAndNarrateResults(act.id, authEpoch);
+        }
+        break;
+      }
+      case 'clear-emergency-state': {
+        state.voiceEmergencyActive = false;
+        state.voiceCaption = 'تم إغلاق تنبيه الطوارئ. يمكنك متابعة الحديث أو إلغاء الفحص إذا رغبت.';
+        render();
+        break;
+      }
       case 'trigger-emergency-help': {
-        // Immediate deterministic safety escape control while microphone listening is suspended.
+        // Immediate deterministic safety escape control: halts automatic exam progression & conflicting speech.
+        clearExamOffer();
+        voiceConfirm.clear();
+        state.voicePendingConfirmation = null;
         state.voiceEmergencyActive = true;
         state.examVoiceCyclePhase = null;
-        activeExamSpeakRole = null;
+        clearExamSpeakWatchdog();
+        speakCycleSeq += 1;
+        activeExamSpeak = null;
+        pendingWsSpeakToken = null;
         examGuidance.setInstructionSpeaking?.(false, serverNowMs());
         state.showVoiceCaptions = true;
         state.voiceCaption = LOCAL_EMERGENCY_GUIDANCE_AR;
@@ -5266,6 +5500,7 @@ export function mountApp(root, deps = {}) {
       disposeProductRobot();
       stopConnectivityTimer();
       clearSummarySearchDebounce();
+      clearExamSpeakWatchdog();
       clearVoiceResumeTimer();
       stopVoiceAssistantActivity('inactive');
       voice.dispose();

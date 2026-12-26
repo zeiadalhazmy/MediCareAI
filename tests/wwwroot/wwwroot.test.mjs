@@ -2052,3 +2052,190 @@ test('P17: voiceSocket preserves suspend_mic automatically across WebSocket reco
   assert.equal(client.isSuspended(), true);
   client.disconnect();
 });
+
+test('P17-R01: intent parser rejects treatment/explanation/Yemeni-negation queries and enforces emergency priority over mixed exam commands', async () => {
+  const { parseVoiceCommand, hasEmergencySymptoms } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js'
+  );
+
+  // Confirmed audit false positives MUST NEVER trigger temperature or full exam start
+  for (const nonExam of [
+    'أريد علاج السخونة',
+    'أريد أعرف لماذا عندي حرارة',
+    'أريد أن أخفض الحرارة',
+    'ما أريدش أقيس الحرارة',
+    'ما اشتيش أفحص',
+    'مشتيش فحص',
+    'ما أبغاش أقيس النبض',
+    'لا تقيس الحرارة الآن',
+    'أريد دواء للصداع والحرارة',
+    'كيف أنزل الحرارة في البيت',
+  ]) {
+    assert.equal(parseVoiceCommand(nonExam), null, `Audit regression: must NOT start exam for "${nonExam}"`);
+  }
+
+  // Confirmed audit emergency + exam mixed utterances MUST route to emergency policy, NEVER start_exam!
+  for (const urgent of [
+    'عندي ألم شديد في الصدر ابدأ الفحص',
+    'عندي ضيق تنفس ابدأ الفحص',
+    'لا أستطيع التنفس اشتي أفحص',
+    'صدري يوجعني أفحصني',
+    'ما أقدر أتنفس قيس الأكسجين',
+  ]) {
+    assert.equal(hasEmergencySymptoms(urgent), true, `Expected emergency detection for "${urgent}"`);
+    assert.equal(parseVoiceCommand(urgent), null, `Emergency MUST preempt exam command for "${urgent}"`);
+  }
+
+  // Explicit requests MUST remain fully supported
+  assert.deepEqual(parseVoiceCommand('فحص'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.deepEqual(parseVoiceCommand('اشتي أفحص'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.deepEqual(parseVoiceCommand('أريد أقيس الحرارة'), { type: 'start_exam', scope: 'temperature', direct: true });
+  assert.deepEqual(parseVoiceCommand('أريد أقيس النبض'), { type: 'start_exam', scope: 'pulse', direct: true });
+});
+
+test('P17-R01: guidedExam enforces chronological acquisitionFloorTsMs and sticky timed_out state until explicit retryStep()', async () => {
+  const g = createGuidedExamController({ cooldownMs: 15000, stepTimeoutMs: 20000 });
+  const dev = { deviceId: 'esp32-r01', active: true, connectionStatus: 'online' };
+  const sess = { id: 'sess-r01', deviceId: 'esp32-r01', status: 'active' };
+  const mk = (tsMs, id, fields = {}) => ({
+    id,
+    receivedAtUtc: new Date(tsMs).toISOString(),
+    deviceId: 'esp32-r01',
+    sessionId: 'sess-r01',
+    objectDetected: true,
+    temperatureC: 36.6,
+    heartRateBpm: 74,
+    spo2Percent: 98,
+    ...fields,
+  });
+
+  // Exact independent audit scenario:
+  // Instruction starts at T+1000ms and finishes speaking at T+5000ms.
+  // Delayed readings captured at T+3000ms and T+4000ms arrive AFTER T+5000ms (at T+5100ms & T+5200ms).
+  // Both MUST be rejected because capturedTs < acquisitionFloorTsMs (5000ms)!
+  const c0 = g.evaluate({ device: dev, session: sess, latestReading: null, nowMs: 1000 });
+  assert.equal(c0?.key, 'presence');
+  g.setInstructionSpeaking(true, 1000);
+  g.setInstructionSpeaking(false, 5000);
+  assert.equal(g.progress().acquisitionFloorTsMs, 5000);
+
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(3000, 'late-3s'), nowMs: 5100 }), null);
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(4000, 'late-4s'), nowMs: 5200 }), null);
+  assert.equal(g.progress().step, 0, 'Delayed readings captured during TTS MUST NOT advance step');
+
+  // Fresh readings captured AFTER T+5000ms advance Step 0 -> Step 1 (temperature) cleanly!
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(5300, 'fresh-1'), nowMs: 5300 }), null);
+  const c1 = g.evaluate({ device: dev, session: sess, latestReading: mk(5600, 'fresh-2'), nowMs: 5600 });
+  assert.equal(c1?.key, 'temperature');
+  assert.equal(g.progress().step, 1);
+
+  // Trigger timeout on Step 1 at T+26000ms (5600 + 20000 = 25600)
+  const toCue = g.evaluate({ device: dev, session: sess, latestReading: null, nowMs: 26000 });
+  assert.equal(toCue?.key, 'timeout');
+  assert.equal(g.progress().status, 'timed_out');
+
+  // Audit defect #3: arriving valid readings after timed_out MUST NOT advance step without retryStep()!
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(26500, 'post-to-1', { temperatureC: 36.6 }), nowMs: 26500 }), null);
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(27000, 'post-to-2', { temperatureC: 36.6 }), nowMs: 27000 }), null);
+  assert.equal(g.progress().step, 1, 'timed_out MUST remain stable until explicit retryStep()');
+  assert.equal(g.progress().timedOut, true);
+  assert.equal(g.progress().results.temperatureC, undefined);
+
+  // Explicit retryStep() anchors new acquisitionFloorTsMs=28000, rejects older readings, accepts fresh ones!
+  const retryCue = g.retryStep(28000);
+  assert.equal(retryCue?.key, 'temperature');
+  assert.equal(g.progress().timedOut, false);
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(27500, 'pre-retry', { temperatureC: 36.6 }), nowMs: 28100 }), null);
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(28500, 'after-retry-1', { temperatureC: 36.7 }), nowMs: 28500 }), null);
+  const c2 = g.evaluate({ device: dev, session: sess, latestReading: mk(29000, 'after-retry-2', { temperatureC: 36.7 }), nowMs: 29000 });
+  assert.equal(c2?.key, 'pulse');
+  assert.equal(g.progress().results.temperatureC, 36.7);
+});
+
+test('P17-R01: extractRecentSymptomsAr ignores negated & interrogative symptoms while preserving confirmed symptoms', async () => {
+  const { extractRecentSymptomsAr } = await import('../../src/MediCareAI.Api/wwwroot/js/examNarration.js');
+
+  // Exact independent audit failure case
+  assert.deepEqual(
+    extractRecentSymptomsAr([{ role: 'user', content: 'ما عندي صداع ولا دوخة' }]),
+    [],
+    'Negated symptoms MUST NOT be extracted as confirmed symptoms',
+  );
+  assert.deepEqual(
+    extractRecentSymptomsAr([{ role: 'user', content: 'الحمد لله لا يوجد لدي حمى ولا كحة ولا تعب' }]),
+    [],
+  );
+  assert.deepEqual(
+    extractRecentSymptomsAr([{ role: 'user', content: 'هل الصداع خطير؟ وما أسباب الدوخة؟' }]),
+    [],
+    'General questions without self-assertion must not become confirmed symptoms',
+  );
+  // Mixed positive + negated clauses
+  assert.deepEqual(
+    extractRecentSymptomsAr([{ role: 'user', content: 'عندي صداع بس ما عندي دوخة ولا سخونة' }]),
+    ['الصداع'],
+  );
+  assert.deepEqual(
+    extractRecentSymptomsAr([{ role: 'user', content: 'ما عندي صداع، لكن عندي سخونة وتعب' }]),
+    ['الشعور بالسخونة', 'الإرهاق والتعب'],
+  );
+});
+
+test('P17-R01: targeted scope narration & card projection strictly respect requested scope and reject unconfirmed single readings', async () => {
+  const { buildAuthoritativeResultNarration, extractAuthoritativeScopedMetrics } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/examNarration.js'
+  );
+
+  const fullSnap = {
+    surfaceTemperatureC: { value: 36.7, provenance: 'confirmed_stable' },
+    heartRateBpm: { value: 76, provenance: 'confirmed_stable' },
+    spo2Percent: { value: 98, provenance: 'confirmed_stable' },
+  };
+
+  // Scope = temperature: MUST narrate & project ONLY surface temperature (NEVER pulse/SpO2!)
+  const tempProj = extractAuthoritativeScopedMetrics(fullSnap, 'temperature');
+  assert.equal(tempProj.allRequiredConfirmed, true);
+  assert.equal(tempProj.isPartial, false);
+  assert.deepEqual(tempProj.values, { temperatureC: 36.7, heartRateBpm: null, spo2Percent: null });
+  const tempNar = buildAuthoritativeResultNarration(fullSnap, { scope: 'temperature' });
+  assert.equal(tempNar.allRequiredConfirmed, true);
+  assert.match(tempNar.spokenText, /36 فاصلة 7 درجة مئوية/);
+  assert.equal(tempNar.spokenText.includes('76'), false, 'Targeted temperature exam must NOT narrate unrequested heart rate');
+  assert.equal(tempNar.spokenText.includes('98'), false, 'Targeted temperature exam must NOT narrate unrequested SpO2');
+  assert.equal(tempNar.spokenText.includes('لم تكتمل'), false, 'Unrequested metrics must NOT be reported as missing');
+
+  // Scope = pulse with confirmed HR + missing SpO2 -> NEVER mentions unrequested temperature!
+  const pulsePartialSnap = {
+    surfaceTemperatureC: { value: 36.5, provenance: 'confirmed_stable' },
+    heartRateBpm: { value: 74, provenance: 'confirmed_stable' },
+    spo2Percent: null,
+  };
+  const pulseNar = buildAuthoritativeResultNarration(pulsePartialSnap, { scope: 'pulse' });
+  assert.equal(pulseNar.hasConfirmedResults, true);
+  assert.equal(pulseNar.allRequiredConfirmed, false);
+  assert.match(pulseNar.spokenText, /74 نبضة في الدقيقة/);
+  assert.match(pulseNar.spokenText, /نسبة الأكسجين/);
+  assert.equal(pulseNar.spokenText.includes('حرارة السطح'), false, 'Pulse scope must NOT narrate unrequested temperature');
+
+  // Single unconfirmed reading MUST NOT appear in scoped card projection or confirmed narration
+  const singleSnap = {
+    surfaceTemperatureC: { value: 36.8, provenance: 'single_reading' },
+    heartRateBpm: null,
+    spo2Percent: null,
+  };
+  const singleProj = extractAuthoritativeScopedMetrics(singleSnap, 'temperature');
+  assert.equal(singleProj.hasConfirmedResults, false);
+  assert.equal(singleProj.values.temperatureC, null);
+  const singleNar = buildAuthoritativeResultNarration(singleSnap, { scope: 'temperature' });
+  assert.equal(singleNar.hasConfirmedResults, false);
+  assert.match(singleNar.spokenText, /دون تثبيت قراءات مستقرة/);
+});
+
+test('P17-R01: voice lifecycle guards stale tokens, recovers stuck exam TTS failures, and preserves measurements on finish failure', () => {
+  const appSource = fs.readFileSync(path.join(WWWROOT, 'js', 'app.js'), 'utf8');
+  assert.ok(appSource.includes('if (modeSeq !== voiceModeSeq) return;'), 'finishVoiceSpeakingCycle must reject stale modeSeq');
+  assert.ok(appSource.includes('expectedSpeakToken !== speakCycleSeq'), 'finishVoiceSpeakingCycle must reject stale speakToken');
+  assert.ok(appSource.includes('recoverActiveExamSpeakOnFailure'), 'Must recover active exam speak & mic suspension on TTS failure');
+  assert.ok(appSource.includes('armExamSpeakWatchdog'), 'Must guard WSS speak_local against indefinite stall');
+  assert.ok(appSource.includes('state.examFinishFailedSessionId = sessionId'), 'Server finish failure must preserve measurements instead of resetting exam');
+});

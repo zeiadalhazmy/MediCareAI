@@ -306,7 +306,8 @@ def main() -> int:
         ready = ws.recv_json()
         assert ready["type"] == "ready"
         ws.send_json({"type": "config", "sessionId": None, "externalAiConsent": True, "language": "ar"})
-        ws.send_json({"type": "utterance_text", "text": "عندي صداع وأحس بسخونة من الصباح", "sessionId": None})
+        # P17-R01: Negated symptoms ("ما عندي دوخة ولا كحة") alongside real symptoms ("عندي صداع وأحس بسخونة")
+        ws.send_json({"type": "utterance_text", "text": "عندي صداع وأحس بسخونة من الصباح، لكن ما عندي دوخة ولا كحة", "sessionId": None})
 
         # Read frames until reply arrives
         seen_reply_1 = None
@@ -416,11 +417,26 @@ def main() -> int:
         assert st == 200
         assert exam_id in detail["summary"]["linkedExamIds"], f"Summary missing linked exam ID: {detail}"
         assert any("صداع" in s for s in detail["summary"]["reportedSymptoms"]), f"Summary missing symptom: {detail}"
+        assert not any("دوخة" in s or "سعال" in s for s in detail["summary"]["reportedSymptoms"]), (
+            f"Negated symptoms (دوخة/كحة) leaked into persisted summary: {detail['summary']['reportedSymptoms']}"
+        )
         assert any(ex["sessionId"] == exam_id for ex in detail["linkedExams"]), f"Resolved linked exam missing: {detail}"
         # Another user (admin) MUST get 404 when trying to access patient1's summary!
         st_other, _, _ = http_json("GET", f"{base_url}/api/v1/conversations/summaries/{summary_id}", cookie=cookie_adm)
         assert st_other == 404, f"Cross-user summary leak! Expected 404, got {st_other}"
-        print("[PASS] 7. Structured summary persisted with linked exam + symptoms and strict per-user isolation")
+        print("[PASS] 7. Structured summary persisted with linked exam + non-negated symptoms and strict per-user isolation")
+
+        # P17-R01: Mixed urgent symptoms + exam start phrase hits deterministic emergency_override with 0 Groq calls
+        calls_before_em = len(JourneyMockGroqHandler.requests_log)
+        st_em, em_body, _ = http_json(
+            "POST",
+            f"{base_url}/api/v1/assistant/voice",
+            {"message": "عندي ألم شديد في الصدر ابدأ الفحص", "externalAiConsent": True},
+            cookie=cookie_p1,
+        )
+        assert st_em == 200 and em_body.get("providerStatus") == "emergency_override", f"Expected emergency_override: {em_body}"
+        assert len(JourneyMockGroqHandler.requests_log) == calls_before_em, "Emergency override must make 0 Groq calls"
+        print("[PASS] 8. Mixed urgent symptoms + exam command hit deterministic emergency_override with 0 Groq calls")
 
         print("PASS: P17 Yaraani Intelligent Health Journey live integration verified")
         return 0

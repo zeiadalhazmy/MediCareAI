@@ -103,17 +103,19 @@ Captured in CI (`r04-wwwroot-ui-screenshots` artifact) and visually inspected:
 ### Start Local Speech Worker (RTX A3000 — Terminal 1)
 ```powershell
 cd "D:\IoT Project\MediCareAI"
-& "D:\IoT Project\MediCareAI-Speech\.venv\Scripts\python.exe" -m uvicorn speech_worker.server:app --host 127.0.0.1 --port 5091 --app-dir scripts/speech
+.\scripts\speech\start_speech_worker.ps1 -BaseDir "D:\IoT Project\MediCareAI-Speech" -Port 5109 -Device cuda -TtsEngine silma
 ```
 
 ### Start MediCareAI LAN Demo Server with Groq + Local Speech Worker (Terminal 2)
 ```powershell
 cd "D:\IoT Project\MediCareAI"
-$env:GROQ_API_KEY = "<YOUR_GROQ_API_KEY>"
+if ([string]::IsNullOrWhiteSpace($env:GROQ_API_KEY)) {
+    throw "GROQ_API_KEY is not set in this shell. Set `$env:GROQ_API_KEY first without printing it."
+}
 $env:MEDICARE_AI_PROVIDER = "Groq"
 $env:MEDICARE_GROQ_MODEL = "openai/gpt-oss-20b"
-$env:MEDICARE_LOCAL_SPEECH_URL = "http://127.0.0.1:5091"
-.\scripts\start_lan_demo.ps1
+$env:MEDICARE_GROQ_SPEECH_ENABLED = "false"
+.\scripts\start_lan_demo.ps1 -ServerIp 192.168.8.111 -AllowedCidr 192.168.8.0/24 -SpeechWorkerUrl http://127.0.0.1:5109
 ```
 
 ### Physical Field-Testing Checklist for Owner

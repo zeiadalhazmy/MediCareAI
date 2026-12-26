@@ -259,18 +259,43 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         return topic;
     }
 
+    private static readonly Regex ClauseSplitter = new(
+        @"(?:[.!؟?،,;]+|(?:^|\s)(?:لكن|ولكن|بس|غير\s+ان|إلا\s+أن|الا\s+ان|however|but)(?=\s|$))",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex ClauseNegationPrefix = new(
+        @"(?:^|\s)(?:ما\s+(?:عندي|فيني|احس|أحس|اشعر|أشعر|في|يوجد|فيش|عنديش|حاسس|معي)|لا\s+(?:عندي|يوجد|اشعر|أشعر|احس|أحس|اعاني|أعاني)|ليس\s+(?:لدي|عندي|هناك)|لست\s+(?:مصدع|دايخ|تعبان|أشعر|اشعر)|مش\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مو\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مفيش|مافيش|بدون|بلا|ولا|no\s+|don't\s+have|do\s+not\s+have|without)(?=\s|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
     private static IReadOnlyList<string> ExtractReportedSymptoms(IReadOnlyList<VoiceConversationTurn> userTurns)
     {
         var found = new List<string>();
-        var joined = string.Join(" ", userTurns.Select(t => (t.Content ?? "").ToLowerInvariant()));
-        foreach (var (_, labelAr, triggers) in SymptomCatalog)
+        foreach (var turn in userTurns)
         {
-            if (triggers.Any(t => joined.Contains(t, StringComparison.Ordinal)))
+            var raw = turn.Content ?? "";
+            if (string.IsNullOrWhiteSpace(raw)) continue;
+            foreach (var clause in ClauseSplitter.Split(raw))
             {
-                if (!found.Contains(labelAr))
-                    found.Add(labelAr);
+                var lower = clause.Trim().ToLowerInvariant();
+                if (string.IsNullOrEmpty(lower)) continue;
+                foreach (var (_, labelAr, triggers) in SymptomCatalog)
+                {
+                    foreach (var trigger in triggers)
+                    {
+                        var idx = lower.IndexOf(trigger, StringComparison.Ordinal);
+                        if (idx < 0) continue;
+                        var before = lower[..idx].Trim();
+                        if (!string.IsNullOrEmpty(before) && ClauseNegationPrefix.IsMatch(before))
+                            continue;
+                        if (!found.Contains(labelAr))
+                            found.Add(labelAr);
+                        break;
+                    }
+                    if (found.Count >= MaxSymptoms) break;
+                }
                 if (found.Count >= MaxSymptoms) break;
             }
+            if (found.Count >= MaxSymptoms) break;
         }
         return found;
     }

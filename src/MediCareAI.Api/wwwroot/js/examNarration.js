@@ -1,44 +1,92 @@
 /**
- * Deterministic Arabic result narrator driven strictly by the authoritative backend
- * ExamResultSnapshot (never LLM memory, hardcoded numbers, or trailing raw frames).
+ * Deterministic Arabic result narrator & scoped authoritative snapshot projector driven
+ * strictly by the backend ExamResultSnapshot (never LLM memory, hardcoded numbers, or
+ * unconfirmed single readings).
  *
  * Medical safety & honesty rules:
- * - Reads confirmed-stable values with exact units.
+ * - Reads ONLY confirmed-stable values (`provenance === 'confirmed_stable'`) within the
+ *   requested examination scope (`full` | `temperature` | `pulse`).
+ * - Distinguishes missing required metrics from unrequested metrics cleanly.
  * - Explicitly distinguishes MLX90614 surface temperature from core body temperature.
  * - Explicitly distinguishes engineering stability from clinical diagnostic accuracy.
- * - Never treats missing values as normal, never diagnoses, never guarantees wellness.
- * - Connects the post-exam follow-up question back to any user-reported symptoms from
- *   the pre-exam conversation so the health journey remains continuous.
+ * - Never treats missing or unconfirmed values as normal, never diagnoses, never guarantees wellness.
+ * - Extracts ONLY positively reported (non-negated, non-interrogative) pre-exam user symptoms.
  */
 
 import { normalizeArabic } from './voiceCommands.js';
 
+const AR_PREFIX = '(?:و|ف|ب|ال|وال|بال|وب|لل)?';
+
 const SYMPTOM_MATCHERS = [
-  { label: 'الصداع', re: /(?:صداع|مصدع|راسي|راس|الم\s+في\s+الراس)/ },
-  { label: 'الشعور بالسخونة', re: /(?:سخونه|سخانه|حمي|حروره|حراره\s+مرتفعه|برده|قشعريره)/ },
-  { label: 'الدوخة', re: /(?:دوخه|دوار|دايخ|دائخ|مدوخ)/ },
-  { label: 'السعال', re: /(?:سعال|كحه|بلغم)/ },
-  { label: 'ألم الحلق', re: /(?:حلق|حلقي|لوز)/ },
-  { label: 'الإرهاق والتعب', re: /(?:تعب|تعبان|ارهاق|خمول|هزل)/ },
-  { label: 'ألم البطن أو المعدة', re: /(?:بطني|معدتي|مغص|تمغصني|غثيان|استفراغ)/ },
-  { label: 'الخفقان', re: /(?:خفقان|نبضي\s+سريع|دقات\s+قلبي)/ },
+  { label: 'الصداع', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:صداع|مصدع|راسي\\s+(?:يوجعني|يؤلمني|يعورني|ثقيل)|الم\\s+في\\s+الراس|headache)(?=\\s|$)`) },
+  { label: 'الشعور بالسخونة', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:سخونه|سخانه|حمي|حروره|حراره\\s+مرتفعه|برده|قشعريره|fever|chills)(?=\\s|$)`) },
+  { label: 'الدوخة', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:دوخه|دوار|دايخ|دائخ|مدوخ|dizzy|dizziness)(?=\\s|$)`) },
+  { label: 'السعال', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:سعال|كحه|بلغم|cough)(?=\\s|$)`) },
+  { label: 'ألم الحلق', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:الم\\s+في\\s+الحلق|حلق(?:ي)?\\s+(?:يحرقني|يوجعني|يؤلمني|ملتهب)|احتقان\\s+الحلق|لوز|sore\\s+throat)(?=\\s|$)`) },
+  { label: 'الإرهاق والتعب', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:تعب|تعبان|ارهاق|خمول|هزل|هلكان|فيني\\s+تعب|fatigue|tired)(?=\\s|$)`) },
+  { label: 'ألم البطن أو المعدة', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:بطني\\s+(?:تمغصني|توجعني|تؤلمني)|معدتي\\s+(?:توجعني|تؤلمني)|مغص|تمغصني|غثيان|استفراغ|nausea|stomach\\s+pain)(?=\\s|$)`) },
+  { label: 'الخفقان', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:خفقان|نبضي\\s+سريع|دقات\\s+قلبي\\s+سريعه|palpitation)(?=\\s|$)`) },
 ];
+
+// Clause-level negation markers (MSA + Yemeni/Gulf/Levantine/Egyptian + English).
+// Coordinated negations like "ما عندي صداع ولا دوخة" apply across the entire negated clause
+// until a contrastive conjunction ("لكن" / "بس" / "إلا") or sentence break starts a new clause.
+const CLAUSE_NEGATION_PREFIX =
+  /(?:^|\s)(?:ما\s+(?:عندي|فيني|احس|اشعر|في|يوجد|فيش|عنديش|حاسس|معي)|لا\s+(?:عندي|يوجد|اشعر|احس|اعاني|اصاب)|ليس\s+(?:لدي|عندي|هناك)|لست\s+(?:مصدع|دايخ|تعبان|اشعر)|مش\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مو\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مفيش|مافيش|ما\s+فيش|بدون|بلا|ولا\s+(?:عندي|فيني|احس|اشعر)?|no\s+(?:longer\s+)?(?:have\s+)?|don\s*t\s+have|do\s+not\s+have|not\s+feeling|without)(?=\s|$)/;
+
+const PURE_QUESTION_CLAUSE =
+  /^(?:و|ف)?(?:هل|ايش|وش|شو|ما\s+(?:هو|هي|اسباب|سبب)|ليش|لماذا|كيف|what\s+(?:is|are|causes)|why\s+does|can\s+a?)\s+/;
+
+const SELF_ASSERTION_HINT =
+  /(?:^|\s)(?:عندي|فيني|اشعر|احس|اعاني|راسي|بطني|معدتي|حلقي|نبضي|مصدع|دايخ|دائخ|تعبان|هلكان|i\s+have|i\s+feel|my\s+head|my\s+stomach)(?=\s|$)/;
+
+function splitIntoClauses(rawText) {
+  return String(rawText ?? '')
+    .split(/(?:[.!؟?،,;]+|(?:^|\s)(?:لكن|ولكن|بس|غير\s+ان|إلا\s+أن|الا\s+ان|however|but)(?=\s|$))/iu)
+    .map((c) => c.trim())
+    .filter(Boolean);
+}
+
+function isTokenNegatedInClause(normClause, matchIndex) {
+  const before = normClause.slice(0, matchIndex).trim();
+  if (!before) return false;
+  // Direct negation anywhere in the same non-contrastive clause before the symptom
+  // (handles "ما عندي صداع ولا دوخة", "لا أشعر بأي دوخة", "بدون سخونة").
+  if (CLAUSE_NEGATION_PREFIX.test(before)) return true;
+  // Trailing standalone "ولا" right before a symptom (e.g. "ولا دوخة")
+  if (/(?:^|\s)ولا$/.test(before)) return true;
+  return false;
+}
 
 export function extractRecentSymptomsAr(history = []) {
   const found = [];
   for (const turn of history ?? []) {
     if (turn?.role !== 'user' || !turn?.content) continue;
-    const norm = normalizeArabic(turn.content);
-    for (const item of SYMPTOM_MATCHERS) {
-      if (item.re.test(norm) && !found.includes(item.label)) {
-        found.push(item.label);
+    const rawTurn = String(turn.content);
+    const clauses = splitIntoClauses(rawTurn);
+    for (const rawClause of clauses) {
+      const norm = normalizeArabic(rawClause);
+      if (!norm) continue;
+      // Ignore pure general educational questions without self-reporting ("هل الصداع خطير؟", "ما أسباب الدوخة؟")
+      const looksLikeGeneralQuestion =
+        (PURE_QUESTION_CLAUSE.test(norm) || /[?؟]\s*$/.test(rawClause)) &&
+        !SELF_ASSERTION_HINT.test(norm);
+      if (looksLikeGeneralQuestion) continue;
+
+      for (const item of SYMPTOM_MATCHERS) {
+        const m = item.re.exec(norm);
+        if (!m) continue;
+        if (isTokenNegatedInClause(norm, m.index)) continue;
+        if (!found.includes(item.label)) {
+          found.push(item.label);
+        }
       }
     }
   }
   return found.slice(0, 3);
 }
 
-function isConfirmedMetric(metric) {
+export function isConfirmedMetric(metric) {
   return (
     metric != null &&
     Number.isFinite(Number(metric.value)) &&
@@ -46,80 +94,149 @@ function isConfirmedMetric(metric) {
   );
 }
 
+export function scopeRequiredMetrics(scope = 'full') {
+  if (scope === 'temperature') return ['temperatureC'];
+  if (scope === 'pulse') return ['heartRateBpm', 'spo2Percent'];
+  return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
+}
+
+/**
+ * Single authoritative scoped projection used by BOTH the result card UI and spoken narration
+ * so displayed results and spoken results NEVER conflict and unconfirmed single readings
+ * are NEVER presented as confirmed completed results.
+ */
+export function extractAuthoritativeScopedMetrics(snapshot, scope = 'full') {
+  const normalizedScope = scope === 'temperature' || scope === 'pulse' ? scope : 'full';
+  const requiredFields = scopeRequiredMetrics(normalizedScope);
+
+  const values = {
+    temperatureC: null,
+    heartRateBpm: null,
+    spo2Percent: null,
+  };
+  const confirmedFields = [];
+  const missingRequired = [];
+  const unconfirmedRequired = [];
+
+  const checkField = (field, metric) => {
+    if (!requiredFields.includes(field)) return;
+    if (isConfirmedMetric(metric)) {
+      values[field] = Number(metric.value);
+      confirmedFields.push(field);
+    } else if (metric != null && Number.isFinite(Number(metric.value))) {
+      unconfirmedRequired.push(field);
+      missingRequired.push(field);
+    } else {
+      missingRequired.push(field);
+    }
+  };
+
+  checkField('temperatureC', snapshot?.surfaceTemperatureC);
+  checkField('heartRateBpm', snapshot?.heartRateBpm);
+  checkField('spo2Percent', snapshot?.spo2Percent);
+
+  return {
+    scope: normalizedScope,
+    requiredFields,
+    values,
+    confirmedFields,
+    missingRequired,
+    unconfirmedRequired,
+    hasConfirmedResults: confirmedFields.length > 0,
+    allRequiredConfirmed: missingRequired.length === 0 && confirmedFields.length === requiredFields.length,
+    isPartial: confirmedFields.length > 0 && missingRequired.length > 0,
+  };
+}
+
 function formatArabicDecimal(num) {
   const fixed = Number(num).toFixed(1);
   return fixed.endsWith('.0') ? fixed.slice(0, -2) : fixed.replace('.', ' فاصلة ');
 }
 
-function scopeRequiredMetrics(scope) {
-  if (scope === 'temperature') return ['temperatureC'];
-  if (scope === 'pulse') return ['heartRateBpm', 'spo2Percent'];
-  return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
+function examScopeIntroAr(scope, allConfirmed) {
+  if (scope === 'temperature') {
+    return allConfirmed
+      ? 'انتهى قياس حرارة السطح، وهذه نتيجتك المثبتة'
+      : 'انتهت جلسة قياس حرارة السطح';
+  }
+  if (scope === 'pulse') {
+    return allConfirmed
+      ? 'انتهى قياس النبض والأكسجين، وهذه نتائجك المثبتة'
+      : 'انتهت جلسة قياس النبض والأكسجين بالنتائج المثبتة المتاحة';
+  }
+  return allConfirmed
+    ? 'انتهى الفحص، وهذه نتائجك المثبتة'
+    : 'انتهى الفحص بالنتائج المثبتة المتاحة';
 }
 
 export function buildAuthoritativeResultNarration(
   snapshot,
   { scope = 'full', reportedSymptoms = [] } = {},
 ) {
-  const req = scopeRequiredMetrics(scope);
-  const tempOk = isConfirmedMetric(snapshot?.surfaceTemperatureC);
-  const hrOk = isConfirmedMetric(snapshot?.heartRateBpm);
-  const spo2Ok = isConfirmedMetric(snapshot?.spo2Percent);
+  const projected = extractAuthoritativeScopedMetrics(snapshot, scope);
+  const {
+    scope: normalizedScope,
+    values,
+    confirmedFields,
+    missingRequired,
+    hasConfirmedResults,
+    allRequiredConfirmed,
+  } = projected;
 
   const spokenParts = [];
-  const missingLabels = [];
-
-  if (tempOk) {
-    spokenParts.push(`حرارة السطح ${formatArabicDecimal(snapshot.surfaceTemperatureC.value)} درجة مئوية`);
-  } else if (req.includes('temperatureC')) {
-    missingLabels.push('حرارة السطح');
+  if (values.temperatureC !== null) {
+    spokenParts.push(`حرارة السطح ${formatArabicDecimal(values.temperatureC)} درجة مئوية`);
+  }
+  if (values.heartRateBpm !== null) {
+    spokenParts.push(`معدل النبض ${Math.round(values.heartRateBpm)} نبضة في الدقيقة`);
+  }
+  if (values.spo2Percent !== null) {
+    spokenParts.push(`نسبة الأكسجين ${Math.round(values.spo2Percent)} بالمئة`);
   }
 
-  if (hrOk) {
-    spokenParts.push(`معدل النبض ${Math.round(Number(snapshot.heartRateBpm.value))} نبضة في الدقيقة`);
-  } else if (req.includes('heartRateBpm')) {
-    missingLabels.push('معدل النبض');
-  }
+  const labelByField = {
+    temperatureC: 'حرارة السطح',
+    heartRateBpm: 'معدل النبض',
+    spo2Percent: 'نسبة الأكسجين',
+  };
+  const missingLabels = missingRequired.map((f) => labelByField[f]).filter(Boolean);
 
-  if (spo2Ok) {
-    spokenParts.push(`نسبة الأكسجين ${Math.round(Number(snapshot.spo2Percent.value))} بالمئة`);
-  } else if (req.includes('spo2Percent')) {
-    missingLabels.push('نسبة الأكسجين');
-  }
-
-  const hasConfirmed = spokenParts.length > 0;
-  if (!hasConfirmed) {
+  if (!hasConfirmedResults) {
     return {
       hasConfirmedResults: false,
+      allRequiredConfirmed: false,
+      confirmedFields: [],
+      missingRequired,
+      values,
       spokenText:
-        'انتهت جلسة الفحص دون تثبيت قراءات مستقرة كافية. يمكنك إعادة المحاولة بهدوء، أو أخبرني بالأعراض التي تشعر بها الآن لأساعدك.',
+        'انتهت جلسة الفحص دون تثبيت قراءات مستقرة كافية للمؤشرات المطلوبة. يمكنك إعادة المحاولة بهدوء، أو أخبرني بالأعراض التي تشعر بها الآن لأساعدك.',
     };
   }
 
   const sentences = [];
-  sentences.push(`انتهى الفحص، وهذه نتائجك المثبتة: ${spokenParts.join('، و')}.`);
+  sentences.push(`${examScopeIntroAr(normalizedScope, allRequiredConfirmed)}: ${spokenParts.join('، و')}.`);
 
   if (missingLabels.length > 0) {
-    sentences.push(`لم تكتمل قراءة ${missingLabels.join(' و')} في هذه الجلسة، ولا يمكن افتراض أنها طبيعية دون قياس فعلي.`);
+    sentences.push(`لم تكتمل قراءة ${missingLabels.join(' و')} بشكل مستقر في هذه الجلسة، ولا يمكن افتراض أنها طبيعية دون قياس فعلي.`);
   }
 
-  // Concise, balanced educational guidance (distinguishes surface temp & engineering stability without robotic repetition).
-  if (tempOk) {
+  // Concise, objective educational framing (distinguishes surface temp & engineering stability;
+  // NEVER offers unjustified medical reassurance).
+  if (values.temperatureC !== null) {
     sentences.push(
-      'تُعد هذه القراءات مستقرة هندسيًا لأغراض التوعية الأولية، مع التذكير بأن حرارة السطح لا تعادل حرارة الجسم الأساسية، ولأي قرار طبي يُنصح بالتحقق بجهاز طبي معاير أو استشارة طبيب.',
+      'تُعد هذه القراءات مستقرة هندسيًا لأغراض التوعية الأولية، مع التذكير بأن حرارة السطح لا تعادل حرارة الجسم الأساسية، ولا تُغني عن التحقق بجهاز طبي معاير أو استشارة طبيب.',
     );
   } else {
     sentences.push(
-      'تُعد هذه القياسات مستقرة هندسيًا لأغراض التوعية الأولية، ولا تغني عن جهاز طبي معاير أو تقييم الطبيب المختص.',
+      'تُعد هذه القياسات مستقرة هندسيًا لأغراض التوعية الأولية، ولا تُغني عن جهاز طبي معاير أو تقييم الطبيب المختص.',
     );
   }
 
-  // Context-linked follow-up bridging back to user's prior symptoms when present.
   const symptoms = Array.isArray(reportedSymptoms) ? reportedSymptoms.filter(Boolean) : [];
   if (symptoms.length > 0) {
     const joined = symptoms.join(' و');
     sentences.push(
-      `وبالربط مع ما ذكرته قبل الفحص من ${joined}، كيف تشعر الآن؟ وهل زادت هذه الأعراض أو ظهرت معها علامات أخرى؟`,
+      `وبالربط مع ما ذكرته قبل الفحص من ${joined}، كيف تشعر الآن؟ وهل استمرت هذه الأعراض أو ظهرت معها علامات أخرى؟`,
     );
   } else {
     sentences.push('هل تشعر بأي أعراض معينة الآن، أم لديك سؤال حول هذه النتائج؟');
@@ -127,6 +244,10 @@ export function buildAuthoritativeResultNarration(
 
   return {
     hasConfirmedResults: true,
+    allRequiredConfirmed,
+    confirmedFields,
+    missingRequired,
+    values,
     spokenText: sentences.join(' '),
   };
 }

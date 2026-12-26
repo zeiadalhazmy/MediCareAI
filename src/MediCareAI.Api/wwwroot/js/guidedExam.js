@@ -49,6 +49,10 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
   let instructed = false;
   let instructionSpeaking = false;
   let stepStartedAt = -Infinity;
+  // Chronological acquisition window boundary: readings captured BEFORE this timestamp
+  // (e.g. captured while Yaraani was still speaking the step instruction or before a retry)
+  // are strictly rejected even if they arrive late over the network after TTS ends.
+  let acquisitionFloorTsMs = -Infinity;
   let lastCueAt = -Infinity;
   let lastReadingId = null;
   let lastReadingTsMs = -Infinity;
@@ -74,6 +78,15 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     lastObservedUnstable = new Set();
   }
 
+  function recordSeenId(idKey) {
+    if (!idKey) return;
+    seenIds.add(idKey);
+    if (seenIds.size > 400) {
+      const oldest = seenIds.values().next().value;
+      seenIds.delete(oldest);
+    }
+  }
+
   function reset({ keepScope = false } = {}) {
     if (!keepScope) {
       scope = 'full';
@@ -84,6 +97,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     instructed = false;
     instructionSpeaking = false;
     stepStartedAt = -Infinity;
+    acquisitionFloorTsMs = -Infinity;
     lastCueAt = -Infinity;
     lastReadingId = null;
     lastReadingTsMs = -Infinity;
@@ -103,6 +117,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     step = 0;
     instructed = false;
     instructionSpeaking = false;
+    acquisitionFloorTsMs = -Infinity;
     clearStepWindows();
     results = {};
     timedOut = false;
@@ -112,9 +127,11 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
   function setInstructionSpeaking(speaking, nowMs = Date.now()) {
     const next = Boolean(speaking);
     if (instructionSpeaking && !next) {
-      // Instruction finished playing: start fresh timing window & clear partial samples captured mid-speech.
+      // Instruction finished playing: anchor the acquisition floor to nowMs so any delayed
+      // sensor reading captured while Yaraani was speaking can NEVER complete this step.
       stepStartedAt = nowMs;
       lastCueAt = nowMs;
+      acquisitionFloorTsMs = Math.max(acquisitionFloorTsMs, nowMs);
       clearStepWindows();
     }
     instructionSpeaking = next;
@@ -141,6 +158,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     timeoutAnnounced = false;
     instructionSpeaking = false;
     stepStartedAt = nowMs;
+    acquisitionFloorTsMs = nowMs;
     instructed = true;
     const current = activeSteps[step];
     return cue(current.key, `حسنًا، لنُعد المحاولة: ${current.text}`, nowMs);
@@ -182,16 +200,23 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     if (!instructed) {
       instructed = true;
       stepStartedAt = nowMs;
+      acquisitionFloorTsMs = nowMs;
       timedOut = false;
       timeoutAnnounced = false;
       // Require subsequent distinct fresh observations after requesting the physical action.
       const rId = latestReading?.id ?? latestReading?.receivedAtUtc ?? null;
       lastReadingId = rId;
-      if (rId) seenIds.add(String(rId));
+      if (rId) recordSeenId(String(rId));
       const rTs = Date.parse(latestReading?.receivedAtUtc ?? '');
       if (Number.isFinite(rTs)) lastReadingTsMs = rTs;
       clearStepWindows();
       return cue(current.key, current.text, nowMs);
+    }
+
+    // Timeout state is strictly sticky until explicit retryStep(), partial finish, or cancellation.
+    // Incoming readings MUST NEVER silently clear timed_out or advance the step automatically.
+    if (timedOut) {
+      return null;
     }
 
     const r = latestReading;
@@ -200,12 +225,19 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     const readingTsMs = Date.parse(r?.receivedAtUtc ?? '');
     const a = assessReading(r ?? null, nowMs, 12000);
     const belongs = r?.deviceId === device.deviceId && r?.sessionId === sessionId;
+    const isUnseen = idKey !== null && idKey !== String(lastReadingId) && !seenIds.has(idKey);
+
+    // Reject delayed readings captured before the current acquisition window started (e.g. during TTS).
+    if (belongs && isUnseen && Number.isFinite(readingTsMs) && readingTsMs < acquisitionFloorTsMs) {
+      recordSeenId(idKey);
+      return null;
+    }
+
     const isFreshChronological =
       Number.isFinite(readingTsMs) &&
       !a.isStale &&
-      idKey !== null &&
-      idKey !== String(lastReadingId) &&
-      !seenIds.has(idKey) &&
+      isUnseen &&
+      readingTsMs >= acquisitionFloorTsMs &&
       readingTsMs >= lastReadingTsMs;
 
     // Never skip or advance a step while Yaraani is still speaking the current step instruction.
@@ -214,11 +246,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       if (belongs && isFreshChronological) {
         lastReadingId = idKey;
         lastReadingTsMs = readingTsMs;
-        seenIds.add(idKey);
-        if (seenIds.size > 400) {
-          const oldest = seenIds.values().next().value;
-          seenIds.delete(oldest);
-        }
+        recordSeenId(idKey);
       }
       return null;
     }
@@ -226,11 +254,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     if (belongs && isFreshChronological) {
       lastReadingId = idKey;
       lastReadingTsMs = readingTsMs;
-      seenIds.add(idKey);
-      if (seenIds.size > 400) {
-        const oldest = seenIds.values().next().value;
-        seenIds.delete(oldest);
-      }
+      recordSeenId(idKey);
       lastObservedUnstable = new Set(a.unreliableFields);
 
       let stepCompleted = false;
@@ -296,6 +320,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         timedOut = false;
         timeoutAnnounced = false;
         stepStartedAt = nowMs;
+        acquisitionFloorTsMs = nowMs;
         if (step === activeSteps.length) {
           return cue(
             'complete',
@@ -307,9 +332,10 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       }
     }
 
-    // Never advance a step merely because time elapsed; report timeout clearly with retry/partial options.
+    // Never advance a step merely because time elapsed; enter sticky timeout state with retry/partial options.
     if (nowMs - stepStartedAt >= stepTimeoutMs) {
       timedOut = true;
+      clearStepWindows();
       if (!timeoutAnnounced) {
         timeoutAnnounced = true;
         return cue('timeout', current.timeout, nowMs);
@@ -378,6 +404,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       currentStepKey: currentStepDef?.key ?? (step >= activeSteps.length ? 'complete' : null),
       status,
       instructionSpeaking,
+      acquisitionFloorTsMs,
       isAcquiringMeasurement,
       isExamCycleActive,
       acquiringBanner: isAcquiringMeasurement ? 'جارٍ القياس، يرجى الثبات.' : null,
