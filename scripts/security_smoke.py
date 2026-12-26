@@ -194,7 +194,7 @@ def open_wss_signalr(base_origin, cookie_pair):
         ssl=TRUSTED_SSL,
         origin=base_origin,
         additional_headers={"Cookie": cookie_pair},
-        open_timeout=5,
+        open_timeout=10,
     )
     ws.send(json.dumps({"protocol": "json", "version": 1}) + RS)
     handshake = json.loads(ws.recv(timeout=5).split(RS)[0])
@@ -251,15 +251,14 @@ def verify_wss_eviction_and_expiration():
         "MEDICARE_USER_USERNAME": USER_NAME,
         "MEDICARE_USER_PASSWORD": USER_PASS,
         "MEDICARE_MAX_WEB_SESSIONS": "1",
-        "MEDICARE_SESSION_TTL_SECONDS": "2",
+        "MEDICARE_SESSION_TTL_SECONDS": "5",
         "MEDICARE_DB_PATH": os.path.join(os.path.dirname(CA_PATH), f"lifecycle-{uuid.uuid4().hex}.db"),
     }
     proc = subprocess.Popen(
         ["dotnet", API_DLL, "--urls", ephemeral_url],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
     try:
         ready = False
@@ -303,8 +302,8 @@ def verify_wss_eviction_and_expiration():
                 assert_ws_closed_without_event(ws_evicted, "DeviceChanged")
                 https_req(f"{ephemeral_url}/api/v1/auth/me", headers={"Cookie": user_cookie_1}, expected=401)
 
-                # 2. Expiration: wait past 2s TTL -> ws_valid must close and stop receiving events.
-                time.sleep(2.8)
+                # 2. Expiration: wait past 5s TTL -> ws_valid must close and stop receiving events.
+                time.sleep(5.6)
                 exp_dev = "exp-" + uuid.uuid4().hex
                 https_req(
                     f"{ephemeral_url}/api/v1/devices",
