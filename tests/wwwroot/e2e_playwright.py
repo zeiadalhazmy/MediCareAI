@@ -1499,6 +1499,11 @@ def main() -> int:
                 (".product-service[data-action='start-scoped-exam'][data-exam-scope='pulse'] >> nth=1", "الخطوة 1 من 1"),
                 (".product-home-cta-row [data-action='start-scoped-exam'][data-exam-scope='full']", "الخطوة 1 من 3"),
             ]:
+                # Keep simulated ESP32 alive within CI's short 5s online window
+                assert product.request.post(
+                    f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                    headers={"X-Device-Key": device_key},
+                ).status == 200
                 view.locator(".product-nav-home").click()
                 view.locator(".product-home-latest").wait_for(state="visible", timeout=5000)
                 assert "36.8" in view.locator(".product-home-latest").inner_text(), (
@@ -1534,6 +1539,10 @@ def main() -> int:
                 view.locator("#product-exam-links [data-action='start-session']").wait_for(state="visible", timeout=10000)
 
             # 7. Respect explicit user stop + visual instruction fallback (FIX-01)
+            assert product.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            ).status == 200
             view.locator("#voice-activate-btn").click()
             wait_until(
                 view,
