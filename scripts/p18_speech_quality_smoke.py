@@ -52,6 +52,7 @@ def load_worker_normalizer(repo_root: Path):
         "_AR_DIGIT_TRANS",
         "_int_to_arabic_words",
         "_frac_digits_to_arabic_words",
+        "_normalize_comma_decimals_and_thousands",
         "normalize_numbers_for_arabic_tts",
     }
     ns: dict = {"re": re}
@@ -65,27 +66,43 @@ def load_worker_normalizer(repo_root: Path):
     return ns["normalize_numbers_for_arabic_tts"]
 
 
-def verify_worker_normalizer(repo_root: Path) -> None:
+def verify_worker_normalizer(repo_root: Path) -> list[dict]:
     norm = load_worker_normalizer(repo_root)
+    cases_path = repo_root / "tests" / "speech" / "speech_normalization_cases.json"
+    cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 20, f"Expected shared parity cases in {cases_path}"
 
-    # 1. Medical abbreviations & units (SpO2 must NEVER turn into "SpOاثنان")
-    s1 = norm("SpO2: 98% وHR: 76 BPM وحرارة السطح 36.05°C، والمدى 60-100 bpm.", "ar")
-    assert "نسبة الأكسجين" in s1, s1
+    # 1. Medical abbreviations & units (SpO2 vs O2 strictly distinct; SpO2 must NEVER turn into "SpOاثنان")
+    s1 = norm("SpO2: 98% وO2 متاح وHR: 76 BPM وحرارة السطح 36.05°C، والمدى 60-100 bpm.", "ar")
+    assert "تشبع الأكسجين" in s1, s1
+    assert "والأكسجين متاح" in s1, s1
     assert "ثمانية وتسعون بالمئة" in s1, s1
     assert "معدل النبض" in s1, s1
     assert "ستة وسبعون نبضة في الدقيقة" in s1, s1
     assert "ستة وثلاثون فاصلة صفر خمسة درجة مئوية" in s1, s1
     assert "من ستون إلى مئة نبضة في الدقيقة" in s1, s1
-    assert not re.search(r"\b(?:SpO2|HR|BPM|SpO)\b", s1, re.IGNORECASE), f"Abbreviation leaked: {s1}"
+    assert not re.search(r"\b(?:SpO2|O2|HR|BPM|SpO)\b", s1, re.IGNORECASE), f"Abbreviation leaked: {s1}"
     assert not re.search(r"\d", s1), f"Unconverted ASCII digit remained: {s1}"
 
-    # 2. Significant decimal zeros preserved strictly
-    assert norm("36.05", "ar") == "ستة وثلاثون فاصلة صفر خمسة"
-    assert norm("36.005", "ar") == "ستة وثلاثون فاصلة صفر صفر خمسة"
-    assert norm("36.0", "ar") == "ستة وثلاثون فاصلة صفر"
-    assert norm("36.50", "ar") == "ستة وثلاثون فاصلة خمسون"
-    assert norm("0.05%", "ar") == "صفر فاصلة صفر خمسة بالمئة"
-    assert norm("حرارة السطح 36 فاصلة صفر 5 درجة مئوية", "ar") == "حرارة السطح ستة وثلاثون فاصلة صفر خمسة درجة مئوية"
+    # 2. Shared P18-R01 cross-language parity cases:
+    #    - Direct Python normalization matches expectedPython
+    #    - Python normalization applied to C#/JS output is 100% idempotent (identical output!)
+    for tc in cases:
+        actual_direct = norm(tc["input"], tc["lang"])
+        assert actual_direct == tc["expectedPython"], (
+            f"Python direct mismatch for '{tc['id']}' ({tc['input']}):\n"
+            f"  got:      {actual_direct!r}\n"
+            f"  expected: {tc['expectedPython']!r}"
+        )
+        if tc.get("requireNoDigitsInPython"):
+            assert not re.search(r"\d", actual_direct), f"Unconverted digit in '{tc['id']}': {actual_direct!r}"
+        if tc["lang"] == "ar":
+            actual_from_cs_js = norm(tc["expectedCSharpJs"], tc["lang"])
+            assert actual_from_cs_js == tc["expectedPython"], (
+                f"Python(C#/JS) parity mismatch for '{tc['id']}':\n"
+                f"  from C#/JS: {actual_from_cs_js!r}\n"
+                f"  expected:   {tc['expectedPython']!r}"
+            )
 
     # 3. Arabic-Indic numerals & Arabic decimal/percent symbols
     s3 = norm("حرارة MLX90614 هي ٣٦٫٠٥°C وMAX30100 سجل ٩٨٪ و٧٤ نبضة/د.", "ar")
@@ -94,9 +111,72 @@ def verify_worker_normalizer(repo_root: Path) -> None:
     assert "ثمانية وتسعون بالمئة" in s3, s3
     assert "أربعة وسبعون نبضة في الدقيقة" in s3, s3
 
-    # 4. English unchanged
+    # 4. English pass-through unchanged
     assert norm("SpO2 98% and 36.05 C", "en") == "SpO2 98% and 36.05 C"
-    print("[PASS] 1. Python worker Arabic medical/numeric/zero-preserving normalizer verified")
+    print(f"[PASS] 1. Python worker normalizer verified across {len(cases)} shared P18-R01 parity cases")
+    return cases
+
+
+def verify_csharp_parity(api_dll: Path, cases: list[dict]) -> None:
+    """Invoke the REAL compiled MediCareAI.Application.SpeechTextFormatter.FormatForSpeech()
+    directly on every shared parity case to prove 100% C# == JS == Python equivalence."""
+    app_dll = api_dll.parent / "MediCareAI.Application.dll"
+    assert app_dll.is_file(), f"Missing compiled {app_dll}"
+    tmp_dir = Path(tempfile.mkdtemp(prefix="p18_cs_parity_"))
+    try:
+        cases_file = tmp_dir / "cases.json"
+        cases_file.write_text(json.dumps(cases, ensure_ascii=False), encoding="utf-8")
+        csproj = f"""<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="MediCareAI.Application">
+      <HintPath>{app_dll}</HintPath>
+    </Reference>
+  </ItemGroup>
+</Project>
+"""
+        program_cs = """using System.Text.Json;
+using MediCareAI.Application;
+
+var json = File.ReadAllText(args[0]);
+using var doc = JsonDocument.Parse(json);
+var failures = new List<string>();
+foreach (var el in doc.RootElement.EnumerateArray())
+{
+    var id = el.GetProperty("id").GetString()!;
+    var lang = el.GetProperty("lang").GetString()!;
+    var input = el.GetProperty("input").GetString()!;
+    var expected = el.GetProperty("expectedCSharpJs").GetString()!;
+    var actual = SpeechTextFormatter.FormatForSpeech(input, lang);
+    if (!string.Equals(actual, expected, StringComparison.Ordinal))
+        failures.Add($"{id}: got '{actual}', expected '{expected}'");
+}
+if (failures.Count > 0)
+{
+    foreach (var f in failures) Console.Error.WriteLine(f);
+    Environment.Exit(1);
+}
+Console.WriteLine($"CSHARP_PARITY_OK:{doc.RootElement.GetArrayLength()}");
+"""
+        (tmp_dir / "ParityRunner.csproj").write_text(csproj, encoding="utf-8")
+        (tmp_dir / "Program.cs").write_text(program_cs, encoding="utf-8")
+        res = subprocess.run(
+            ["dotnet", "run", "--project", str(tmp_dir / "ParityRunner.csproj"), "--", str(cases_file)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=60,
+        )
+        assert res.returncode == 0, f"C# parity runner failed:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        assert f"CSHARP_PARITY_OK:{len(cases)}" in res.stdout, res.stdout
+        print(f"[PASS] 2. Compiled C# SpeechTextFormatter verified across all {len(cases)} shared P18-R01 parity cases")
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def find_free_port() -> int:
@@ -228,7 +308,8 @@ def main() -> int:
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
-    verify_worker_normalizer(repo_root)
+    cases = verify_worker_normalizer(repo_root)
+    verify_csharp_parity(Path(args.api_dll).resolve(), cases)
 
     wav_sample = make_tiny_wav()
     tts_received: list[str] = []
@@ -283,12 +364,15 @@ def main() -> int:
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
             payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            # Deliberately split SpO2, 36.05°C, and 76 BPM across SSE token deltas!
+            # Deliberately split SpO2, O2, -2.05°C, 36,05°C, 36.12345°C, and 76 BPM across SSE token deltas!
             deltas = [
-                "تظهر قراءاتك الأولية أن SpO",
-                "2 تساوي 98% وHR يساوي 76 ",
-                "BPM مع حرارة سطح 36.",
-                "05°C. ",
+                "-2.",
+                "05°C وتظهر قراءاتك الأولية أن SpO",
+                "2 تساوي 98% مع تدفق O",
+                "2 وHR يساوي 76 ",
+                "BPM وحرارة 36,",
+                "05°C وقيمة 36.",
+                "12345°C. ",
                 "كما سجلت قراءة أخرى ٣٦٫٥٠°C ونسبة ٩٩٪. ",
                 "تبقى هذه القراءات للتوعية الأولية، هل تشعر بأي أعراض الآن؟",
             ]
@@ -384,16 +468,19 @@ def main() -> int:
         combined = " ".join(segments_seen)
         assert wav_count == len(segments_seen) and wav_count >= 2, f"Expected multi-segment WAV stream: wav={wav_count}, segs={segments_seen}"
         assert audio_end_msg and audio_end_msg.get("partial") is False, audio_end_msg
-        assert "نسبة الأكسجين" in combined and "98 بالمئة" in combined, combined
+        assert "سالب 2 فاصلة صفر 5 درجة مئوية" in combined, f"Leading negative sign dropped: {combined}"
+        assert "تشبع الأكسجين" in combined and "98 بالمئة" in combined, combined
+        assert "مع تدفق الأكسجين" in combined, f"O2 conflated or lost: {combined}"
         assert "معدل النبض" in combined and "76 نبضة في الدقيقة" in combined, combined
-        assert "36 فاصلة صفر 5 درجة مئوية" in combined, f"Decimal 36.05 zero dropped: {combined}"
+        assert "36 فاصلة صفر 5 درجة مئوية" in combined, f"Comma decimal 36,05 zero dropped: {combined}"
+        assert "36 فاصلة 1 2 3 4 5 درجة مئوية" in combined, f"Long fraction 36.12345 broken: {combined}"
         assert "36 فاصلة 50 درجة مئوية" in combined and "99 بالمئة" in combined, combined
         assert "هل تشعر بأي أعراض الآن؟" in combined, f"Trailing question dropped: {combined}"
-        assert not re.search(r"\b(?:SpO2|HR|BPM)\b", combined, re.IGNORECASE), f"Latin abbrev leaked: {combined}"
-        assert reply_msg and "نسبة الأكسجين" in reply_msg.get("spokenReply", ""), reply_msg
-        print(f"[PASS] 2. Live /ws/voice SSE -> segmenter -> TTS streamed {wav_count} clean Arabic segments with zero dropped words/zeros")
+        assert not re.search(r"\b(?:SpO2|O2|HR|BPM)\b", combined, re.IGNORECASE), f"Latin abbrev leaked: {combined}"
+        assert reply_msg and "تشبع الأكسجين" in reply_msg.get("spokenReply", ""), reply_msg
+        print(f"[PASS] 3. Live /ws/voice SSE -> segmenter -> TTS streamed {wav_count} clean Arabic segments with zero dropped signs/zeros/words")
 
-        # 3. Mid-stream TTS worker failure must emit audio_end(partial=True, unsentText=...) with zero dropped tail!
+        # 4. Mid-stream TTS worker failure must emit audio_end(partial=True, unsentText=...) with zero dropped tail!
         fail_after_first_tts["enabled"] = True
         fail_after_first_tts["count"] = 0
         ws.send_json({"type": "utterance_text", "text": "أعد قراءة النتائج"})
@@ -411,7 +498,7 @@ def main() -> int:
         assert partial_end.get("unsentText") and "هل تشعر بأي أعراض الآن؟" in partial_end["unsentText"], (
             f"Expected unsent tail preserved in partial audio_end: {partial_end}"
         )
-        print("[PASS] 3. Mid-stream TTS failure preserved unplayed remainder in audio_end.unsentText (zero silent loss)")
+        print("[PASS] 4. Mid-stream TTS failure preserved unplayed remainder in audio_end.unsentText (zero silent loss)")
 
         ws.close()
         print("PASS: P18 Arabic speech & conversation quality verification passed")

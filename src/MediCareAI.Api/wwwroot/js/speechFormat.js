@@ -15,14 +15,38 @@ const ARABIC_INDIC_MAP = {
   '٥': '5', '٦': '6', '٧': '7', '٨': '8', '٩': '9',
   '۰': '0', '۱': '1', '۲': '2', '۳': '3', '۴': '4',
   '۵': '5', '۶': '6', '۷': '7', '۸': '8', '۹': '9',
-  '٫': '.', '٪': '%', '₂': '2',
+  '٫': '.', '٬': ',', '٪': '%', '₂': '2', '−': '-',
 };
 
 function normalizeNumeralsAndSeparators(str) {
-  return str.replace(/[٠-٩۰-۹٫٪₂]/g, (ch) => ARABIC_INDIC_MAP[ch] ?? ch);
+  return str.replace(/[٠-٩۰-۹٫٬٪₂−]/g, (ch) => ARABIC_INDIC_MAP[ch] ?? ch);
+}
+
+function normalizeCommaDecimalsAndThousands(str) {
+  let out = str
+    .replace(/(?<!\d)\d{1,3}(?:,\d{3}){2,}(?!\d)/g, (m) => m.replace(/,/g, ''))
+    .replace(/(?<!\d)\d{1,3}(?:,\d{3})+(?=\.\d)/g, (m) => m.replace(/,/g, ''));
+
+  out = out.replace(
+    /(?<!\d)(?<!\d\.)(\d+),(\d+)(?!\d|\.\d)(\s*(?:°\s*[CcFf]|℃|℉|م°|%|درجة))?/g,
+    (_m, whole, frac, unitSuffix = '') => {
+      const isThousands =
+        whole.length >= 1 &&
+        whole.length <= 3 &&
+        whole[0] !== '0' &&
+        frac.length === 3 &&
+        !unitSuffix;
+      return isThousands ? `${whole}${frac}` : `${whole}.${frac}${unitSuffix}`;
+    },
+  );
+  return out;
 }
 
 function formatArabicDecimalForSpeech(whole, frac) {
+  if (frac.length >= 4) {
+    const digits = Array.from(frac, (ch) => (ch === '0' ? 'صفر' : ch));
+    return `${whole} فاصلة ${digits.join(' ')}`;
+  }
   if (frac.length > 1 && frac[0] === '0') {
     let z = 0;
     while (z < frac.length && frac[z] === '0') z += 1;
@@ -66,39 +90,45 @@ export function formatTextForSpeech(rawText, lang = null) {
     .replace(/(\*\*|__|[*_`~])/g, '');
 
   text = normalizeNumeralsAndSeparators(text);
+  text = normalizeCommaDecimalsAndThousands(text);
 
   if (isEnglish) {
     text = text
-      .replace(/\b(?:SpO2|O2)\b/gi, 'oxygen saturation')
-      .replace(/\bHR\b/gi, 'heart rate')
-      .replace(/\bECG\b/gi, 'electrocardiogram')
-      .replace(/\bMLX90614\b/gi, 'temperature sensor')
-      .replace(/\bMAX30100\b/gi, 'pulse oximeter sensor')
-      .replace(/(\d+(?:[.,]\d+)?)\s*(?:°\s*[Cc]|℃|م°|\bC\b)/g, '$1 degrees Celsius')
-      .replace(/(\d+(?:[.,]\d+)?)\s*(?:°\s*[Ff]|℉)/g, '$1 degrees Fahrenheit')
-      .replace(/(\d+(?:[.,]\d+)?)\s*%/g, '$1 percent')
-      .replace(/(\d+(?:[.,]\d+)?)\s*\b(?:bpm|BPM)\b/g, '$1 beats per minute')
-      .replace(/\b(?:bpm|BPM)\b/g, 'beats per minute')
-      .replace(/نبضة\s*\/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])/g, 'beats per minute')
-      .replace(/(?<!\d)(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)(?!\d)/g, '$1 to $2');
+      .replace(/(?<![A-Za-z0-9])SpO2(?![A-Za-z0-9])/gi, 'oxygen saturation')
+      .replace(/(?<![A-Za-z0-9])O2(?![A-Za-z0-9])/gi, 'oxygen')
+      .replace(/(?<![A-Za-z0-9])HR(?![A-Za-z0-9])/gi, 'heart rate')
+      .replace(/(?<![A-Za-z0-9])ECG(?![A-Za-z0-9])/gi, 'electrocardiogram')
+      .replace(/(?<![A-Za-z0-9])MLX90614(?![A-Za-z0-9])/gi, 'temperature sensor')
+      .replace(/(?<![A-Za-z0-9])MAX30100(?![A-Za-z0-9])/gi, 'pulse oximeter sensor')
+      .replace(/(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)/g, '$1 to $2')
+      .replace(/(?<![\dA-Za-z.,])(?<!\d-)-(\d+(?:\.\d+)?)/g, 'minus $1')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))/g, '$1 degrees Celsius')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:°\s*[Ff]|℉)/g, '$1 degrees Fahrenheit')
+      .replace(/(\d+(?:\.\d+)?)\s*%/g, '$1 percent')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, '$1 beats per minute')
+      .replace(/(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, 'beats per minute')
+      .replace(/نبضة\s*\/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])/g, 'beats per minute');
   } else {
     text = text
-      .replace(/\b(?:SpO2|O2)\b/gi, 'نسبة الأكسجين')
-      .replace(/\bHR\b/gi, 'معدل النبض')
-      .replace(/\bECG\b/gi, 'تخطيط القلب')
-      .replace(/\bMLX90614\b/gi, 'حساس الحرارة')
-      .replace(/\bMAX30100\b/gi, 'حساس النبض والأكسجين')
-      .replace(/(?<!\d)(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)(?!\d)/g, 'من $1 إلى $2')
-      .replace(/(\d+(?:[.,]\d+)?)\s*(?:°\s*[Cc]|℃|م°|\bC\b)/g, '$1 درجة مئوية')
-      .replace(/(\d+(?:[.,]\d+)?)\s*(?:°\s*[Ff]|℉)/g, '$1 درجة فهرنهايت')
-      .replace(/(\d+(?:[.,]\d+)?)\s*%/g, '$1 بالمئة')
-      .replace(/(\d+(?:[.,]\d+)?)\s*\b(?:bpm|BPM)\b/g, '$1 نبضة في الدقيقة')
-      .replace(/\b(?:bpm|BPM)\b/g, 'نبضة في الدقيقة')
+      .replace(/(?<![A-Za-z0-9])SpO2(?![A-Za-z0-9])/gi, 'تشبع الأكسجين')
+      .replace(/(?<![A-Za-z0-9])O2(?![A-Za-z0-9])/gi, 'الأكسجين')
+      .replace(/(?<![A-Za-z0-9])HR(?![A-Za-z0-9])/gi, 'معدل النبض')
+      .replace(/(?<![A-Za-z0-9])ECG(?![A-Za-z0-9])/gi, 'تخطيط القلب')
+      .replace(/(?<![A-Za-z0-9])MLX90614(?![A-Za-z0-9])/gi, 'حساس الحرارة')
+      .replace(/(?<![A-Za-z0-9])MAX30100(?![A-Za-z0-9])/gi, 'حساس النبض والأكسجين')
+      .replace(/(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)/g, 'من $1 إلى $2')
+      .replace(/(?<![\dA-Za-z.,])(?<!\d-)-(\d+(?:\.\d+)?)/g, 'سالب $1')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))/g, '$1 درجة مئوية')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:°\s*[Ff]|℉)/g, '$1 درجة فهرنهايت')
+      .replace(/(\d+(?:\.\d+)?)\s*%/g, '$1 بالمئة')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, '$1 نبضة في الدقيقة')
+      .replace(/(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, 'نبضة في الدقيقة')
       .replace(/نبضة\s*\/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])/g, 'نبضة في الدقيقة')
-      .replace(/(?<!\d)(\d+)\.(\d+)(?!\d)/g, (_m, whole, frac) => formatArabicDecimalForSpeech(whole, frac));
+      .replace(/(?<![A-Za-z0-9])(\d+)\.(\d+)(?![A-Za-z0-9])/g, (_m, whole, frac) => formatArabicDecimalForSpeech(whole, frac));
   }
 
   text = text
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\uFEFF]/g, '')
     .replace(/[•—–]/g, '، ')
     .replace(/[\r\n]+/g, '. ')
     .replace(/([.!?؟،؛]){2,}/g, '$1 ')

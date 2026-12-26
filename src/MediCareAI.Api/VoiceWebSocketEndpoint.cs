@@ -1234,12 +1234,14 @@ public static class VoiceWebSocketEndpoint
             }
 
             // If a single sentence is long (>= maxChars), split at natural clause punctuation (، / , / :)
-            // or clean word boundary without cutting a number/unit pair or medical abbreviation.
+            // or clean word boundary without cutting a number/unit pair, comma-decimal, or medical abbreviation.
             if (text.Length >= maxChars)
             {
                 var limit = Math.Min(text.Length - 1, maxChars);
                 for (int i = limit; i >= minChars; i--)
                 {
+                    if (text[i] == ',' && i > 0 && IsAnyDigit(text[i - 1]) && (i + 1 >= text.Length || IsAnyDigit(text[i + 1])))
+                        continue;
                     if (text[i] is '،' or ',' or ':' or '—' && !EndsWithIncompleteNumberOrUnit(text.AsSpan(0, i + 1)))
                         return i;
                 }
@@ -1261,9 +1263,11 @@ public static class VoiceWebSocketEndpoint
             var trimmed = slice.TrimEnd();
             if (trimmed.Length == 0) return true;
             char last = trimmed[^1];
-            // Never end a streamed segment on a bare digit, decimal separator, degree/percent prefix,
+            // Never end a streamed segment on a bare digit, decimal/thousands separator, degree/percent/minus prefix,
             // or mid-abbreviation Latin token (e.g. "SpO", "BP", "HR") before its unit/value completes.
-            if (IsAnyDigit(last) || last is '°' or '%' or '٪' or '٫' or '/' or '-' or '–' or '—')
+            if (IsAnyDigit(last) || last is '°' or '%' or '٪' or '٫' or '٬' or '/' or '-' or '−' or '–' or '—')
+                return true;
+            if (last == ',' && trimmed.Length >= 2 && IsAnyDigit(trimmed[^2]))
                 return true;
             if (last is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z'))
             {
@@ -1315,12 +1319,23 @@ public static class VoiceWebSocketEndpoint
             while (remaining.Length > maxSegmentChars)
             {
                 var slice = remaining[..maxSegmentChars];
-                var cut = slice.LastIndexOfAny(['،', ',', ':', '—', '-']);
+                var cut = -1;
+                for (int i = slice.Length - 1; i >= maxSegmentChars / 3; i--)
+                {
+                    var ch = slice[i];
+                    if (ch is not ('،' or ',' or ':' or '—' or '-')) continue;
+                    if ((ch == ',' || ch == '-') && i > 0 && char.IsDigit(slice[i - 1]) && (i + 1 < remaining.Length && char.IsDigit(remaining[i + 1])))
+                        continue;
+                    if (ch == '-' && i + 1 < remaining.Length && char.IsDigit(remaining[i + 1]))
+                        continue;
+                    cut = i;
+                    break;
+                }
                 if (cut < maxSegmentChars / 3) cut = slice.LastIndexOf(' ');
                 if (cut < 12) cut = maxSegmentChars;
                 var piece = remaining[..cut].Trim();
                 if (piece.Length > 0) result.Add(piece);
-                remaining = remaining[cut..].TrimStart(' ', '،', ',', ':', '—', '-');
+                remaining = remaining[cut..].TrimStart(' ', '،', ',', ':', '—');
             }
             if (remaining.Length > 0) result.Add(remaining);
         }

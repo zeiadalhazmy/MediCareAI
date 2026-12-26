@@ -85,3 +85,22 @@ Measured directly on the target Windows workstation (`NVIDIA RTX A3000 Laptop GP
 1. **Stochastic Diffusion Variance on Long Single Calls:** F5-TTS (SILMA, `nfe=12`) is a non-autoregressive diffusion model; very dense long strings (`>140` Arabic characters in one call) can occasionally exhibit minor consonant slurring. Real-time `/ws/voice` streaming mitigates this by segmenting at `64–95` chars per synthesis call, and further human ear verification is recommended during owner field testing.
 2. **GPU Contention on 6 GB VRAM:** Running `Ollama` concurrently with `worker.py` on the `6144 MiB` RTX A3000 will increase STT/TTS latency due to shared VRAM/compute contention; run Yaraani's speech worker on an idle GPU for optimal latency.
 3. **Subjective Audio Quality Not Self-Certified:** Objective WAV energy, non-clipping, and round-trip Faster-Whisper transcription were verified, but subjective naturalness and prosody require human listening confirmation by the owner.
+
+---
+
+## 6. P18-R01 — Final Speech Numeric Integrity Closure
+
+An independent audit against `010ef6775aa56c618c651e3ced986b9afbce435c` identified 4 numeric/semantic edge cases across the speech pipeline. All 4 were resolved uniformly across **C# (`SpeechTextFormatter.cs`)**, **JavaScript (`speechFormat.js`)**, **Python (`speech_worker/worker.py`)**, and **streaming segmentation (`VoiceWebSocketEndpoint.cs`)**:
+
+1. **Leading & Inline Signed Negative Numbers (`-2.05°C`, `-2,05°C`, `−2.05°C`, `-5`, `-10--2°C`):**
+   - Converted unary negative signs (`-` and Unicode `−`) into explicit spoken `سالب` (Arabic) / `minus` (English) **before** unit normalization and leading-punctuation cleanup so leading negative signs are never dropped, while preserving ISO dates (`2026-12-26`), hyphenated codes (`COVID-19`), and signed ranges (`-5-10°C` → `من سالب 5 إلى 10 درجة مئوية`).
+2. **Comma Decimal Separator vs Thousands & List Punctuation (`36,05°C`, `36,005°C`, `0,005%` vs `1,000`, `1,250,000`, `1,250.05`, `36, 37`):**
+   - Added unified `NormalizeCommaDecimalsAndThousands` logic across C#, JS, and Python (plus Arabic thousands separator `٬`) that converts comma decimals while preserving significant zeros, strips thousands grouping commas into clean integers (`1,000` → `1000` / `ألف`), and leaves spaced list/punctuation commas (`36, 37`) untouched. Hardened `IncrementalSpeechSegmenter` against splitting on comma-decimals or minus signs.
+3. **Semantic Distinction Between `SpO2` and `O2`:**
+   - Separated `SpO2`/`SpO₂` → **`تشبع الأكسجين`** (`oxygen saturation`) from `O2`/`O₂` → **`الأكسجين`** (`oxygen`) using ASCII alphanumeric boundaries (`(?<![A-Za-z0-9])...(?![A-Za-z0-9])`) so attached Arabic conjunctions (`وSpO2`, `وO2`) match cleanly while chemical formulas (`CO2`, `H2O2`) remain untouched.
+4. **Long Fractional Parts & Large Integers (`36.12345°C`, `36,12345°C`, `36.01234°C`, `1,250,000`):**
+   - Removed the artificial `{1,4}` digit cap in `worker.py`, extended `_int_to_arabic_words` cleanly through millions with digit-by-digit fallback so zero raw ASCII digits ever survive in Arabic TTS, and unified 4+ digit fractions to exact digit-by-digit readout (`36.12345°C` → C#/JS: `36 فاصلة 1 2 3 4 5 درجة مئوية`, Python: `ستة وثلاثون فاصلة واحد اثنان ثلاثة أربعة خمسة درجة مئوية`).
+
+### Cross-Language Shared Parity Verification
+- Added shared fixture `tests/speech/speech_normalization_cases.json` (**23 canonical cases** covering signed numbers, signed/positive ranges, comma decimals vs thousands/lists, `SpO2` vs `O2` vs `CO2`/`H2O2`, significant zeros, long fractions, ISO dates, and English parity).
+- Verified **100% exact equivalence** (`C# == JS` and `Python(input) == Python(C#/JS(input))`) in both `tests/wwwroot/wwwroot.test.mjs` (**46/46 PASS**) and `scripts/p18_speech_quality_smoke.py` (**4/4 PASS**, executing the real compiled `MediCareAI.Application.dll` + Python `worker.py` + live `/ws/voice` SSE streaming).

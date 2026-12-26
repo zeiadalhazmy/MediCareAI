@@ -112,7 +112,7 @@ _AR_TEENS = [
 ]
 _AR_TENS = ["", "عشرة", "عشرون", "ثلاثون", "أربعون", "خمسون", "ستون", "سبعون", "ثمانون", "تسعون"]
 _AR_HUNDREDS = ["", "مئة", "مئتان", "ثلاثمئة", "أربعمئة", "خمسمئة", "ستمئة", "سبعمئة", "ثمانمئة", "تسعمئة"]
-_AR_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٪₂", "01234567890123456789.%2")
+_AR_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬٪₂−", "01234567890123456789.,%2-")
 
 
 def _int_to_arabic_words(n: int) -> str:
@@ -128,24 +128,45 @@ def _int_to_arabic_words(n: int) -> str:
     if n < 1000:
         h, rem = n // 100, n % 100
         return _AR_HUNDREDS[h] if rem == 0 else f"{_AR_HUNDREDS[h]} و{_int_to_arabic_words(rem)}"
-    if n < 10000:
+    if n < 1_000_000:
         th, rem = n // 1000, n % 1000
-        prefix = "ألف" if th == 1 else "ألفان" if th == 2 else f"{_AR_ONES[th]} آلاف"
+        if th == 1:
+            prefix = "ألف"
+        elif th == 2:
+            prefix = "ألفان"
+        elif 3 <= th <= 10:
+            prefix = f"{_int_to_arabic_words(th)} آلاف"
+        else:
+            prefix = f"{_int_to_arabic_words(th)} ألف"
         return prefix if rem == 0 else f"{prefix} و{_int_to_arabic_words(rem)}"
-    return str(n)
+    if n < 1_000_000_000:
+        mil, rem = n // 1_000_000, n % 1_000_000
+        if mil == 1:
+            prefix = "مليون"
+        elif mil == 2:
+            prefix = "مليونان"
+        elif 3 <= mil <= 10:
+            prefix = f"{_int_to_arabic_words(mil)} ملايين"
+        else:
+            prefix = f"{_int_to_arabic_words(mil)} مليون"
+        return prefix if rem == 0 else f"{prefix} و{_int_to_arabic_words(rem)}"
+    return " ".join(_AR_ONES[int(d)] for d in str(n))
 
 
 def _frac_digits_to_arabic_words(frac: str) -> str:
-    """Convert decimal fractional digits to spoken Arabic WITHOUT dropping significant zeros:
+    """Convert decimal fractional digits to spoken Arabic WITHOUT dropping significant zeros
+    or leaving long fractional digits unconverted:
     - '0' -> 'صفر'
     - '05' -> 'صفر خمسة'
     - '005' -> 'صفر صفر خمسة'
     - '50' -> 'خمسون'
-    - '25' -> 'خمسة وعشرون'
-    - '7' -> 'سبعة'
+    - '12345' -> 'واحد اثنان ثلاثة أربعة خمسة'
+    - '01234' -> 'صفر واحد اثنان ثلاثة أربعة'
     """
     if not frac:
         return "صفر"
+    if len(frac) >= 4:
+        return " ".join(_AR_ONES[int(d)] for d in frac)
     if len(frac) == 1:
         return _AR_ONES[int(frac)]
     if frac.startswith("0"):
@@ -158,52 +179,85 @@ def _frac_digits_to_arabic_words(frac: str) -> str:
             return zeros_words
         tail_words = _AR_ONES[int(tail)] if len(tail) == 1 else _int_to_arabic_words(int(tail))
         return f"{zeros_words} {tail_words}"
-    if len(frac) <= 3:
-        return _int_to_arabic_words(int(frac))
-    return " ".join(_AR_ONES[int(d)] for d in frac)
+    return _int_to_arabic_words(int(frac))
+
+
+def _normalize_comma_decimals_and_thousands(text: str) -> str:
+    """Distinguish comma decimals (36,05°C, 0,005%, 36,12345°C) from thousands separators
+    (1,000, 1,250,000, 1,250.05) while leaving punctuation commas ('36, 37') untouched."""
+    out = re.sub(r"(?<!\d)\d{1,3}(?:,\d{3}){2,}(?!\d)", lambda m: m.group(0).replace(",", ""), text)
+    out = re.sub(r"(?<!\d)\d{1,3}(?:,\d{3})+(?=\.\d)", lambda m: m.group(0).replace(",", ""), out)
+
+    def _replace_single_comma(m: re.Match) -> str:
+        whole, frac, unit_suffix = m.group(1), m.group(2), m.group(3) or ""
+        is_thousands = (
+            1 <= len(whole) <= 3
+            and whole[0] != "0"
+            and len(frac) == 3
+            and not unit_suffix
+        )
+        return f"{whole}{frac}" if is_thousands else f"{whole}.{frac}{unit_suffix}"
+
+    return re.sub(
+        r"(?<!\d)(?<!\d\.)(\d+),(\d+)(?!\d|\.\d)(\s*(?:°\s*[CcFf]|℃|℉|م°|%|درجة))?",
+        _replace_single_comma,
+        out,
+    )
 
 
 def normalize_numbers_for_arabic_tts(text: str, language: str = "ar") -> str:
-    """Normalize medical abbreviations, units, percentages, ranges, and ASCII/Arabic-Indic
-    numerals into natural spoken Arabic words before SILMA TTS while strictly preserving
-    exact values and significant decimal zeros."""
+    """Normalize medical abbreviations (distinguishing SpO2 from O2), comma decimals vs thousands,
+    signed negative numbers, ranges, units, percentages, and ASCII/Arabic-Indic numerals into
+    natural spoken Arabic words before SILMA TTS while strictly preserving exact values,
+    significant decimal zeros, and long fractional parts."""
     if language.lower().startswith("en"):
         return text
     out = text.translate(_AR_DIGIT_TRANS)
+    out = _normalize_comma_decimals_and_thousands(out)
 
-    # 1. Medical abbreviations & sensor names FIRST (ASCII boundaries so attached Arabic 'وHR' / 'وSpO2' also match)
-    out = re.sub(r"(?<![A-Za-z])(?:SpO2|O2)(?![A-Za-z0-9])", "نسبة الأكسجين", out, flags=re.IGNORECASE)
-    out = re.sub(r"(?<![A-Za-z])HR(?![A-Za-z0-9])", "معدل النبض", out, flags=re.IGNORECASE)
-    out = re.sub(r"(?<![A-Za-z])ECG(?![A-Za-z0-9])", "تخطيط القلب", out, flags=re.IGNORECASE)
-    out = re.sub(r"(?<![A-Za-z])MLX90614(?![A-Za-z0-9])", "حساس الحرارة", out, flags=re.IGNORECASE)
-    out = re.sub(r"(?<![A-Za-z])MAX30100(?![A-Za-z0-9])", "حساس النبض والأكسجين", out, flags=re.IGNORECASE)
+    # 1. Medical abbreviations & sensor names FIRST (ASCII alphanumeric boundaries so 'وHR'/'وSpO2'/'وO2' match,
+    #    while 'CO2'/'H2O2' are preserved and SpO2 stays distinct from O2).
+    out = re.sub(r"(?<![A-Za-z0-9])SpO2(?![A-Za-z0-9])", "تشبع الأكسجين", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z0-9])O2(?![A-Za-z0-9])", "الأكسجين", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z0-9])HR(?![A-Za-z0-9])", "معدل النبض", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z0-9])ECG(?![A-Za-z0-9])", "تخطيط القلب", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z0-9])MLX90614(?![A-Za-z0-9])", "حساس الحرارة", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z0-9])MAX30100(?![A-Za-z0-9])", "حساس النبض والأكسجين", out, flags=re.IGNORECASE)
 
-    # 2. Numeric ranges & measurement units
-    out = re.sub(r"(?<!\d)(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)(?!\d)", r"من \1 إلى \2", out)
+    # 2. Numeric ranges (supporting signed bounds like -5-10°C or -10--2°C, excluding ISO dates like 2026-12-26)
+    out = re.sub(
+        r"(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)",
+        r"من \1 إلى \2",
+        out,
+    )
+    # 3. Signed negative numbers (including at start of text like -2.05°C)
+    out = re.sub(r"(?<![\dA-Za-z.,])(?<!\d-)-(\d+(?:\.\d+)?)", r"سالب \1", out)
+
+    # 4. Measurement units
     out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))", r"\1 درجة مئوية", out)
     out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:°\s*[Ff]|℉)", r"\1 درجة فهرنهايت", out)
     out = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 بالمئة", out)
-    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?<![A-Za-z])(?:bpm|BPM)(?![A-Za-z0-9])", r"\1 نبضة في الدقيقة", out)
-    out = re.sub(r"(?<![A-Za-z])(?:bpm|BPM)(?![A-Za-z0-9])", "نبضة في الدقيقة", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])", r"\1 نبضة في الدقيقة", out)
+    out = re.sub(r"(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])", "نبضة في الدقيقة", out)
     out = re.sub(r"نبضة\s*/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])", "نبضة في الدقيقة", out)
 
-    # 3. Decimal numbers with exact zero preservation (e.g. 36.05 -> ستة وثلاثون فاصلة صفر خمسة)
+    # 5. Decimal numbers of ANY length with exact zero & long-fraction preservation
     def _replace_decimal(m: re.Match) -> str:
         whole = int(m.group(1))
         frac = m.group(2)
         return f"{_int_to_arabic_words(whole)} فاصلة {_frac_digits_to_arabic_words(frac)}"
 
-    out = re.sub(r"(?<![A-Za-z0-9])(\d{1,4})\.(\d{1,4})(?![A-Za-z0-9])", _replace_decimal, out)
+    out = re.sub(r"(?<![A-Za-z0-9])(\d+)\.(\d+)(?![A-Za-z0-9])", _replace_decimal, out)
 
-    # 4. Pre-formatted Arabic "فاصلة 05" strings coming from SpeechTextFormatter / examNarration
+    # 6. Pre-formatted Arabic "فاصلة 05" / "فاصلة 12345" strings coming from SpeechTextFormatter / examNarration
     out = re.sub(
-        r"فاصلة\s+(0\d+)(?![A-Za-z0-9])",
+        r"فاصلة\s+(\d+)(?![A-Za-z0-9])",
         lambda m: f"فاصلة {_frac_digits_to_arabic_words(m.group(1))}",
         out,
     )
 
-    # 5. Standalone integers (avoiding embedded digits inside any surviving Latin identifier)
-    out = re.sub(r"(?<![A-Za-z0-9])(\d{1,4})(?![A-Za-z0-9])", lambda m: _int_to_arabic_words(int(m.group(1))), out)
+    # 7. Standalone integers of ANY length (avoiding embedded digits inside any surviving Latin identifier)
+    out = re.sub(r"(?<![A-Za-z0-9])(\d+)(?![A-Za-z0-9])", lambda m: _int_to_arabic_words(int(m.group(1))), out)
     out = re.sub(r"\s+", " ", out).strip()
     return out
 

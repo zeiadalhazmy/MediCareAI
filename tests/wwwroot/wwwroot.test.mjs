@@ -2245,19 +2245,19 @@ test('P18: Arabic speech formatter normalizes medical abbreviations, Arabic/Engl
     '../../src/MediCareAI.Api/wwwroot/js/speechFormat.js'
   );
 
-  // Medical abbreviations & units (ASCII + Arabic-Indic digits)
-  const medAr = formatTextForSpeech('SpO2: 98% وHR: 76 BPM وحرارة MLX90614 هي 36.05°C (المدى 60-100 bpm).', 'ar-SA');
-  assert.match(medAr, /نسبة الأكسجين/);
-  assert.match(medAr, /98 بالمئة/);
+  // Medical abbreviations & units (ASCII + Arabic-Indic digits; SpO2 strictly distinct from O2)
+  const medAr = formatTextForSpeech('SpO2: 98% وO2 متاح وHR: 76 BPM وحرارة MLX90614 هي 36.05°C (المدى 60-100 bpm).', 'ar-SA');
+  assert.match(medAr, /تشبع الأكسجين: 98 بالمئة/);
+  assert.match(medAr, /والأكسجين متاح/);
   assert.match(medAr, /معدل النبض/);
   assert.match(medAr, /76 نبضة في الدقيقة/);
   assert.match(medAr, /حساس الحرارة/);
   assert.match(medAr, /36 فاصلة صفر 5 درجة مئوية/, `Significant leading zero in 36.05 must be preserved: ${medAr}`);
   assert.match(medAr, /من 60 إلى 100 نبضة في الدقيقة/);
-  assert.equal(/\b(?:SpO2|HR|BPM|MLX90614)\b/i.test(medAr), false, `Raw Latin abbreviation leaked: ${medAr}`);
+  assert.equal(/\b(?:SpO2|O2|HR|BPM|MLX90614)\b/i.test(medAr), false, `Raw Latin abbreviation leaked: ${medAr}`);
 
   // Arabic-Indic numerals & Arabic decimal/percent symbols
-  const indicAr = formatTextForSpeech('حرارة السطح ٣٦٫٠٥°C ونسبة الأكسجين ٩٨٪ والنبض ٧٤ نبضة/د.', 'ar-SA');
+  const indicAr = formatTextForSpeech('حرارة السطح ٣٦٫٠٥°C وتشبع الأكسجين ٩٨٪ والنبض ٧٤ نبضة/د.', 'ar-SA');
   assert.match(indicAr, /36 فاصلة صفر 5 درجة مئوية/);
   assert.match(indicAr, /98 بالمئة/);
   assert.match(indicAr, /74 نبضة في الدقيقة/);
@@ -2268,16 +2268,17 @@ test('P18: Arabic speech formatter normalizes medical abbreviations, Arabic/Engl
   assert.match(formatTextForSpeech('36.50°C', 'ar-SA'), /36 فاصلة 50 درجة مئوية/);
   assert.match(formatTextForSpeech('0.05%', 'ar-SA'), /0 فاصلة صفر 5 بالمئة/);
 
-  // English preservation
-  const medEn = formatTextForSpeech('SpO2 is 98%, HR is 76 bpm, surface temp 36.05°C.', 'en-US');
+  // English preservation (SpO2 vs O2 distinct)
+  const medEn = formatTextForSpeech('SpO2 is 98%, O2 flow is 2 L, HR is 76 bpm, surface temp 36.05°C.', 'en-US');
   assert.match(medEn, /oxygen saturation is 98 percent/i);
+  assert.match(medEn, /oxygen flow is 2 L/i);
   assert.match(medEn, /heart rate is 76 beats per minute/i);
   assert.match(medEn, /36\.05 degrees Celsius/i);
 
   // Multi-sentence chunking must preserve every word without silent loss
   const multi =
     'مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي. ' +
-    'تظهر قراءة الجلسة حرارة السطح 36 فاصلة 7 درجة مئوية ومعدل النبض 76 نبضة في الدقيقة ونسبة الأكسجين 98 بالمئة. ' +
+    'تظهر قراءة الجلسة حرارة السطح 36 فاصلة 7 درجة مئوية ومعدل النبض 76 نبضة في الدقيقة وتشبع الأكسجين 98 بالمئة. ' +
     'تُعد هذه القياسات مستقرة هندسيًا للتوعية الأولية ولا تغني عن جهاز طبي معاير أو استشارة الطبيب المختص. ' +
     'هل ما زال الصداع مستمرًا الآن؟';
   const chunks = splitSpeechChunks(multi, 95);
@@ -2288,4 +2289,21 @@ test('P18: Arabic speech formatter normalizes medical abbreviations, Arabic/Engl
   const appSource = fs.readFileSync(path.join(WWWROOT, 'js', 'app.js'), 'utf8');
   assert.ok(appSource.includes('lastFinishedWsTurnId'), 'onReply must guard against reverting state after turn playback ends');
   assert.ok(appSource.includes('pendingWsUnsentText'), 'Partial mid-stream TTS failures must surface remaining unsentText cleanly');
+});
+
+test('P18-R01: shared cross-language speech numeric integrity parity cases match JS formatter exactly', async () => {
+  const { formatTextForSpeech } = await import('../../src/MediCareAI.Api/wwwroot/js/speechFormat.js');
+  const casesPath = path.resolve(WWWROOT, '../../../tests/speech/speech_normalization_cases.json');
+  const cases = JSON.parse(fs.readFileSync(casesPath, 'utf8'));
+  assert.ok(Array.isArray(cases) && cases.length >= 20, 'Expected comprehensive shared parity fixture');
+
+  for (const tc of cases) {
+    const langTag = tc.lang === 'en' ? 'en-US' : 'ar-SA';
+    const actual = formatTextForSpeech(tc.input, langTag);
+    assert.equal(
+      actual,
+      tc.expectedCSharpJs,
+      `JS parity mismatch for case "${tc.id}" (${tc.input}): got "${actual}", expected "${tc.expectedCSharpJs}"`,
+    );
+  }
 });

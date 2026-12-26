@@ -6,9 +6,10 @@ namespace MediCareAI.Application;
 /// <summary>
 /// Converts formatted assistant replies into clean, speech-friendly text suitable for
 /// Arabic/English TTS engines: removes Markdown syntax, tables, raw URLs and stray symbols,
-/// converts medical abbreviations (SpO2, HR, BPM, ECG, °C, %) into natural spoken phrasing,
-/// normalizes Arabic-Indic and ASCII digits, and preserves significant decimal zeros
-/// (e.g. 36.05 -> "36 فاصلة صفر 5", 36.0 -> "36 فاصلة 0", 36.50 -> "36 فاصلة 50").
+/// converts medical abbreviations (SpO2 vs O2, HR, BPM, ECG, °C, %) into natural spoken phrasing,
+/// normalizes Arabic-Indic and ASCII digits, comma decimals vs thousands separators, signed
+/// negative numbers and ranges, and preserves exact significant decimal zeros and long fractions
+/// (e.g. -2.05 -> "سالب 2 فاصلة صفر 5", 36,05 -> "36 فاصلة صفر 5", 36.12345 -> "36 فاصلة 1 2 3 4 5").
 /// </summary>
 public static partial class SpeechTextFormatter
 {
@@ -42,36 +43,44 @@ public static partial class SpeechTextFormatter
         text = InlineEmphasisRegex().Replace(text, "");
         text = text.Replace("`", "").Replace("~", "");
 
-        // Normalize Arabic-Indic digits & Arabic decimal/percent punctuation before unit rules
-        // so both ASCII (36.7°C, 98%) and Arabic (٣٦٫٧°C, ٩٨٪) are handled uniformly.
+        // 1. Normalize Arabic-Indic digits, Unicode minus, subscript 2, and decimal/percent punctuation.
         text = NormalizeNumeralsAndSeparators(text);
 
-        // Normalize medical abbreviations, measurement units, ranges, and decimals.
+        // 2. Distinguish comma decimals (36,05°C, 0,005%, 36,12345°C) from thousands separators
+        //    (1,000, 1,250,000, 1,250.05) while leaving punctuation commas ("36, 37") untouched.
+        text = NormalizeCommaDecimalsAndThousands(text);
+
+        // 3. Normalize medical abbreviations (keeping SpO2 distinct from O2), ranges, signed numbers, units, and decimals.
         if (isEnglish)
         {
             text = Spo2Regex().Replace(text, "oxygen saturation");
+            text = O2Regex().Replace(text, "oxygen");
             text = HrAbbrevRegex().Replace(text, "heart rate");
             text = EcgAbbrevRegex().Replace(text, "electrocardiogram");
             text = SensorNamesRegex().Replace(text, m =>
                 m.Value.StartsWith("MLX", StringComparison.OrdinalIgnoreCase) ? "temperature sensor" : "pulse oximeter sensor");
+            text = NumericRangeRegex().Replace(text, "$1 to $2");
+            text = NegativeNumberRegex().Replace(text, "minus $1");
             text = CelsiusRegex().Replace(text, "$1 degrees Celsius");
             text = FahrenheitRegex().Replace(text, "$1 degrees Fahrenheit");
             text = PercentRegex().Replace(text, "$1 percent");
             text = BpmUnitRegex().Replace(text, "$1 beats per minute");
             text = StandaloneBpmRegex().Replace(text, "beats per minute");
             text = ArabicBpmSlashRegex().Replace(text, "beats per minute");
-            text = NumericRangeRegex().Replace(text, "$1 to $2");
         }
         else
         {
-            text = Spo2Regex().Replace(text, "نسبة الأكسجين");
+            text = Spo2Regex().Replace(text, "تشبع الأكسجين");
+            text = O2Regex().Replace(text, "الأكسجين");
             text = HrAbbrevRegex().Replace(text, "معدل النبض");
             text = EcgAbbrevRegex().Replace(text, "تخطيط القلب");
             text = SensorNamesRegex().Replace(text, m =>
                 m.Value.StartsWith("MLX", StringComparison.OrdinalIgnoreCase) ? "حساس الحرارة" : "حساس النبض والأكسجين");
 
-            // Numeric ranges with units (e.g. "60-100 bpm", "36.5-37.5 °C", "95-100%")
+            // Numeric ranges (including signed bounds like -5-10°C or -10--2°C, excluding ISO dates like 2026-12-26)
             text = NumericRangeRegex().Replace(text, "من $1 إلى $2");
+            // Explicit unary negative sign (including at start of text like -2.05°C) BEFORE unit/punctuation cleanup
+            text = NegativeNumberRegex().Replace(text, "سالب $1");
             text = CelsiusRegex().Replace(text, "$1 درجة مئوية");
             text = FahrenheitRegex().Replace(text, "$1 درجة فهرنهايت");
             text = PercentRegex().Replace(text, "$1 بالمئة");
@@ -79,8 +88,7 @@ public static partial class SpeechTextFormatter
             text = StandaloneBpmRegex().Replace(text, "نبضة في الدقيقة");
             text = ArabicBpmSlashRegex().Replace(text, "نبضة في الدقيقة");
 
-            // Preserve significant leading zeros in decimal fractions (e.g., 36.05 -> "36 فاصلة صفر 5",
-            // 36.005 -> "36 فاصلة صفر صفر 5", 36.0 -> "36 فاصلة 0", 36.50 -> "36 فاصلة 50").
+            // Preserve significant leading zeros and long fractional parts without dropping/corrupting digits.
             text = DecimalRegex().Replace(text, m => FormatArabicDecimalForSpeech(m.Groups[1].Value, m.Groups[2].Value));
         }
 
@@ -114,16 +122,45 @@ public static partial class SpeechTextFormatter
                 >= '٠' and <= '٩' => (char)('0' + (ch - '٠')),
                 >= '۰' and <= '۹' => (char)('0' + (ch - '۰')),
                 '٫' => '.',
+                '٬' => ',',
                 '٪' => '%',
                 '₂' => '2',
+                '−' => '-',
                 _ => ch
             });
         }
         return sb.ToString();
     }
 
+    private static string NormalizeCommaDecimalsAndThousands(string input)
+    {
+        // Multi-group thousands (1,250,000) and thousands preceding a dot-decimal (1,250.05).
+        var text = MultiGroupThousandsRegex().Replace(input, m => m.Value.Replace(",", ""));
+        text = ThousandsBeforeDotRegex().Replace(text, m => m.Value.Replace(",", ""));
+
+        // Single adjacent digit,digit pair (no spaces around comma; punctuation like "36, 37" is untouched).
+        return SingleCommaNumberRegex().Replace(text, m =>
+        {
+            var whole = m.Groups[1].Value;
+            var frac = m.Groups[2].Value;
+            var unitSuffix = m.Groups[3].Value;
+            var isThousands =
+                whole.Length is >= 1 and <= 3 &&
+                whole[0] != '0' &&
+                frac.Length == 3 &&
+                string.IsNullOrEmpty(unitSuffix);
+            return isThousands ? $"{whole}{frac}" : $"{whole}.{frac}{unitSuffix}";
+        });
+    }
+
     private static string FormatArabicDecimalForSpeech(string whole, string frac)
     {
+        // Long fractional parts (4+ digits, e.g. 36.12345, 36.01234) are read digit-by-digit for full precision.
+        if (frac.Length >= 4)
+        {
+            var digits = frac.Select(ch => ch == '0' ? "صفر" : ch.ToString());
+            return $"{whole} فاصلة {string.Join(" ", digits)}";
+        }
         if (frac.Length > 1 && frac[0] == '0')
         {
             // Count significant leading zeros after decimal point so 36.05 NEVER becomes 36.5.
@@ -169,34 +206,49 @@ public static partial class SpeechTextFormatter
     [GeneratedRegex(@"(\*\*|__|[*_])")]
     private static partial Regex InlineEmphasisRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z])(?:SpO2|SPO2|spo2|O2)(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<!\d)\d{1,3}(?:,\d{3}){2,}(?!\d)")]
+    private static partial Regex MultiGroupThousandsRegex();
+
+    [GeneratedRegex(@"(?<!\d)\d{1,3}(?:,\d{3})+(?=\.\d)")]
+    private static partial Regex ThousandsBeforeDotRegex();
+
+    [GeneratedRegex(@"(?<!\d)(?<!\d\.)(\d+),(\d+)(?!\d|\.\d)(\s*(?:°\s*[CcFf]|℃|℉|م°|%|درجة))?")]
+    private static partial Regex SingleCommaNumberRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])SpO2(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
     private static partial Regex Spo2Regex();
 
-    [GeneratedRegex(@"(?<![A-Za-z])HR(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])O2(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    private static partial Regex O2Regex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])HR(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
     private static partial Regex HrAbbrevRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z])ECG(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])ECG(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
     private static partial Regex EcgAbbrevRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z])(?:MLX90614|MAX30100)(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:MLX90614|MAX30100)(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
     private static partial Regex SensorNamesRegex();
 
-    [GeneratedRegex(@"(?<!\d)(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)(?!\d)")]
+    [GeneratedRegex(@"(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)")]
     private static partial Regex NumericRangeRegex();
 
-    [GeneratedRegex(@"(\d+(?:[.,]\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))")]
+    [GeneratedRegex(@"(?<![\dA-Za-z.,])(?<!\d-)-(\d+(?:\.\d+)?)")]
+    private static partial Regex NegativeNumberRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))")]
     private static partial Regex CelsiusRegex();
 
-    [GeneratedRegex(@"(\d+(?:[.,]\d+)?)\s*(?:°\s*[Ff]|℉)")]
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?:°\s*[Ff]|℉)")]
     private static partial Regex FahrenheitRegex();
 
-    [GeneratedRegex(@"(\d+(?:[.,]\d+)?)\s*%")]
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*%")]
     private static partial Regex PercentRegex();
 
-    [GeneratedRegex(@"(\d+(?:[.,]\d+)?)\s*(?<![A-Za-z])(?:bpm|BPM)(?![A-Za-z0-9])")]
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])")]
     private static partial Regex BpmUnitRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z])(?:bpm|BPM)(?![A-Za-z0-9])")]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])")]
     private static partial Regex StandaloneBpmRegex();
 
     [GeneratedRegex(@"نبضة\s*/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])")]
@@ -205,7 +257,7 @@ public static partial class SpeechTextFormatter
     [GeneratedRegex(@"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\uFEFF]")]
     private static partial Regex ControlCharsRegex();
 
-    [GeneratedRegex(@"(?<!\d)(\d+)\.(\d+)(?!\d)")]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(\d+)\.(\d+)(?![A-Za-z0-9])")]
     private static partial Regex DecimalRegex();
 
     [GeneratedRegex(@"[\r\n]+")]
