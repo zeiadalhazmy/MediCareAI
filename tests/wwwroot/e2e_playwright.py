@@ -1391,7 +1391,7 @@ def main() -> int:
             )
             wait_until(
                 view,
-                lambda: "إيقاف المحادثة" in view.locator("#voice-activate-btn").inner_text(),
+                lambda: view.locator("#voice-activate-btn").inner_text().strip() == "إيقاف",
                 8.0,
                 "FIX-01: Launching scoped exam from Home must auto-activate voice assistant when allowed",
             )
@@ -1509,7 +1509,7 @@ def main() -> int:
                 view.locator("#product-exam-links [data-action='cancel-session']").wait_for(state="visible", timeout=10000)
                 wait_until(
                     view,
-                    lambda: "إيقاف المحادثة" in view.locator("#voice-activate-btn").inner_text()
+                    lambda: view.locator("#voice-activate-btn").inner_text().strip() == "إيقاف"
                     and "الاستماع متوقف مؤقتًا أثناء القياس" in view.locator("#product-voice-state").inner_text(),
                     8.0,
                     f"Scoped exam ({selector}) must activate voice and suspend mic cleanly",
