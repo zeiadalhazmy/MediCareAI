@@ -750,6 +750,7 @@ def main() -> int:
         # Session must still be active until confirmed
         assert page.locator("[data-action='finish-session']").count() == 1
         page.locator("[data-action='voice-confirm-yes']").click()
+        page.locator("[data-action='finish-session']").wait_for(state="detached", timeout=10000)
         page.locator("[data-action='start-session']").wait_for(state="visible", timeout=10000)
 
         # Deactivate Voice Assistant cleanly before testing logout
@@ -936,6 +937,10 @@ def main() -> int:
         if device_key:
             # Ensure args.device_id is selected (earlier CI smoke tests may have registered alphabetically earlier devices)
             view.locator(".product-nav-devices").click()
+            adv_details = view.locator(".settings-advanced-details")
+            adv_details.wait_for(state="visible", timeout=10000)
+            if adv_details.get_attribute("open") is None:
+                adv_details.locator("summary").click()
             p16_dev_btn = view.locator(f"[data-action='select-device'][data-device-id='{args.device_id}']")
             p16_dev_btn.wait_for(state="visible", timeout=10000)
             p16_dev_btn.first.click()
