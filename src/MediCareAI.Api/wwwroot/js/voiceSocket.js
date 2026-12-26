@@ -274,7 +274,14 @@ export function createVoiceSocketClient(host = globalThis) {
 
   function scheduleReconnect(myGen) {
     if (intentionallyDisconnected || myGen !== generation || !activeCallbacks) return;
-    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) return;
+    if (reconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
+      activeCallbacks?.onError?.({
+        code: 'ws_reconnect_exhausted',
+        message: 'انقطع الاتصال بخدمة الصوت مؤقتًا. يمكنك إعادة المحاولة أو تحديث الصفحة.',
+        recoverable: true,
+      });
+      return;
+    }
     reconnectAttempts += 1;
     const delay = Math.min(8000, 1000 * Math.pow(2, reconnectAttempts - 1));
     clearReconnectTimer();

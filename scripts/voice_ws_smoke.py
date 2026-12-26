@@ -29,6 +29,7 @@ def http_post_json(base_url: str, path: str, payload: dict, cookie: str | None =
     headers = {"Content-Type": "application/json"}
     if cookie:
         headers["Cookie"] = cookie
+        headers["Origin"] = base_url
     req = urllib.request.Request(f"{base_url}{path}", data=data, headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=10) as resp:

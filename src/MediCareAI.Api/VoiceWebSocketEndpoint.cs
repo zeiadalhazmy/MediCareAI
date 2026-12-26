@@ -764,17 +764,30 @@ public static class VoiceWebSocketEndpoint
                 await producerTask;
                 turnCt.ThrowIfCancellationRequested();
 
-                if (producerError is not null && !audioStarted)
+                if (producerError is not null)
                 {
                     if (producerError is OperationCanceledException && turnCt.IsCancellationRequested)
                         return;
                     var mapped = assistant.MapStreamingFailure(producerError);
+                    if (audioStarted)
+                    {
+                        await SendJsonAsync(new
+                        {
+                            type = "audio_end",
+                            turnId,
+                            provider = activeTtsProvider,
+                            segmentsSent,
+                            totalSegments = spokenSegments.Count,
+                            partial = true,
+                            unsentText = (string?)null
+                        }, turnCt);
+                    }
                     await SendJsonAsync(new
                     {
                         type = "error",
                         turnId,
                         code = mapped.ProviderStatus ?? "assistant_error",
-                        message = mapped.ErrorMessage ?? "تعذر الحصول على رد المساعد.",
+                        message = mapped.ErrorMessage ?? "تعذر إكمال رد المساعد مؤقتًا.",
                         recoverable = true
                     }, turnCt);
                     await SendJsonAsync(new { type = "state", state = "listening", turnId }, turnCt);

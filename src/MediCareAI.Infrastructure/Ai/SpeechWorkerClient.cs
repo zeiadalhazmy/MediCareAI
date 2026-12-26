@@ -15,7 +15,7 @@ public sealed class SpeechWorkerClient : ISpeechWorkerClient, IDisposable
 {
     private const int MaxWavBytes = 8 * 1024 * 1024;
     private const int MaxPcmBytes = 16000 * 2 * 30; // 30s of 16kHz 16-bit mono PCM
-    private const int MaxTtsChars = 700;
+    private const int MaxTtsChars = SpeechTextFormatter.MaxSpokenCharacters;
 
     private readonly Uri? _baseUri;
     private readonly HttpClient _http;

@@ -178,6 +178,16 @@ public sealed class AppAuthService
         return (rawToken, new AuthenticatedActor(matched.Username, matched.Role, "cookie", expires, tokenHashHex));
     }
 
+    public bool PassesLogoutCsrfCheck(HttpContext context)
+    {
+        if (!context.Request.Cookies.TryGetValue(SessionCookieName, out var token)
+            || token is not { Length: > 0 and <= 128 })
+        {
+            return true;
+        }
+        return PassesSameOriginCookieCheck(context);
+    }
+
     public void Logout(HttpContext context)
     {
         if (context.Request.Cookies.TryGetValue(SessionCookieName, out var token)

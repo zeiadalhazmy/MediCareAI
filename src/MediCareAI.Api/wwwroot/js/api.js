@@ -32,22 +32,51 @@ function extractErrorMessage(status, payload) {
  * Never embeds or sends secret admin/device keys from browser JavaScript.
  */
 export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThis.fetch(...args)) {
-  async function request(path, init = {}) {
+  async function request(path, init = {}, timeoutMs = 25000) {
     const headers = new Headers(init.headers);
     if (init.body !== undefined && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
+    }
+
+    let timeoutId = null;
+    let timedOut = false;
+    let combinedSignal = init.signal;
+    let onCallerAbort = null;
+    const AbortCtrl = typeof globalThis.AbortController === 'function' ? globalThis.AbortController : null;
+    if (AbortCtrl && timeoutMs > 0) {
+      const controller = new AbortCtrl();
+      if (init.signal) {
+        if (init.signal.aborted) {
+          controller.abort(init.signal.reason);
+        } else {
+          onCallerAbort = () => controller.abort(init.signal.reason);
+          init.signal.addEventListener('abort', onCallerAbort, { once: true });
+        }
+      }
+      timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, timeoutMs);
+      combinedSignal = controller.signal;
     }
 
     let response;
     try {
       response = await fetchImpl(`${baseUrl}${path}`, {
         ...init,
+        signal: combinedSignal,
         headers,
         credentials: 'same-origin',
         cache: 'no-store',
       });
     } catch {
+      if (timedOut) {
+        throw new ApiError(504, 'انتهت مهلة الاتصال بالخادم المحلي. يرجى المحاولة مجددًا.');
+      }
       throw new ApiError(0, 'تعذر الاتصال بالخادم المحلي. تحقق من تشغيل MediCareAI.Api.');
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (onCallerAbort && init.signal) init.signal.removeEventListener('abort', onCallerAbort);
     }
 
     if (response.status === 204) {

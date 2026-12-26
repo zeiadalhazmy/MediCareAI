@@ -2166,6 +2166,11 @@ test('P17-R01: extractRecentSymptomsAr ignores negated & interrogative symptoms 
     [],
   );
   assert.deepEqual(
+    extractRecentSymptomsAr([{ role: 'user', content: 'ما أسباب الدوخة؟ وما عندي سخونة ولا كحة' }]),
+    [],
+    'Conjoined Arabic negation (وما عندي) must also prevent false symptom extraction',
+  );
+  assert.deepEqual(
     extractRecentSymptomsAr([{ role: 'user', content: 'هل الصداع خطير؟ وما أسباب الدوخة؟' }]),
     [],
     'General questions without self-assertion must not become confirmed symptoms',
@@ -2305,5 +2310,66 @@ test('P18-R01: shared cross-language speech numeric integrity parity cases match
       tc.expectedCSharpJs,
       `JS parity mismatch for case "${tc.id}" (${tc.input}): got "${actual}", expected "${tc.expectedCSharpJs}"`,
     );
+  }
+});
+
+test('P20: voiceSocket emits recoverable ws_reconnect_exhausted error after max reconnect attempts', async () => {
+  const { createVoiceSocketClient } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceSocket.js');
+  const timers = [];
+  const errors = [];
+  const sockets = [];
+  class DroppingWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      sockets.push(this);
+    }
+    send() {}
+    close() { this.readyState = 3; }
+  }
+  const host = {
+    location: { protocol: 'https:', host: 'localhost:5443' },
+    WebSocket: DroppingWebSocket,
+    setTimeout: (fn) => { timers.push(fn); return timers.length; },
+    clearTimeout: () => {},
+    performance: { now: () => 1000 },
+  };
+  const client = createVoiceSocketClient(host);
+  const connPromise = client.connect({
+    onError: (msg) => errors.push(msg),
+  });
+  // Initial handshake opens then drops cleanly -> exhausts all 5 reconnect attempts
+  sockets[0].onmessage({ data: JSON.stringify({ type: 'ready', localSpeechAvailable: true }) });
+  await connPromise;
+
+  sockets[0].onclose();
+  for (let i = 0; i < 6; i++) {
+    const nextTimer = timers.pop();
+    if (nextTimer) nextTimer();
+    const latest = sockets[sockets.length - 1];
+    if (latest && latest.onclose) latest.onclose();
+  }
+  assert.ok(
+    errors.some((e) => e.code === 'ws_reconnect_exhausted' && e.recoverable === true),
+    `Expected ws_reconnect_exhausted error callback, got: ${JSON.stringify(errors)}`,
+  );
+  client.disconnect();
+});
+
+test('P20: api client aborts hung requests with Arabic 504 timeout error instead of hanging indefinitely', async () => {
+  const hungFetch = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+  const client = createApiClient('', hungFetch);
+  const origSetTimeout = globalThis.setTimeout;
+  globalThis.setTimeout = (fn) => origSetTimeout(fn, 10);
+  try {
+    await assert.rejects(
+      () => client.getHealth(),
+      (err) => err?.status === 504 && /انتهت مهلة الاتصال/.test(err?.message ?? ''),
+    );
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
   }
 });

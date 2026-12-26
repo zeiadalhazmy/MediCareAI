@@ -18,16 +18,16 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
     private static readonly (string Key, string LabelAr, string[] Triggers)[] SymptomCatalog =
     [
         ("fever", "ارتفاع الحرارة أو الحمى", ["حمى", "سخونة", "سخانة", "حرارة مرتفعة", "حرورة", "بردة", "قشعريرة", "fever", "chills"]),
-        ("headache", "صداع", ["صداع", "مصدع", "راسي يوجعني", "رأسي يوجعني", "راسي", "ألم في الرأس", "الم في الراس", "headache"]),
+        ("headache", "صداع", ["صداع", "مصدع", "راسي يوجعني", "رأسي يوجعني", "راسي يؤلمني", "رأسي يؤلمني", "ألم في الرأس", "الم في الراس", "headache"]),
         ("dizziness", "دوخة أو دوار", ["دوخة", "دوار", "دايخ", "دائخ", "مدوخ", "dizzy", "dizziness"]),
         ("cough", "سعال أو كحة", ["سعال", "كحة", "كحه", "بلغم", "cough"]),
-        ("sore_throat", "ألم الحلق", ["حلق", "حلقي", "حلقي يحرقني", "لوز", "sore throat"]),
+        ("sore_throat", "ألم الحلق", ["ألم الحلق", "الم الحلق", "ألم في الحلق", "الم في الحلق", "حلقي يوجعني", "حلقي يؤلمني", "حلقي يحرقني", "التهاب الحلق", "احتقان الحلق", "لوز", "sore throat"]),
         ("fatigue", "إرهاق أو تعب عام", ["تعب", "تعبان", "إرهاق", "ارهاق", "خمول", "هزل", "هلكان", "فيني تعب", "fatigue", "tired"]),
-        ("nausea", "غثيان أو اضطراب معدة", ["غثيان", "لوعة", "استفراغ", "تقيؤ", "معدتي", "بطني", "مغص", "تمغصني", "nausea", "stomach"]),
+        ("nausea", "غثيان أو اضطراب معدة", ["غثيان", "لوعة", "استفراغ", "تقيؤ", "معدتي توجعني", "معدتي تؤلمني", "بطني تمغصني", "بطني توجعني", "بطني يوجعني", "ألم المعدة", "الم المعدة", "ألم البطن", "الم البطن", "مغص", "تمغصني", "nausea", "stomach pain"]),
         ("palpitations", "شعور بخفقان أو تسارع نبض", ["خفقان", "نبضي سريع", "دقات قلبي", "تسارع النبض", "palpitation"]),
-        ("sleep", "صعوبة في النوم أو أرق", ["أرق", "ارق", "نوم", "ما أنام", "ما انام", "insomnia", "sleep"]),
+        ("sleep", "صعوبة في النوم أو أرق", ["أرق", "ارق", "صعوبة في النوم", "صعوبة النوم", "قلة النوم", "ما أنام", "ما انام", "لا أستطيع النوم", "لا استطيع النوم", "insomnia"]),
         ("pain", "ألم موضعي", ["ألم", "الم", "وجع", "يؤلمني", "يوجعني", "حرقة", "pain", "ache"]),
-        ("congestion", "احتقان أو زكام", ["زكام", "زكمه", "رشح", "احتقان", "أنفي", "انفي", "cold", "congestion"]),
+        ("congestion", "احتقان أو زكام", ["زكام", "زكمه", "رشح", "احتقان", "أنفي مسدود", "انفي مسدود", "congestion"]),
     ];
 
     private static readonly (string TopicAr, string[] Triggers)[] TopicCatalog =
@@ -264,7 +264,15 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ClauseNegationPrefix = new(
-        @"(?:^|\s)(?:ما\s+(?:عندي|فيني|احس|أحس|اشعر|أشعر|في|يوجد|فيش|عنديش|حاسس|معي)|لا\s+(?:عندي|يوجد|اشعر|أشعر|احس|أحس|اعاني|أعاني)|ليس\s+(?:لدي|عندي|هناك)|لست\s+(?:مصدع|دايخ|تعبان|أشعر|اشعر)|مش\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مو\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مفيش|مافيش|بدون|بلا|ولا|no\s+|don't\s+have|do\s+not\s+have|without)(?=\s|$)",
+        @"(?:^|\s)(?:و|ف)?(?:ما\s+(?:عندي|فيني|احس|أحس|اشعر|أشعر|في|يوجد|فيش|عنديش|حاسس|معي)|لا\s+(?:عندي|يوجد|اشعر|أشعر|احس|أحس|اعاني|أعاني)|ليس\s+(?:لدي|عندي|هناك)|لست\s+(?:مصدع|دايخ|تعبان|أشعر|اشعر)|مش\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مو\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مفيش|مافيش|ما\s+فيش|بدون|بلا|ولا|no\s+(?:longer\s+)?(?:have\s+)?|don't\s+have|do\s+not\s+have|not\s+feeling|without)(?=\s|$)",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex GeneralQuestionPrefix = new(
+        @"^(?:و|ف)?(?:هل|ايش|إيش|وش|شو|ما\s+(?:هو|هي|أسباب|اسباب|سبب|أعراض|اعراض)|كم\s+|ليش|لماذا|كيف|what\s+(?:is|are|causes)|why\s+does|how\s+(?:many|much|does)|can\s+a?)\s+",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex SelfAssertionHint = new(
+        @"(?:^|\s)(?:عندي|لدي|فيني|أشعر|اشعر|أحس|احس|أعاني|اعاني|رأسي|راسي|بطني|معدتي|حلقي|نبضي|مصدع|دايخ|دائخ|تعبان|هلكان|i\s+have|i\s+feel|my\s+head|my\s+stomach)(?=\s|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static IReadOnlyList<string> ExtractReportedSymptoms(IReadOnlyList<VoiceConversationTurn> userTurns)
@@ -274,10 +282,19 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         {
             var raw = turn.Content ?? "";
             if (string.IsNullOrWhiteSpace(raw)) continue;
-            foreach (var clause in ClauseSplitter.Split(raw))
+            var endsWithQuestion = raw.TrimEnd().EndsWith('؟') || raw.TrimEnd().EndsWith('?');
+            foreach (var rawClause in ClauseSplitter.Split(raw))
             {
-                var lower = clause.Trim().ToLowerInvariant();
-                if (string.IsNullOrEmpty(lower)) continue;
+                var trimmedClause = rawClause.Trim();
+                if (string.IsNullOrEmpty(trimmedClause)) continue;
+                var lower = trimmedClause.ToLowerInvariant();
+                // Do not treat general educational questions ("هل الصداع خطير؟", "ما أسباب الدوخة؟",
+                // "كم ساعة نوم يحتاج الإنسان؟") as user-reported personal symptoms unless self-asserted.
+                var looksLikeGeneralQuestion =
+                    (GeneralQuestionPrefix.IsMatch(lower) || (endsWithQuestion && rawClause.Length == raw.TrimEnd('؟', '?', ' ').Length))
+                    && !SelfAssertionHint.IsMatch(lower);
+                if (looksLikeGeneralQuestion) continue;
+
                 foreach (var (_, labelAr, triggers) in SymptomCatalog)
                 {
                     foreach (var trigger in triggers)

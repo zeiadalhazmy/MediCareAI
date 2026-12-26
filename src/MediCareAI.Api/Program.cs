@@ -270,6 +270,8 @@ api.MapPost("/auth/login", (HttpContext context, LoginRequest input) =>
 
 api.MapPost("/auth/logout", (HttpContext context) =>
 {
+    if (!auth.PassesLogoutCsrfCheck(context))
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
     auth.Logout(context);
     AppAuthService.ClearSessionCookie(context, security.RequireHttps);
     return Results.NoContent();
