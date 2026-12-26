@@ -49,10 +49,14 @@ export function productNav(active) {
 
 export function productHome({
   username = '',
+  hasActiveDevice = true,
   deviceOnline = false,
   activeExam = false,
   summariesCount = 0,
   latestConfirmed = null,
+  latestConfirmedStatus = 'idle',
+  latestConfirmedError = null,
+  examNotice = null,
 } = {}) {
   const greetingName = username ? `مرحبًا، ${escapeHtml(username)}` : 'مرحبًا بك';
   const latestMetrics = [];
@@ -72,43 +76,71 @@ export function productHome({
     );
   }
 
+  const deviceStatusLabel = !hasActiveDevice
+    ? 'لا يوجد جهاز مفعّل'
+    : deviceOnline
+      ? 'جهاز الفحص متصل'
+      : 'جهاز الفحص غير متصل';
+
+  const offlineHintTag =
+    !deviceOnline && !activeExam
+      ? '<em class="product-service-tag product-service-tag-warn">يتطلب اتصال الجهاز</em>'
+      : '';
+
+  const latestBodyHtml =
+    latestMetrics.length > 0
+      ? `<div class="product-home-latest-grid">${latestMetrics.join('')}</div>`
+      : latestConfirmedStatus === 'error'
+        ? `<div class="product-home-latest-error" role="alert">
+            <span>${escapeHtml(latestConfirmedError || 'تعذر تحميل آخر نتائج الفحص المؤكدة حاليًا.')}</span>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="resync">إعادة المحاولة</button>
+          </div>`
+        : latestConfirmedStatus === 'loading'
+          ? `<p class="product-home-latest-empty">جارٍ تحميل آخر نتائج الفحص المؤكدة...</p>`
+          : `<p class="product-home-latest-empty">لا توجد نتائج فحص مؤكدة بعد. عند إتمام أي فحص بحساسات الجهاز ستظهر نتائجه المؤكدة وتاريخه هنا.</p>`;
+
+  const noticeHtml = examNotice?.message
+    ? `<div id="home-exam-notice" class="product-home-notice" role="alert">
+        <div class="product-home-notice-text">
+          <strong>${examNotice.kind === 'no_device' ? 'جهاز الفحص غير مفعّل' : 'جهاز الفحص غير متصل'}</strong>
+          <span>${escapeHtml(examNotice.message)}</span>
+        </div>
+        <div class="product-home-notice-actions">
+          <button type="button" class="btn btn-secondary btn-sm" data-action="resync">تحديث الحالة</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="devices">فحص الإعدادات</button>
+          <button type="button" class="product-result-close" data-action="dismiss-home-notice" aria-label="إغلاق التنبيه">×</button>
+        </div>
+      </div>`
+    : '';
+
   return `<section class="product-home" aria-label="الخدمات الرئيسية في ${PRODUCT_IDENTITY.publicNameAr}">
     <div class="product-home-hero">
-      <div>
+      <div class="product-home-hero-copy">
         <span class="product-home-slogan">${PRODUCT_IDENTITY.publicNameAr} • ${PRODUCT_IDENTITY.sloganAr}</span>
         <h2>${greetingName} — كيف يمكنني رعايتك اليوم؟</h2>
-        <p>تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو اختر الفحص والخدمة المناسبة أدناه.</p>
+        <p class="product-home-lead">تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو اختر الفحص المناسب فورًا.</p>
         <div class="product-home-stats" aria-label="ملخص الحالة الحالية">
-          <span class="product-home-stat"><i class="product-home-stat-dot ${deviceOnline ? 'online' : ''}"></i>${deviceOnline ? 'جهاز الفحص متصل' : 'جهاز الفحص غير متصل'}</span>
-          <span class="product-home-stat">${activeExam ? 'توجد جلسة فحص نشطة' : 'جاهز لبدء فحص جديد'}</span>
-          <span class="product-home-stat">الملخصات المحفوظة: ${Number(summariesCount) || 0}</span>
+          <span class="product-home-stat"><i class="product-home-stat-dot ${deviceOnline ? 'online' : ''}"></i>${deviceStatusLabel}</span>
+          <span class="product-home-stat">${activeExam ? 'توجد جلسة فحص نشطة' : deviceOnline ? 'جاهز لبدء فحص جديد' : 'الفحص متوقف حتى اتصال الجهاز'}</span>
+          <span class="product-home-stat">الملخصات: ${Number(summariesCount) || 0}</span>
         </div>
         <div class="product-home-cta-row">
           <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">التحدث مع ${PRODUCT_IDENTITY.publicNameAr}</button>
-          <button type="button" class="btn btn-secondary" data-action="start-scoped-exam" data-exam-scope="full" ${!deviceOnline && !activeExam ? 'disabled' : ''}>${activeExam ? 'متابعة الفحص النشط' : 'بدء فحص شامل'}</button>
+          <button type="button" class="btn btn-secondary ${!deviceOnline && !activeExam ? 'is-device-offline' : ''}" data-action="start-scoped-exam" data-exam-scope="full">${activeExam ? 'متابعة الفحص النشط' : 'بدء فحص شامل'}</button>
         </div>
       </div>
       <span class="product-home-mark" aria-hidden="true">${icon('voice')}</span>
     </div>
 
-    <div class="product-home-latest" aria-label="آخر نتائج مؤكدة">
-      <div class="product-home-latest-head">
-        <h3>آخر نتائج فحص مؤكدة</h3>
-        ${
-          latestMetrics.length > 0 && latestConfirmed?.dateLabel
-            ? `<span class="product-home-latest-date">${escapeHtml(latestConfirmed.dateLabel)}</span>`
-            : `<button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="history">عرض السجل</button>`
-        }
-      </div>
-      ${
-        latestMetrics.length > 0
-          ? `<div class="product-home-latest-grid">${latestMetrics.join('')}</div>`
-          : `<p class="product-home-latest-empty">لا توجد نتائج فحص مؤكدة بعد. عند إتمام أي فحص بحساسات الجهاز ستظهر نتائجه المؤكدة وتاريخه هنا.</p>`
-      }
-    </div>
+    ${noticeHtml}
 
     <div class="product-home-section-head">
       <h3>خدمات الفحص والمتابعة</h3>
+      ${
+        !deviceOnline && !activeExam
+          ? `<span class="product-home-offline-note">${escapeHtml(deviceStatusLabel)}</span>`
+          : ''
+      }
     </div>
 
     <div class="product-service-grid">
@@ -116,21 +148,27 @@ export function productHome({
         <span>${icon('exam')}</span>
         <strong>فحص شامل</strong>
         <small>قياس حرارة السطح والنبض وتشبع الأكسجين خطوة بخطوة مع توجيه مباشر</small>
+        ${offlineHintTag}
       </button>
-      <button type="button" class="product-service" data-action="start-scoped-exam" data-exam-scope="temperature">
+      <button type="button" class="product-service ${!deviceOnline && !activeExam ? 'is-device-offline' : ''}" data-action="start-scoped-exam" data-exam-scope="temperature">
         <span>${icon('temperature')}</span>
         <strong>قياس الحرارة</strong>
         <small>قياس حرارة السطح بالأشعة تحت الحمراء بشكل مخصص وسريع</small>
+        ${offlineHintTag}
       </button>
-      <button type="button" class="product-service" data-action="start-scoped-exam" data-exam-scope="pulse">
+      <button type="button" class="product-service ${!deviceOnline && !activeExam ? 'is-device-offline' : ''}" data-action="start-scoped-exam" data-exam-scope="pulse">
         <span>${icon('pulse')}</span>
         <strong>قياس نبض القلب</strong>
-        <small>متابعة معدل النبض التجريبي بوضع الإصبع بثبات على الحساس</small>
+        <small>يُقاس مع تشبع الأكسجين في دورة واحدة عبر حساس الإصبع المشترك</small>
+        <em class="product-service-tag">حساس ودورة قياس مشتركة (النبض + الأكسجين)</em>
+        ${offlineHintTag}
       </button>
-      <button type="button" class="product-service" data-action="start-scoped-exam" data-exam-scope="pulse">
+      <button type="button" class="product-service ${!deviceOnline && !activeExam ? 'is-device-offline' : ''}" data-action="start-scoped-exam" data-exam-scope="pulse">
         <span>${icon('oxygen')}</span>
         <strong>قياس تشبع الأكسجين</strong>
-        <small>تقدير نسبة تشبع الأكسجين التجريبي عبر حساس النبض والأكسجين</small>
+        <small>يُقاس مع نبض القلب في دورة واحدة عبر حساس الإصبع المشترك</small>
+        <em class="product-service-tag">حساس ودورة قياس مشتركة (النبض + الأكسجين)</em>
+        ${offlineHintTag}
       </button>
       <button type="button" class="product-service" data-action="mobile-tab" data-tab="chat">
         <span>${icon('chat')}</span>
@@ -142,6 +180,18 @@ export function productHome({
         <strong>السجل والملخصات</strong>
         <small>استعراض نتائج الفحوصات السابقة وملخصات محادثاتك الصوتية</small>
       </button>
+    </div>
+
+    <div class="product-home-latest" aria-label="آخر نتائج مؤكدة">
+      <div class="product-home-latest-head">
+        <h3>آخر نتائج فحص مؤكدة</h3>
+        ${
+          latestMetrics.length > 0 && latestConfirmed?.dateLabel
+            ? `<span class="product-home-latest-date">${escapeHtml(latestConfirmed.dateLabel)}</span>`
+            : `<button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="history">عرض السجل</button>`
+        }
+      </div>
+      ${latestBodyHtml}
     </div>
 
     <div class="product-home-footer">

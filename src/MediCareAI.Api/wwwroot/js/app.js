@@ -28,6 +28,8 @@ import {
   buildAuthoritativeResultNarration,
   extractAuthoritativeScopedMetrics,
   extractRecentSymptomsAr,
+  resolveLatestConfirmedExam,
+  validateConfirmedCompletedSnapshot,
 } from './examNarration.js';
 import { createSimulationHubClient } from './realtime.js';
 import { assessReading } from './reliability.js';
@@ -170,6 +172,10 @@ export function mountApp(root, deps = {}) {
     voiceEmergencyActive: false,
     voiceInterruptedUntilMs: 0,
     lastCompletedSnapshot: null,
+    latestConfirmedExam: null,
+    latestConfirmedExamStatus: 'idle', // idle | loading | ready | empty | error
+    latestConfirmedExamError: null,
+    homeExamNotice: null, // null | { kind: 'no_device' | 'offline', message: string }
     showHistoricalResults: false,
 
     // Persistent user preferences & structured conversation summaries (opt-in, user-isolated)
@@ -193,7 +199,9 @@ export function mountApp(root, deps = {}) {
   let authEpoch = 0;
   let deviceLoadSeq = 0;
   let sessionLoadSeq = 0;
+  let latestConfirmedLoadSeq = 0;
   let summaryLoadSeq = 0;
+  let examStartInFlight = false;
   let sttSeq = 0;
   let ttsSeq = 0;
   let activeSttOp = null;
@@ -626,6 +634,86 @@ export function mountApp(root, deps = {}) {
     return true;
   }
 
+  function applyConfirmedCompletedSnapshot(snap, session = null) {
+    const expectedDeviceId = session?.deviceId ?? snap?.deviceId ?? state.selectedDeviceId;
+    const validated = validateConfirmedCompletedSnapshot(snap, expectedDeviceId, session);
+    if (!validated.valid) return false;
+    const rec = validated.record;
+    if (rec.deviceId === state.selectedDeviceId) {
+      const current = state.latestConfirmedExam;
+      if (!current || current.deviceId !== rec.deviceId || rec.endedAtMs >= current.endedAtMs) {
+        state.latestConfirmedExam = rec;
+      }
+      state.latestConfirmedExamStatus = 'ready';
+      state.latestConfirmedExamError = null;
+    }
+    return true;
+  }
+
+  async function loadLatestConfirmedExamForDevice(deviceId, sessions, opEpoch = authEpoch) {
+    const seq = ++latestConfirmedLoadSeq;
+    if (!deviceId) {
+      state.latestConfirmedExam = null;
+      state.latestConfirmedExamStatus = 'empty';
+      state.latestConfirmedExamError = null;
+      if (!destroyed && opEpoch === authEpoch) render();
+      return;
+    }
+
+    const switchingDevice = state.latestConfirmedExam?.deviceId !== deviceId;
+    if (switchingDevice) {
+      state.latestConfirmedExam = null;
+      state.latestConfirmedExamStatus = 'loading';
+      state.latestConfirmedExamError = null;
+    }
+
+    const isStale = () =>
+      destroyed ||
+      opEpoch !== authEpoch ||
+      seq !== latestConfirmedLoadSeq ||
+      state.selectedDeviceId !== deviceId;
+
+    try {
+      const res = await resolveLatestConfirmedExam(
+        deviceId,
+        sessions,
+        (sid) => api.getSessionSnapshot(sid),
+        { maxCandidates: 6, isStale },
+      );
+      if (isStale() || res.status === 'stale') return;
+
+      if (res.status === 'ready' && res.record) {
+        const current = state.latestConfirmedExam;
+        if (!current || current.deviceId !== deviceId || res.record.endedAtMs >= current.endedAtMs) {
+          state.latestConfirmedExam = res.record;
+        }
+        state.latestConfirmedExamStatus = 'ready';
+        state.latestConfirmedExamError = null;
+      } else if (res.status === 'error') {
+        if (!state.latestConfirmedExam || state.latestConfirmedExam.deviceId !== deviceId) {
+          state.latestConfirmedExam = null;
+          state.latestConfirmedExamStatus = 'error';
+          state.latestConfirmedExamError = res.error;
+        }
+      } else {
+        if (!state.latestConfirmedExam || state.latestConfirmedExam.deviceId !== deviceId) {
+          state.latestConfirmedExam = null;
+          state.latestConfirmedExamStatus = 'empty';
+          state.latestConfirmedExamError = null;
+        }
+      }
+    } catch (err) {
+      if (isStale()) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      if (!state.latestConfirmedExam || state.latestConfirmedExam.deviceId !== deviceId) {
+        state.latestConfirmedExam = null;
+        state.latestConfirmedExamStatus = 'error';
+        state.latestConfirmedExamError = 'تعذر تحميل آخر نتائج الفحص المؤكدة حاليًا. تحقق من الاتصال ثم أعد المحاولة.';
+      }
+    }
+    if (!isStale()) render();
+  }
+
   async function completeExamAndNarrateResults(sessionId, opEpoch = authEpoch) {
     if (!productExperience || !sessionId || destroyed || opEpoch !== authEpoch || state.voiceEmergencyActive) return;
     if (autoFinishInFlightSessionId === sessionId || autoFinishedSessionIds.has(sessionId)) return;
@@ -668,6 +756,7 @@ export function mountApp(root, deps = {}) {
       if (snap) {
         state.lastCompletedSnapshot = snap;
         state.showHistoricalResults = Boolean(narration.hasConfirmedResults);
+        applyConfirmedCompletedSnapshot(snap, updated);
       }
       if (voiceSocket.isConnected()) {
         voiceSocket.updateConfig({ sessionId: updated.id, linkExamId: updated.id });
@@ -726,69 +815,137 @@ export function mountApp(root, deps = {}) {
     }
   }
 
-  async function startProductExamFlow(scope = 'full', opEpoch = authEpoch) {
+  async function launchScopedProductExam(
+    rawScope = 'full',
+    { fromUserGesture = true, opEpoch = authEpoch } = {},
+  ) {
     if (!productExperience || destroyed || opEpoch !== authEpoch) return;
+    if (examStartInFlight || state.busyAction !== null) return;
+
+    const scope = rawScope === 'temperature' || rawScope === 'pulse' ? rawScope : 'full';
     clearExamOffer();
+
     const dev = selectedDevice();
     if (!dev || !dev.active) {
-      speakVoiceAssistant('لا يوجد جهاز فحص نشط محدد حاليًا. يرجى التحقق من إعدادات الجهاز أولًا.', {
-        resumeAfter: true,
-        allowCloud: true,
-        priority: SPEECH_PRIORITY.COMMAND,
-      });
-      return;
-    }
-    if (dev.connectionStatus !== 'online') {
-      speakVoiceAssistant('جهاز الفحص غير متصل حاليًا. يرجى التأكد من تشغيل الجهاز ثم المحاولة مجددًا.', {
-        resumeAfter: true,
-        allowCloud: true,
-        priority: SPEECH_PRIORITY.COMMAND,
-      });
-      return;
-    }
-
-    // Engage full-cycle mic suspension BEFORE creating the session or speaking the opening phrase.
-    state.examVoiceCyclePhase = 'starting';
-    state.voiceEmergencyActive = false;
-    state.showHistoricalResults = false;
-    syncExamMicSuspension(true);
-    examGuidance.reset();
-    examGuidance.setScope?.(scope);
-
-    if (!activeSession()) {
-      await handleStartSession({ preserveVoiceConversation: true, scope, skipAutoOrchestrate: true });
-      if (destroyed || opEpoch !== authEpoch) return;
-      if (state.sessionError || !activeSession()) {
-        state.examVoiceCyclePhase = null;
-        syncExamMicSuspension(false);
-        const errMsg = state.sessionError
-          ? `تعذر بدء جلسة الفحص: ${state.sessionError}`
-          : 'تعذر بدء جلسة الفحص حاليًا.';
-        speakVoiceAssistant(errMsg, {
+      const msg = 'لا يوجد جهاز فحص مفعّل حاليًا. افتح الإعدادات لتسجيل جهاز فحص أو تفعيله قبل بدء الفحص.';
+      state.homeExamNotice = { kind: 'no_device', message: msg };
+      if (!fromUserGesture && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+        speakVoiceAssistant(msg, {
           resumeAfter: true,
           allowCloud: true,
           priority: SPEECH_PRIORITY.COMMAND,
         });
-        return;
+      } else {
+        state.sessionError = msg;
+        render();
       }
-    } else {
-      state.conversationExamSessionId = activeSession().id;
-      syncVoiceSocketConfig();
+      return;
+    }
+    if (dev.connectionStatus !== 'online') {
+      const msg = 'جهاز الفحص غير متصل حاليًا. يرجى تشغيل الجهاز والتأكد من اتصاله بالشبكة ثم المحاولة مجددًا.';
+      state.homeExamNotice = { kind: 'offline', message: msg };
+      if (!fromUserGesture && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+        speakVoiceAssistant(msg, {
+          resumeAfter: true,
+          allowCloud: true,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      } else {
+        state.sessionError = msg;
+        render();
+      }
+      return;
     }
 
-    if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
-      state.voiceExamStep = 'presence';
-      speakVoiceAssistant(PRODUCT_IDENTITY.examStartPhraseAr, {
-        resumeAfter: false,
-        allowCloud: true,
-        priority: SPEECH_PRIORITY.COMMAND,
-        cacheable: true,
-        examRole: 'exam_intro',
-      });
-    } else {
-      state.examVoiceCyclePhase = 'guiding';
+    state.homeExamNotice = null;
+
+    // Never create duplicate sessions if an examination is already active; switch to Robot & resume lifecycle.
+    if (activeSession()) {
+      state.mobileTab = 'voice';
+      state.conversationExamSessionId = activeSession().id;
+      syncVoiceSocketConfig();
+      render();
+      if (!state.voiceAssistantActive && !state.voiceUserStopped && !state.voiceAssistantMuted) {
+        await autoInitializeVoiceExperience(opEpoch, { fromUserGesture, skipGreeting: true });
+        if (destroyed || opEpoch !== authEpoch || state.mobileTab !== 'voice') return;
+      }
       processExamOrchestration();
+      return;
     }
+
+    examStartInFlight = true;
+    try {
+      state.mobileTab = 'voice';
+      state.voiceEmergencyActive = false;
+      state.showHistoricalResults = false;
+      // Engage full-cycle mic suspension BEFORE voice initialization, session creation, or exam intro.
+      state.examVoiceCyclePhase = 'starting';
+      syncExamMicSuspension(true);
+      examGuidance.reset();
+      examGuidance.setScope?.(scope);
+      render();
+
+      // Unified voice initialization (same rules as navigating to Robot tab, skipping welcome greeting
+      // so the exam intro/guidance never collides with the session greeting).
+      if (!state.voiceAssistantActive && !state.voiceUserStopped && !state.voiceAssistantMuted) {
+        await autoInitializeVoiceExperience(opEpoch, { fromUserGesture, skipGreeting: true });
+        if (destroyed || opEpoch !== authEpoch) return;
+        if (state.mobileTab !== 'voice') {
+          state.examVoiceCyclePhase = null;
+          syncExamMicSuspension(false);
+          return;
+        }
+        // Re-assert exam mic suspension idempotently after WSS/mic setup.
+        syncExamMicSuspension(true);
+      }
+
+      if (!activeSession()) {
+        await handleStartSession({ preserveVoiceConversation: true, scope, skipAutoOrchestrate: true });
+        if (destroyed || opEpoch !== authEpoch) return;
+        if (state.sessionError || !activeSession()) {
+          state.examVoiceCyclePhase = null;
+          syncExamMicSuspension(false);
+          const errMsg = state.sessionError
+            ? `تعذر بدء جلسة الفحص: ${state.sessionError}`
+            : 'تعذر بدء جلسة الفحص حاليًا.';
+          if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+            speakVoiceAssistant(errMsg, {
+              resumeAfter: true,
+              allowCloud: true,
+              priority: SPEECH_PRIORITY.COMMAND,
+            });
+          } else {
+            state.voiceCaption = errMsg;
+            render();
+          }
+          return;
+        }
+      } else {
+        state.conversationExamSessionId = activeSession().id;
+        syncVoiceSocketConfig();
+      }
+
+      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+        state.voiceExamStep = 'presence';
+        speakVoiceAssistant(PRODUCT_IDENTITY.examStartPhraseAr, {
+          resumeAfter: false,
+          allowCloud: true,
+          priority: SPEECH_PRIORITY.COMMAND,
+          cacheable: true,
+          examRole: 'exam_intro',
+        });
+      } else {
+        // Voice paused/muted/consent-pending/unsupported: show clear visual step instructions immediately.
+        state.examVoiceCyclePhase = 'guiding';
+        processExamOrchestration();
+      }
+    } finally {
+      examStartInFlight = false;
+    }
+  }
+
+  async function startProductExamFlow(scope = 'full', opEpoch = authEpoch) {
+    return launchScopedProductExam(scope, { fromUserGesture: false, opEpoch });
   }
 
   function processExamOrchestration() {
@@ -889,6 +1046,7 @@ export function mountApp(root, deps = {}) {
         examRole: isStepInstruction ? 'step_instruction' : null,
       });
     } else {
+      state.voiceCaption = cue.text;
       updateProductRobot();
     }
   }
@@ -2067,7 +2225,10 @@ export function mountApp(root, deps = {}) {
     return micOk;
   }
 
-  async function autoInitializeVoiceExperience(opEpoch = authEpoch, { fromUserGesture = false, skipConsentPrompt = false } = {}) {
+  async function autoInitializeVoiceExperience(
+    opEpoch = authEpoch,
+    { fromUserGesture = false, skipConsentPrompt = false, skipGreeting = false } = {},
+  ) {
     if (
       !productExperience ||
       destroyed ||
@@ -2180,14 +2341,18 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantActive = true;
       state.voiceAssistantMuted = false;
       state.voiceAssistantError = null;
-      state.voiceAssistantStatus = wsMicActive ? 'listening' : 'ready';
+      state.voiceAssistantStatus = wsMicActive && !micSuspension.isSuspended() ? 'listening' : 'ready';
       coordinator.setState(state.voiceAssistantStatus);
       refreshSpeechDiagnostics();
       render();
 
-      // 6. Auto-greet ONCE per authenticated session (independent of ESP32 connection state!).
+      // 6. Auto-greet ONCE per authenticated session (independent of ESP32 connection state),
+      // unless we are explicitly starting/continuing a guided examination.
       const greetKey = 'medicare_voice_session_greeted';
-      if (readSessionFlag(greetKey) !== '1') {
+      const suppressGreeting = Boolean(skipGreeting || activeSession() || state.examVoiceCyclePhase === 'starting');
+      if (suppressGreeting) {
+        writeSessionFlag(greetKey, '1');
+      } else if (readSessionFlag(greetKey) !== '1') {
         writeSessionFlag(greetKey, '1');
         state.voiceExamStep = 'greeting';
         markExamOfferActive(serverNowMs());
@@ -2200,8 +2365,8 @@ export function mountApp(root, deps = {}) {
         return;
       }
 
-      // Already greeted earlier in this session: resume continuous listening directly (unless exam cycle holds mic).
-      if (activeSession()) processExamOrchestration();
+      // Already greeted earlier in this session (or exam launch): resume listening unless exam cycle holds mic.
+      if (activeSession() && state.examVoiceCyclePhase !== 'starting') processExamOrchestration();
       if (!wsMicActive && state.voiceAssistantStatus !== 'speaking' && !micSuspension.isSuspended()) {
         startVoiceAssistantListening();
       }
@@ -2272,6 +2437,8 @@ export function mountApp(root, deps = {}) {
     authEpoch += 1;
     deviceLoadSeq += 1;
     sessionLoadSeq += 1;
+    latestConfirmedLoadSeq += 1;
+    examStartInFlight = false;
     voice.dispose();
     clearSignedInState();
     state.loginError = loginErrorMessage;
@@ -2327,10 +2494,14 @@ export function mountApp(root, deps = {}) {
   async function loadDeviceContext(deviceId, opEpoch = authEpoch) {
     const devSeq = ++deviceLoadSeq;
     if (!deviceId) {
+      latestConfirmedLoadSeq += 1;
       state.sessions = [];
       state.selectedSessionId = null;
       state.selectedSessionDetails = null;
       state.deviceReadingsHistory = [];
+      state.latestConfirmedExam = null;
+      state.latestConfirmedExamStatus = 'empty';
+      state.latestConfirmedExamError = null;
       render();
       return;
     }
@@ -2356,11 +2527,19 @@ export function mountApp(root, deps = {}) {
         resetSessionVoiceAndErrors();
       }
       state.selectedSessionId = nextSessionId;
-      await loadSessionContext(nextSessionId, opEpoch);
+      await Promise.all([
+        loadSessionContext(nextSessionId, opEpoch),
+        loadLatestConfirmedExamForDevice(deviceId, deviceSessions, opEpoch),
+      ]);
     } catch (err) {
-      if (destroyed || opEpoch !== authEpoch) return;
+      if (destroyed || opEpoch !== authEpoch || devSeq !== deviceLoadSeq || state.selectedDeviceId !== deviceId) return;
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
       state.sessionError = err instanceof Error ? err.message : 'تعذر تحميل بيانات الجهاز.';
+      if (!state.latestConfirmedExam || state.latestConfirmedExam.deviceId !== deviceId) {
+        state.latestConfirmedExam = null;
+        state.latestConfirmedExamStatus = 'error';
+        state.latestConfirmedExamError = 'تعذر تحميل آخر نتائج الفحص المؤكدة حاليًا. تحقق من الاتصال ثم أعد المحاولة.';
+      }
       render();
     }
   }
@@ -2405,6 +2584,10 @@ export function mountApp(root, deps = {}) {
           render();
         }
         if (device.deviceId === state.selectedDeviceId) {
+          if (device.active && device.connectionStatus === 'online' && state.homeExamNotice) {
+            state.homeExamNotice = null;
+            render();
+          }
           if (!maybeGreetConnectedDevice()) {
             maybeTriggerExamGuidance();
           }
@@ -2439,6 +2622,9 @@ export function mountApp(root, deps = {}) {
           }
           void loadSessionContext(session.id, hubEpoch).then(() => maybeTriggerExamGuidance());
         } else {
+          if (session.status === 'completed') {
+            void loadLatestConfirmedExamForDevice(session.deviceId, state.sessions, hubEpoch);
+          }
           if (productExperience) {
             processExamOrchestration();
           }
@@ -2677,6 +2863,11 @@ export function mountApp(root, deps = {}) {
     state.voiceEmergencyActive = false;
     state.voiceInterruptedUntilMs = 0;
     state.lastCompletedSnapshot = null;
+    state.latestConfirmedExam = null;
+    state.latestConfirmedExamStatus = 'idle';
+    state.latestConfirmedExamError = null;
+    state.homeExamNotice = null;
+    examStartInFlight = false;
     state.showHistoricalResults = false;
     state.userPreferences = {
       autoSaveVoiceSummaries: false,
@@ -3016,10 +3207,13 @@ export function mountApp(root, deps = {}) {
           const snap = await api.getSessionSnapshot(updated.id);
           if (!destroyed && opEpoch === authEpoch && snap?.hasConfirmedStableMeasurement) {
             state.lastCompletedSnapshot = snap;
+            applyConfirmedCompletedSnapshot(snap, updated);
           }
         } catch {}
       } else {
-        state.lastCompletedSnapshot = null;
+        if (state.lastCompletedSnapshot?.sessionId === updated.id) {
+          state.lastCompletedSnapshot = null;
+        }
         if (state.conversationExamSessionId === updated.id) {
           state.conversationExamSessionId = null;
         }
@@ -3859,8 +4053,21 @@ export function mountApp(root, deps = {}) {
           productExperience && !active
             ? `<div class="product-exam-quickbar" aria-label="اختيار نوع الفحص">
                 <button type="button" class="btn btn-secondary btn-sm" data-action="start-scoped-exam" data-exam-scope="temperature" ${!canStart ? 'disabled' : ''}>قياس الحرارة فقط</button>
-                <button type="button" class="btn btn-secondary btn-sm" data-action="start-scoped-exam" data-exam-scope="pulse" ${!canStart ? 'disabled' : ''}>قياس النبض والأكسجين فقط</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="start-scoped-exam" data-exam-scope="pulse" ${!canStart ? 'disabled' : ''}>قياس النبض وتشبع الأكسجين معًا</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="voice">العودة إلى ${PRODUCT_IDENTITY.publicNameAr}</button>
+              </div>`
+            : ''
+        }
+
+        ${
+          productExperience && !active && (!dev || !dev.active || dev.connectionStatus !== 'online')
+            ? `<div class="alert alert-warn" role="status">
+                <strong>${!dev || !dev.active ? 'لا يوجد جهاز فحص مفعّل:' : 'جهاز الفحص غير متصل حاليًا:'}</strong>
+                ${
+                  !dev || !dev.active
+                    ? 'افتح الإعدادات لتسجيل جهاز فحص أو تفعيله قبل بدء الفحص.'
+                    : 'شغّل جهاز ESP32 وتأكّد من اتصاله بالشبكة، ثم أعد المحاولة.'
+                }
               </div>`
             : ''
         }
@@ -5188,28 +5395,31 @@ export function mountApp(root, deps = {}) {
       updateMobileTabsAndSlots();
       if (productExperience) {
         const dev = selectedDevice();
-        const latestSnap =
-          state.lastCompletedSnapshot?.deviceId === dev?.deviceId
-            ? state.lastCompletedSnapshot
-            : state.selectedSessionDetails?.session?.status === 'completed'
-              ? state.selectedSessionDetails.snapshot
-              : null;
-        const confirmedHome = latestSnap ? extractAuthoritativeScopedMetrics(latestSnap, 'full') : null;
-        const latestConfirmed =
-          confirmedHome?.hasConfirmedResults
+        const hasActiveDevice = Boolean(dev?.active);
+        const deviceOnline = Boolean(dev?.active && dev.connectionStatus === 'online');
+        const authoritativeLatest =
+          dev?.deviceId &&
+          state.latestConfirmedExam &&
+          state.latestConfirmedExam.deviceId === dev.deviceId &&
+          state.latestConfirmedExam.sessionStatus === 'completed'
             ? {
-                ...confirmedHome.values,
-                dateLabel: formatUtcTimestamp(latestSnap.endedAtUtc ?? latestSnap.startedAtUtc),
+                ...state.latestConfirmedExam.values,
+                sessionId: state.latestConfirmedExam.sessionId,
+                dateLabel: formatUtcTimestamp(state.latestConfirmedExam.endedAtUtc),
               }
             : null;
         setHtmlIfChanged(
           root.querySelector('#panel-slot-home'),
           productHome({
             username: state.auth?.username ?? '',
-            deviceOnline: Boolean(dev?.active && dev.connectionStatus === 'online'),
+            hasActiveDevice,
+            deviceOnline,
             activeExam: Boolean(activeSession()),
             summariesCount: state.conversationSummaries.length,
-            latestConfirmed,
+            latestConfirmed: authoritativeLatest,
+            latestConfirmedStatus: state.latestConfirmedExamStatus,
+            latestConfirmedError: state.latestConfirmedExamError,
+            examNotice: deviceOnline ? null : state.homeExamNotice,
           }),
         );
         const capSettingsInput = root.querySelector('#settings-captions-toggle');
@@ -5253,18 +5463,13 @@ export function mountApp(root, deps = {}) {
       case 'start-scoped-exam': {
         const rawScope = target.dataset.examScope;
         const scope = rawScope === 'temperature' || rawScope === 'pulse' ? rawScope : 'full';
-        const dev = selectedDevice();
-        const online = Boolean(dev?.active && dev.connectionStatus === 'online');
-        if (activeSession() || !online) {
-          state.mobileTab = 'exam';
-          render();
-          break;
-        }
-        state.mobileTab = 'voice';
-        render();
-        void handleStartSession({ scope });
+        void launchScopedProductExam(scope, { fromUserGesture: true });
         break;
       }
+      case 'dismiss-home-notice':
+        state.homeExamNotice = null;
+        render();
+        break;
       case 'mobile-tab': {
         const nextTab = target.dataset.tab;
         if (nextTab && nextTab !== state.mobileTab) {
@@ -5428,6 +5633,11 @@ export function mountApp(root, deps = {}) {
         if (deviceId && deviceId !== state.selectedDeviceId) {
           clearExamOffer();
           resetSessionVoiceAndErrors();
+          latestConfirmedLoadSeq += 1;
+          state.latestConfirmedExam = null;
+          state.latestConfirmedExamStatus = 'loading';
+          state.latestConfirmedExamError = null;
+          state.homeExamNotice = null;
           state.deviceError = null;
           state.sessionError = null;
           state.chatError = null;
@@ -5453,7 +5663,11 @@ export function mountApp(root, deps = {}) {
         if (target.dataset.deviceId) void handleRevokeDevice(target.dataset.deviceId);
         break;
       case 'start-session':
-        void handleStartSession({ preserveVoiceConversation: productExperience, scope: 'full' });
+        if (productExperience) {
+          void launchScopedProductExam('full', { fromUserGesture: true });
+        } else {
+          void handleStartSession({ preserveVoiceConversation: false, scope: 'full' });
+        }
         break;
       case 'retry-exam-step': {
         const retryCue = examGuidance.retryStep?.(serverNowMs());

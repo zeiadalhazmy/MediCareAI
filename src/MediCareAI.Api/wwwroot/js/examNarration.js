@@ -251,3 +251,133 @@ export function buildAuthoritativeResultNarration(
     spokenText: sentences.join(' '),
   };
 }
+
+/**
+ * Authoritatively validates that an ExamResultSnapshot belongs to the selected device,
+ * comes from a genuinely completed session with a valid completion timestamp, and contains
+ * at least one confirmed-stable measurement (never active, cancelled, or unconfirmed data).
+ */
+export function validateConfirmedCompletedSnapshot(snapshot, expectedDeviceId, expectedSession = null) {
+  if (!snapshot || typeof snapshot !== 'object') return { valid: false, record: null };
+  if (!expectedDeviceId || typeof expectedDeviceId !== 'string') return { valid: false, record: null };
+
+  const sessionId = typeof snapshot.sessionId === 'string' ? snapshot.sessionId : '';
+  const deviceId = typeof snapshot.deviceId === 'string' ? snapshot.deviceId : '';
+  const sessionStatus = typeof snapshot.sessionStatus === 'string' ? snapshot.sessionStatus : '';
+
+  if (!sessionId || deviceId !== expectedDeviceId || sessionStatus !== 'completed') {
+    return { valid: false, record: null };
+  }
+
+  if (expectedSession) {
+    if (
+      expectedSession.id !== sessionId ||
+      expectedSession.deviceId !== expectedDeviceId ||
+      expectedSession.status !== 'completed'
+    ) {
+      return { valid: false, record: null };
+    }
+  }
+
+  const endedAtUtc = snapshot.endedAtUtc ?? expectedSession?.endedAtUtc ?? null;
+  const endedAtMs = endedAtUtc ? Date.parse(endedAtUtc) : NaN;
+  if (!Number.isFinite(endedAtMs)) {
+    return { valid: false, record: null };
+  }
+
+  const projected = extractAuthoritativeScopedMetrics(snapshot, 'full');
+  if (!projected.hasConfirmedResults) {
+    return { valid: false, record: null };
+  }
+
+  return {
+    valid: true,
+    record: {
+      sessionId,
+      deviceId,
+      sessionStatus: 'completed',
+      startedAtUtc: snapshot.startedAtUtc ?? expectedSession?.startedAtUtc ?? null,
+      endedAtUtc,
+      endedAtMs,
+      values: projected.values,
+      confirmedFields: projected.confirmedFields,
+      snapshot,
+    },
+  };
+}
+
+/**
+ * Filters and sorts completed examination sessions for a specific device from newest to oldest,
+ * bounded to a small maximum so client resolution never issues unbounded snapshot requests.
+ */
+export function getCompletedSessionCandidates(sessions, deviceId, maxCandidates = 6) {
+  if (!deviceId || !Array.isArray(sessions) || maxCandidates <= 0) return [];
+  const cap = Math.max(1, Math.min(20, Number(maxCandidates) || 6));
+  return sessions
+    .filter(
+      (s) =>
+        s &&
+        typeof s.id === 'string' &&
+        s.id.length > 0 &&
+        s.deviceId === deviceId &&
+        s.status === 'completed' &&
+        Number.isFinite(Date.parse(s.endedAtUtc ?? '')),
+    )
+    .sort((a, b) => {
+      const endDiff = Date.parse(b.endedAtUtc) - Date.parse(a.endedAtUtc);
+      if (endDiff !== 0) return endDiff;
+      const startA = Date.parse(a.startedAtUtc ?? '') || 0;
+      const startB = Date.parse(b.startedAtUtc ?? '') || 0;
+      return startB - startA;
+    })
+    .slice(0, cap);
+}
+
+/**
+ * Resolves the newest authoritative completed examination with confirmed-stable results
+ * for `deviceId`, completely independent of whichever session is selected in History.
+ * Distinguishes `'ready'`, `'empty'`, `'error'`, and `'stale'` (superseded by device switch/logout).
+ */
+export async function resolveLatestConfirmedExam(
+  deviceId,
+  sessions,
+  fetchSnapshot,
+  { maxCandidates = 6, isStale = () => false } = {},
+) {
+  if (isStale()) return { status: 'stale', record: null, error: null };
+  if (!deviceId || typeof fetchSnapshot !== 'function') {
+    return { status: 'empty', record: null, error: null };
+  }
+
+  const candidates = getCompletedSessionCandidates(sessions, deviceId, maxCandidates);
+  if (candidates.length === 0) {
+    return { status: 'empty', record: null, error: null };
+  }
+
+  let hadError = false;
+  for (const candidate of candidates) {
+    if (isStale()) return { status: 'stale', record: null, error: null };
+    let snap = null;
+    try {
+      snap = await fetchSnapshot(candidate.id);
+    } catch (err) {
+      if (err?.status === 401) throw err;
+      hadError = true;
+      continue;
+    }
+    if (isStale()) return { status: 'stale', record: null, error: null };
+    const validated = validateConfirmedCompletedSnapshot(snap, deviceId, candidate);
+    if (validated.valid) {
+      return { status: 'ready', record: validated.record, error: null };
+    }
+  }
+
+  if (hadError) {
+    return {
+      status: 'error',
+      record: null,
+      error: 'تعذر تحميل آخر نتائج الفحص المؤكدة حاليًا. تحقق من الاتصال ثم أعد المحاولة.',
+    };
+  }
+  return { status: 'empty', record: null, error: null };
+}

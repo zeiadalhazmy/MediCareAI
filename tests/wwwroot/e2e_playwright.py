@@ -1280,8 +1280,310 @@ def main() -> int:
                 8.0,
                 "Hands-free listening must resume automatically after result narration ends",
             )
-            # Stop voice cleanly before proceeding to Settings/History/Mobile checks
+            # Stop voice cleanly before proceeding to P22-R01 & Settings/History/Mobile checks
             view.locator("#voice-activate-btn").click()
+
+            # P22-R01 (FIX-02): Authoritative Latest Confirmed Exam on Home
+            # 1. Home shows confirmed results (36.7 C, 76 bpm, 98%) from just-completed P17 exam
+            view.locator(".product-nav-home").click()
+            view.locator(".product-home-latest").wait_for(state="visible", timeout=5000)
+            wait_until(
+                view,
+                lambda: "36.7" in view.locator(".product-home-latest").inner_text()
+                and "76" in view.locator(".product-home-latest").inner_text()
+                and "98" in view.locator(".product-home-latest").inner_text(),
+                8.0,
+                "Expected authoritative confirmed exam results (36.7, 76, 98) on Home",
+            )
+
+            # 2. Selecting an older/cancelled session in History MUST NOT alter Home's latest confirmed card
+            view.locator(".product-nav-history").click()
+            view.locator("[data-action='select-session']").first.wait_for(state="visible", timeout=5000)
+            sess_buttons = view.locator("[data-action='select-session']")
+            if sess_buttons.count() > 1:
+                sess_buttons.last.click()
+                view.wait_for_timeout(300)
+            view.locator(".product-nav-home").click()
+            view.locator(".product-home-latest").wait_for(state="visible", timeout=5000)
+            home_after_hist = view.locator(".product-home-latest").inner_text()
+            assert "36.7" in home_after_hist and "76" in home_after_hist and "98" in home_after_hist, (
+                f"History session selection must not overwrite Home latest confirmed results: {home_after_hist}"
+            )
+
+            # 3. Offline device clarity (FIX-03) & per-device isolation (FIX-02)
+            offline_dev_id = f"p22-offline-{int(time.time() * 1000) % 100000}"
+            reg_off = product.request.post(
+                f"{base_url}/api/v1/devices",
+                headers={"Content-Type": "application/json", "Origin": base_url},
+                data=json.dumps({"deviceId": offline_dev_id}),
+            )
+            assert reg_off.status in (200, 201), f"Failed to register temporary offline device: {reg_off.status}"
+            view.locator(".product-nav-devices").click()
+            adv_off = view.locator(".settings-advanced-details")
+            if adv_off.get_attribute("open") is None:
+                adv_off.locator("summary").click()
+            off_btn = view.locator(f"[data-action='select-device'][data-device-id='{offline_dev_id}']")
+            off_btn.wait_for(state="visible", timeout=10000)
+            off_btn.first.click()
+            view.locator(".product-nav-home").click()
+            view.locator(".product-home").wait_for(state="visible", timeout=5000)
+            wait_until(
+                view,
+                lambda: "لا توجد نتائج فحص مؤكدة بعد" in view.locator(".product-home-latest").inner_text(),
+                8.0,
+                "Offline device with no completed exams must show clean empty state (never leak another device's results)",
+            )
+            assert "36.7" not in view.locator(".product-home-latest").inner_text()
+            # Tapping a scoped exam on an offline device must display clear alert without creating a session
+            view.locator(".product-service[data-action='start-scoped-exam'][data-exam-scope='temperature']").click()
+            view.locator("#home-exam-notice").wait_for(state="visible", timeout=5000)
+            assert "غير متصل" in view.locator("#home-exam-notice").inner_text()
+
+            # 4. Full page reload + re-select args.device_id MUST recover authoritative 36.7/76/98 cleanly
+            #    (and also resets voiceUserStopped=false so FIX-01 auto-voice exam launch can be tested live!)
+            view.reload(wait_until="networkidle")
+            view.locator("#product-avatar").wait_for(state="visible", timeout=15000)
+            # Complete any initial greeting TTS after reload cleanly
+            view.wait_for_timeout(300)
+            finish_product_tts()
+            view.locator(".product-nav-devices").click()
+            adv_rel = view.locator(".settings-advanced-details")
+            if adv_rel.get_attribute("open") is None:
+                adv_rel.locator("summary").click()
+            rel_dev_btn = view.locator(f"[data-action='select-device'][data-device-id='{args.device_id}']")
+            rel_dev_btn.wait_for(state="visible", timeout=10000)
+            rel_dev_btn.first.click()
+            # Refresh device heartbeat so it is definitely online for FIX-01 live scoped tests
+            hb_rel = product.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            )
+            assert hb_rel.status == 200
+            view.locator(".product-nav-home").click()
+            view.locator(".product-home-latest").wait_for(state="visible", timeout=5000)
+            wait_until(
+                view,
+                lambda: "36.7" in view.locator(".product-home-latest").inner_text()
+                and "76" in view.locator(".product-home-latest").inner_text()
+                and "98" in view.locator(".product-home-latest").inner_text(),
+                10.0,
+                "Home must recover authoritative confirmed exam results after full page reload",
+            )
+
+            # 5. P22-R01 (FIX-01): Launch temperature-scoped exam directly from Home -> auto-initializes voice,
+            #    suspends mic BEFORE speaking, speaks intro + instructions without overlap, prevents duplicate sessions,
+            #    completes, narrates, resumes listening, and updates Home's authoritative latest confirmed card to 36.8 C!
+            sessions_before_scoped = len(
+                product.request.get(f"{base_url}/api/v1/simulation/sessions?deviceId={args.device_id}").json()
+            )
+            utts_before_home_temp = view.evaluate("window.__fakeUtterances.length")
+            # Fire two rapid clicks on the scoped exam card -> MUST create strictly ONE session (no duplicates!)
+            view.evaluate(
+                "() => { const b = document.querySelector(\".product-service[data-action='start-scoped-exam'][data-exam-scope='temperature']\"); b?.click(); b?.click(); }"
+            )
+            view.locator("#product-avatar").wait_for(state="visible", timeout=10000)
+            view.locator("#product-exam-links [data-action='cancel-session']").wait_for(state="visible", timeout=10000)
+            sessions_after_scoped = product.request.get(
+                f"{base_url}/api/v1/simulation/sessions?deviceId={args.device_id}"
+            ).json()
+            assert len(sessions_after_scoped) == sessions_before_scoped + 1, (
+                f"Rapid double-click must create strictly 1 session, got {len(sessions_after_scoped) - sessions_before_scoped}"
+            )
+            wait_until(
+                view,
+                lambda: "إيقاف المحادثة" in view.locator("#voice-activate-btn").inner_text(),
+                8.0,
+                "FIX-01: Launching scoped exam from Home must auto-activate voice assistant when allowed",
+            )
+            wait_until(
+                view,
+                lambda: "الاستماع متوقف مؤقتًا أثناء القياس" in view.locator("#product-voice-state").inner_text(),
+                6.0,
+                "FIX-01: Mic must be suspended BEFORE exam guidance and measurement",
+            )
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_home_temp}).some(u => (u.text || '').includes('بالتأكيد، لنبدأ الفحص'))"),
+                6.0,
+                "FIX-01: Exam intro must be spoken after launching temperature exam from Home",
+            )
+            # Confirm welcome greeting did NOT overlap exam launch
+            assert not view.evaluate(
+                f"() => window.__fakeUtterances.slice({utts_before_home_temp}).some(u => (u.text || '').includes('هل ترغب في إجراء فحص صحي'))"
+            ), "Welcome greeting must NOT overlap scoped exam launch from Home!"
+
+            hb_t = product.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            ).json()
+            temp_sid = (hb_t.get("activeSession") or {}).get("id")
+            assert temp_sid, f"Expected active temperature exam session: {hb_t}"
+
+            # Complete exam_intro -> presence instruction spoken
+            utts_t1 = view.evaluate("window.__fakeUtterances.length")
+            assert finish_one_tts_chunk(), "Expected exam_intro TTS to finish"
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_t1}).some(u => (u.text || '').includes('حساس الأجسام'))"),
+                6.0,
+                "Expected presence instruction after exam_intro",
+            )
+            assert finish_one_tts_chunk(), "Expected presence TTS to finish"
+            for idx in range(2):
+                r = product.request.post(
+                    f"{base_url}/api/v1/simulation/readings",
+                    headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                    data=json.dumps({
+                        "deviceId": args.device_id,
+                        "sessionId": temp_sid,
+                        "measurementId": f"p22-r01-pres-{idx}",
+                        "objectDetected": True,
+                    }),
+                )
+                assert r.status in (200, 201)
+                view.wait_for_timeout(180)
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_t1}).some(u => (u.text || '').includes('حساس الحرارة'))"),
+                8.0,
+                "Expected temperature instruction for temperature-scoped exam",
+            )
+            utts_t2 = view.evaluate("window.__fakeUtterances.length")
+            assert finish_one_tts_chunk(), "Expected temperature instruction TTS to finish"
+            for idx, val in enumerate([36.8, 36.8]):
+                r = product.request.post(
+                    f"{base_url}/api/v1/simulation/readings",
+                    headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                    data=json.dumps({
+                        "deviceId": args.device_id,
+                        "sessionId": temp_sid,
+                        "measurementId": f"p22-r01-temp-{idx}",
+                        "objectDetected": True,
+                        "temperatureC": val,
+                    }),
+                )
+                assert r.status in (200, 201)
+                view.wait_for_timeout(180)
+            # Temperature-only exam auto-finishes, narrates 36.8, and resumes listening after narration!
+            wait_until(
+                view,
+                lambda: view.locator("#product-exam-links [data-action='start-session']").count() == 1,
+                10.0,
+                "Expected temperature-scoped exam to auto-finish after stable readings",
+            )
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_t2}).some(u => (u.text || '').includes('36 فاصلة 8'))"),
+                8.0,
+                "Expected authoritative narration of 36.8 C",
+            )
+            recs_before_t_resume = view.evaluate("window.__fakeRecognitions.length")
+            finish_product_tts()
+            wait_until(
+                view,
+                lambda: "الاستماع متوقف مؤقتًا أثناء القياس" not in view.locator("#product-voice-state").inner_text(),
+                8.0,
+                "Mic suspension must lift after scoped exam result narration finishes",
+            )
+            wait_until(
+                view,
+                lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_t_resume}"),
+                8.0,
+                "Hands-free listening must resume automatically after scoped exam finishes",
+            )
+
+            # 6. Launch Pulse, Oxygen, and Full exams from Home -> verify each enters guided voice lifecycle cleanly
+            #    and cancelling preserves Home's authoritative 36.8 C results (FIX-01 + FIX-02)!
+            for selector, expected_step_label in [
+                (".product-service[data-action='start-scoped-exam'][data-exam-scope='pulse'] >> nth=0", "الخطوة 1 من 1"),
+                (".product-service[data-action='start-scoped-exam'][data-exam-scope='pulse'] >> nth=1", "الخطوة 1 من 1"),
+                (".product-home-cta-row [data-action='start-scoped-exam'][data-exam-scope='full']", "الخطوة 1 من 3"),
+            ]:
+                view.locator(".product-nav-home").click()
+                view.locator(".product-home-latest").wait_for(state="visible", timeout=5000)
+                assert "36.8" in view.locator(".product-home-latest").inner_text(), (
+                    "Home must preserve latest confirmed 36.8 C across subsequent exam starts/cancels"
+                )
+                utts_before_scoped = view.evaluate("window.__fakeUtterances.length")
+                view.locator(selector).click()
+                view.locator("#product-exam-links [data-action='cancel-session']").wait_for(state="visible", timeout=10000)
+                wait_until(
+                    view,
+                    lambda: "إيقاف المحادثة" in view.locator("#voice-activate-btn").inner_text()
+                    and "الاستماع متوقف مؤقتًا أثناء القياس" in view.locator("#product-voice-state").inner_text(),
+                    8.0,
+                    f"Scoped exam ({selector}) must activate voice and suspend mic cleanly",
+                )
+                wait_until(
+                    view,
+                    lambda prev=utts_before_scoped: view.evaluate(
+                        f"() => window.__fakeUtterances.slice({prev}).some(u => (u.text || '').includes('بالتأكيد، لنبدأ الفحص'))"
+                    ),
+                    6.0,
+                    f"Expected exam_intro utterance for {selector}",
+                )
+                assert finish_one_tts_chunk(), f"Expected exam_intro TTS to finish for {selector}"
+                wait_until(
+                    view,
+                    lambda lbl=expected_step_label: lbl in view.locator("#product-guided-progress").inner_text(),
+                    8.0,
+                    f"Expected {expected_step_label} after exam intro for {selector}",
+                )
+                finish_product_tts()
+                view.locator("#product-exam-links [data-action='cancel-session']").click()
+                view.locator("#product-exam-links [data-action='start-session']").wait_for(state="visible", timeout=10000)
+
+            # 7. Respect explicit user stop + visual instruction fallback (FIX-01)
+            view.locator("#voice-activate-btn").click()
+            wait_until(
+                view,
+                lambda: "ابدأ المحادثة" in view.locator("#voice-activate-btn").inner_text(),
+                5.0,
+                "Expected explicit voice stop before visual-fallback check",
+            )
+            view.locator(".product-nav-home").click()
+            view.locator(".product-home").wait_for(state="visible", timeout=5000)
+            # Cancelling earlier exams MUST have preserved 36.8 C on Home
+            assert "36.8" in view.locator(".product-home-latest").inner_text()
+            view.locator(".product-service[data-action='start-scoped-exam'][data-exam-scope='temperature']").click()
+            view.locator("#product-exam-links [data-action='cancel-session']").wait_for(state="visible", timeout=10000)
+            assert "ابدأ المحادثة" in view.locator("#voice-activate-btn").inner_text(), (
+                "Explicit user voice stop MUST be respected when launching exam from Home!"
+            )
+            wait_until(
+                view,
+                lambda: "الخطوة 1 من 2" in view.locator("#product-guided-progress").inner_text()
+                and "حساس الأجسام" in view.locator("#product-spoken-caption").inner_text(),
+                6.0,
+                "Clear visual instructions must appear in both progress banner and caption when voice is stopped",
+            )
+            view.locator("#product-exam-links [data-action='cancel-session']").click()
+            view.locator("#product-exam-links [data-action='start-session']").wait_for(state="visible", timeout=10000)
+
+            # 8. Explicit error vs empty state when snapshot API fails (FIX-02)
+            def fail_snapshot_route(route):
+                route.fulfill(status=503, content_type="application/json", body='{"error":"Snapshot unavailable"}')
+
+            view.route("**/api/v1/simulation/sessions/*/snapshot", fail_snapshot_route)
+            view.locator(".product-nav-devices").click()
+            adv_err = view.locator(".settings-advanced-details")
+            if adv_err.get_attribute("open") is None:
+                adv_err.locator("summary").click()
+            view.locator(f"[data-action='select-device'][data-device-id='{offline_dev_id}']").first.click()
+            view.wait_for_timeout(150)
+            view.locator(f"[data-action='select-device'][data-device-id='{args.device_id}']").first.click()
+            view.locator(".product-nav-home").click()
+            view.locator(".product-home-latest-error").wait_for(state="visible", timeout=8000)
+            assert "تعذر تحميل آخر نتائج الفحص المؤكدة" in view.locator(".product-home-latest-error").inner_text()
+            view.unroute("**/api/v1/simulation/sessions/*/snapshot", fail_snapshot_route)
+            # Trigger retry button -> recovers confirmed results cleanly!
+            view.locator(".product-home-latest-error [data-action='resync']").click()
+            wait_until(
+                view,
+                lambda: "36.8" in view.locator(".product-home-latest").inner_text(),
+                8.0,
+                "Retry action on Home error card must recover authoritative confirmed results",
+            )
 
         # P13-09 / P15: Verify persistent preferences in Settings (grouped & collapsible diagnostics) & Results/Summaries UX
         view.locator(".product-nav-devices").click()
@@ -1323,6 +1625,11 @@ def main() -> int:
         view.locator(".product-nav-home").click()
         view.locator(".product-home").wait_for(state="visible")
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Home horizontal overflow"
+        # P22-R01 (FIX-03): Exam services must be reachable above the fold on 390x844 mobile
+        mobile_services_top = view.evaluate("() => document.querySelector('.product-service-grid')?.getBoundingClientRect().top ?? 9999")
+        assert mobile_services_top < 540, f"Mobile exam services pushed too far down viewport: top={mobile_services_top}px"
+        home_mobile_text = view.locator(".product-home").inner_text()
+        assert "حساس ودورة قياس مشتركة" in home_mobile_text, "Shared Pulse+SpO2 sensor cycle must be clearly indicated"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p15-home-mobile.png"))
         view.locator(".product-nav-history").click()

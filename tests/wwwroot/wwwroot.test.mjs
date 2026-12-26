@@ -2489,3 +2489,168 @@ test('P22: product experience 2.0 unifies 5-tab navigation, real Home service hu
   const highTier = detectRenderTier({ navigator: { deviceMemory: 16, hardwareConcurrency: 12, userAgent: 'Chrome' }, innerWidth: 1920, devicePixelRatio: 2 });
   assert.ok(highTier.maxDpr <= 1.5 && highTier.activeFps <= 45, `Unexpected GPU budget: ${JSON.stringify(highTier)}`);
 });
+
+test('P22-R01 (FIX-02): authoritative latest confirmed examination validates device/status/endedAt, bounds requests, blocks stale races, and distinguishes empty vs error', async () => {
+  const {
+    validateConfirmedCompletedSnapshot,
+    getCompletedSessionCandidates,
+    resolveLatestConfirmedExam,
+  } = await import('../../src/MediCareAI.Api/wwwroot/js/examNarration.js');
+
+  const mkSnap = (overrides = {}) => ({
+    sessionId: 'sess-ok',
+    deviceId: 'esp32-a',
+    sessionStatus: 'completed',
+    startedAtUtc: '2026-12-26T10:00:00Z',
+    endedAtUtc: '2026-12-26T10:02:00Z',
+    surfaceTemperatureC: { value: 36.6, provenance: 'confirmed_stable' },
+    heartRateBpm: { value: 74, provenance: 'confirmed_stable' },
+    spo2Percent: { value: 98, provenance: 'confirmed_stable' },
+    ...overrides,
+  });
+
+  // 1. Strict validation rejects active, cancelled, wrong device, missing endedAt, and unconfirmed single_reading
+  assert.equal(validateConfirmedCompletedSnapshot(mkSnap({ sessionStatus: 'active' }), 'esp32-a').valid, false);
+  assert.equal(validateConfirmedCompletedSnapshot(mkSnap({ sessionStatus: 'cancelled' }), 'esp32-a').valid, false);
+  assert.equal(validateConfirmedCompletedSnapshot(mkSnap({ deviceId: 'esp32-other' }), 'esp32-a').valid, false);
+  assert.equal(validateConfirmedCompletedSnapshot(mkSnap({ endedAtUtc: null }), 'esp32-a').valid, false);
+  assert.equal(
+    validateConfirmedCompletedSnapshot(
+      mkSnap({
+        surfaceTemperatureC: { value: 36.6, provenance: 'single_reading' },
+        heartRateBpm: null,
+        spo2Percent: null,
+      }),
+      'esp32-a',
+    ).valid,
+    false,
+  );
+  const validRes = validateConfirmedCompletedSnapshot(mkSnap(), 'esp32-a', {
+    id: 'sess-ok',
+    deviceId: 'esp32-a',
+    status: 'completed',
+    endedAtUtc: '2026-12-26T10:02:00Z',
+  });
+  assert.equal(validRes.valid, true);
+  assert.equal(validRes.record.values.temperatureC, 36.6);
+  assert.equal(validRes.record.values.heartRateBpm, 74);
+  assert.equal(validRes.record.values.spo2Percent, 98);
+
+  // 2. Picks newest completed confirmed session even when newer active/cancelled/empty sessions exist
+  const sessions = [
+    { id: 'sess-active', deviceId: 'esp32-a', status: 'active', startedAtUtc: '2026-12-26T12:00:00Z', endedAtUtc: null },
+    { id: 'sess-cancel', deviceId: 'esp32-a', status: 'cancelled', startedAtUtc: '2026-12-26T11:30:00Z', endedAtUtc: '2026-12-26T11:31:00Z' },
+    { id: 'sess-empty', deviceId: 'esp32-a', status: 'completed', startedAtUtc: '2026-12-26T11:00:00Z', endedAtUtc: '2026-12-26T11:01:00Z' },
+    { id: 'sess-old', deviceId: 'esp32-a', status: 'completed', startedAtUtc: '2026-12-26T09:00:00Z', endedAtUtc: '2026-12-26T09:02:00Z' },
+    { id: 'sess-newest-ok', deviceId: 'esp32-a', status: 'completed', startedAtUtc: '2026-12-26T10:00:00Z', endedAtUtc: '2026-12-26T10:02:00Z' },
+    { id: 'sess-other-dev', deviceId: 'esp32-b', status: 'completed', startedAtUtc: '2026-12-26T13:00:00Z', endedAtUtc: '2026-12-26T13:02:00Z' },
+  ];
+  const candidates = getCompletedSessionCandidates(sessions, 'esp32-a', 6);
+  assert.deepEqual(candidates.map((c) => c.id), ['sess-empty', 'sess-newest-ok', 'sess-old']);
+
+  const fetchedIds = [];
+  const resolved = await resolveLatestConfirmedExam('esp32-a', sessions, async (sid) => {
+    fetchedIds.push(sid);
+    if (sid === 'sess-empty') {
+      return mkSnap({ sessionId: 'sess-empty', endedAtUtc: '2026-12-26T11:01:00Z', surfaceTemperatureC: null, heartRateBpm: null, spo2Percent: null });
+    }
+    if (sid === 'sess-newest-ok') {
+      return mkSnap({ sessionId: 'sess-newest-ok', endedAtUtc: '2026-12-26T10:02:00Z' });
+    }
+    return mkSnap({ sessionId: 'sess-old', endedAtUtc: '2026-12-26T09:02:00Z', surfaceTemperatureC: { value: 35.1, provenance: 'confirmed_stable' } });
+  });
+  assert.equal(resolved.status, 'ready');
+  assert.equal(resolved.record.sessionId, 'sess-newest-ok');
+  assert.deepEqual(fetchedIds, ['sess-empty', 'sess-newest-ok'], 'Should stop immediately upon finding newest confirmed session');
+
+  // 3. Bounded request cap (never fetches unbounded history)
+  const manySessions = Array.from({ length: 12 }, (_, i) => ({
+    id: `s-${i}`,
+    deviceId: 'esp32-a',
+    status: 'completed',
+    startedAtUtc: `2026-12-26T0${i < 10 ? i : 9}:00:00Z`,
+    endedAtUtc: `2026-12-26T${String(10 + i).padStart(2, '0')}:05:00Z`,
+  }));
+  let boundedCalls = 0;
+  const emptyRes = await resolveLatestConfirmedExam(
+    'esp32-a',
+    manySessions,
+    async (sid) => {
+      boundedCalls += 1;
+      return mkSnap({ sessionId: sid, surfaceTemperatureC: null, heartRateBpm: null, spo2Percent: null });
+    },
+    { maxCandidates: 4 },
+  );
+  assert.equal(boundedCalls, 4, 'Snapshot probing must be strictly bounded');
+  assert.equal(emptyRes.status, 'empty');
+
+  // 4. Stale race guard aborts mid-flight when device changes or user logs out
+  let staleFlag = false;
+  const staleRes = await resolveLatestConfirmedExam(
+    'esp32-a',
+    sessions,
+    async (sid) => {
+      staleFlag = true;
+      return mkSnap({ sessionId: sid });
+    },
+    { isStale: () => staleFlag },
+  );
+  assert.equal(staleRes.status, 'stale');
+  assert.equal(staleRes.record, null);
+
+  // 5. Distinguishes network/server error from empty results, and rethrows 401
+  const errRes = await resolveLatestConfirmedExam('esp32-a', [sessions[4]], async () => {
+    throw new Error('HTTP 503');
+  });
+  assert.equal(errRes.status, 'error');
+  assert.ok(errRes.error && errRes.error.includes('تعذر تحميل'));
+
+  await assert.rejects(
+    () =>
+      resolveLatestConfirmedExam('esp32-a', [sessions[4]], async () => {
+        const err = new Error('Unauthorized');
+        err.status = 401;
+        throw err;
+      }),
+    (err) => err?.status === 401,
+  );
+});
+
+test('P22-R01 (FIX-03): Home distinguishes empty vs load-error results, clarifies shared Pulse+SpO2 sensor cycle, places services before latest card, and shows actionable offline notice', async () => {
+  const { productHome } = await import('../../src/MediCareAI.Api/wwwroot/js/productExperience.js');
+
+  const errorHome = productHome({
+    username: 'أحمد',
+    hasActiveDevice: true,
+    deviceOnline: false,
+    activeExam: false,
+    latestConfirmed: null,
+    latestConfirmedStatus: 'error',
+    latestConfirmedError: 'تعذر تحميل آخر نتائج الفحص المؤكدة حاليًا.',
+    examNotice: {
+      kind: 'offline',
+      message: 'جهاز الفحص غير متصل حاليًا. يرجى تشغيل الجهاز والتأكد من اتصاله بالشبكة ثم المحاولة مجددًا.',
+    },
+  });
+
+  // Error state is distinct from empty state and offers retry
+  assert.ok(errorHome.includes('product-home-latest-error'));
+  assert.ok(errorHome.includes('تعذر تحميل آخر نتائج الفحص المؤكدة حاليًا.'));
+  assert.equal(errorHome.includes('لا توجد نتائج فحص مؤكدة بعد'), false);
+
+  // Shared Pulse + SpO2 sensor cycle is explicitly clarified on both cards
+  assert.ok(errorHome.includes('يُقاس مع تشبع الأكسجين في دورة واحدة عبر حساس الإصبع المشترك'));
+  assert.ok(errorHome.includes('يُقاس مع نبض القلب في دورة واحدة عبر حساس الإصبع المشترك'));
+  assert.ok(errorHome.includes('حساس ودورة قياس مشتركة (النبض + الأكسجين)'));
+
+  // Offline device notice is explicit and actionable
+  assert.ok(errorHome.includes('id="home-exam-notice"'));
+  assert.ok(errorHome.includes('فحص الإعدادات'));
+  assert.ok(errorHome.includes('يتطلب اتصال الجهاز'));
+
+  // Services grid is positioned BEFORE latest-results card so mobile users reach exam actions immediately
+  assert.ok(
+    errorHome.indexOf('class="product-service-grid"') < errorHome.indexOf('class="product-home-latest"'),
+    'Exam service grid must appear before latest-results card for fast mobile access',
+  );
+});
