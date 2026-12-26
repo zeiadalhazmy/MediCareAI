@@ -117,7 +117,7 @@
 .product-experience {
   max-width: 1440px;
   margin: 0 auto;
-  padding: 0 20px 96px;
+  padding: 0 20px 88px;
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
@@ -316,8 +316,8 @@
 
 .product-stage {
   flex: 1 1 auto;
-  min-height: 330px;
-  height: clamp(350px, calc(100dvh - 228px), 680px);
+  min-height: 310px;
+  height: clamp(310px, calc(100dvh - 256px), 648px);
   position: relative;
   overflow: hidden;
   border: 1px solid #c9e1de;
