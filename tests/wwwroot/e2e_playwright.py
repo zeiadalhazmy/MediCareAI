@@ -1054,6 +1054,19 @@ def main() -> int:
                 "Expected auto-resume listening after conversation reply",
             )
 
+            # Refresh device heartbeat so device stays within CI's 5s MEDICARE_DEVICE_ONLINE_SECONDS window
+            hb_refresh = product.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            )
+            assert hb_refresh.status == 200
+            wait_until(
+                view,
+                lambda: "الجهاز متصل" in view.locator("#product-device-state").inner_text(),
+                5.0,
+                "Expected device online before voice exam start",
+            )
+
             # Direct Arabic exam request ("فحص") -> starts immediately without redundant confirmation!
             utts_before_exam = view.evaluate("window.__fakeUtterances.length")
             view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
@@ -1190,7 +1203,11 @@ def main() -> int:
                 "Mic must remain suspended until final result narration finishes!"
             )
             assert view.locator("#product-result").is_visible()
-            assert "36.7" in view.locator("#product-result").inner_text()
+            result_text = view.locator("#product-result").inner_text()
+            assert "36.7" in result_text
+            assert "نتائج الفحص" in result_text and "نتائج فحص سابق" not in result_text, (
+                f"Just-completed exam must display current results label, got: {result_text}"
+            )
             if shot_dir:
                 view.screenshot(path=str(shot_dir / "p17-results-desktop.png"))
 
