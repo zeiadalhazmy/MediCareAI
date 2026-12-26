@@ -720,12 +720,12 @@ export function mountRobotScene(container, options = {}) {
       readSpeechLevel = read;
     },
     setVisible(next) {
-      if (visible === next) return;
+      const changed = visible !== next;
       visible = next;
       if (!visible) {
         cancelAnimationFrame(raf);
         raf = 0;
-      } else {
+      } else if (changed || (!raf && !reduced.matches)) {
         resume();
       }
     },
