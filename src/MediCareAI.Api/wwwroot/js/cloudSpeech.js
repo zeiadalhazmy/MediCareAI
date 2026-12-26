@@ -13,15 +13,32 @@ export function createCloudSpeechPlayer(fetchAudio, host = globalThis, options =
   let segmentTimers = [];
   const phraseCache = new Map();
 
-  function prepare() {
+  function prepare(timeoutMs = 250) {
     const Ctor = host.AudioContext ?? host.webkitAudioContext;
     if (!Ctor) return Promise.resolve(false);
     try {
       if (!context || context.state === 'closed') context = new Ctor();
       if (context.state === 'running') return Promise.resolve(true);
-      return Promise.resolve(context.resume())
+      const resumePromise = Promise.resolve(context.resume())
         .then(() => Boolean(context && context.state === 'running'))
         .catch(() => false);
+      if (!(timeoutMs > 0) || typeof host.setTimeout !== 'function') {
+        return resumePromise;
+      }
+      return new Promise((resolve) => {
+        let settled = false;
+        const finish = (val) => {
+          if (settled) return;
+          settled = true;
+          host.clearTimeout?.(timerId);
+          resolve(val);
+        };
+        const timerId = host.setTimeout(
+          () => finish(Boolean(context && context.state === 'running')),
+          timeoutMs,
+        );
+        resumePromise.then(finish, () => finish(false));
+      });
     } catch {
       return Promise.resolve(false);
     }

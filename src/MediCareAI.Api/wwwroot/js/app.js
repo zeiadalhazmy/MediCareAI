@@ -2279,7 +2279,7 @@ export function mountApp(root, deps = {}) {
 
       // 3. Check AudioContext readiness (if browser blocks autoplay without user gesture, ask once).
       const audioOk = await localSpeech.prepare();
-      if (destroyed || opEpoch !== authEpoch) return;
+      if (destroyed || opEpoch !== authEpoch || state.mobileTab !== 'voice') return;
       if (state.cloudSpeechConsent && state.capabilities?.cloudSpeechAvailable) {
         void cloudSpeech.prepare();
       }

@@ -2654,3 +2654,29 @@ test('P22-R01 (FIX-03): Home distinguishes empty vs load-error results, clarifie
     'Exam service grid must appear before latest-results card for fast mobile access',
   );
 });
+
+test('P22-R01 (FIX-01): cloudSpeech.prepare() never hangs forever when AudioContext.resume() is blocked by browser autoplay policy', async () => {
+  const { createCloudSpeechPlayer } = await import('../../src/MediCareAI.Api/wwwroot/js/cloudSpeech.js');
+
+  class AutoplayBlockedAudioContext {
+    constructor() {
+      this.state = 'suspended';
+    }
+    resume() {
+      // Simulates Chromium/Safari autoplay block where resume() stays pending indefinitely without a user gesture.
+      return new Promise(() => {});
+    }
+  }
+
+  const fakeHost = {
+    AudioContext: AutoplayBlockedAudioContext,
+    setTimeout,
+    clearTimeout,
+  };
+  const player = createCloudSpeechPlayer(async () => new ArrayBuffer(0), fakeHost);
+  const t0 = Date.now();
+  const ready = await player.prepare(40);
+  const elapsed = Date.now() - t0;
+  assert.equal(ready, false, 'Blocked AudioContext must resolve false instead of hanging voiceInitInFlight forever');
+  assert.ok(elapsed < 500, `Expected bounded prepare() resolution, got ${elapsed}ms`);
+});

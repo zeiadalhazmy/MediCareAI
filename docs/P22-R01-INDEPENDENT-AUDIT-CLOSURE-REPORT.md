@@ -17,6 +17,7 @@
   - Added synchronous `examStartInFlight` + `state.busyAction` duplicate-launch protection so rapid double-clicks never create duplicate sessions.
   - Engages `state.examVoiceCyclePhase = 'starting'` and `syncExamMicSuspension(true)` **before** voice initialization, session creation, or exam intro speech.
   - Invokes `autoInitializeVoiceExperience(opEpoch, { fromUserGesture, skipGreeting: true })` automatically when allowed, strictly respecting explicit user stop (`voiceUserStopped`), mute (`voiceAssistantMuted`), one-time privacy consent (`voiceConsentModalOpen`), and browser microphone permissions.
+  - Bounded `cloudSpeech.js` `prepare(timeoutMs = 250)` so a browser autoplay-blocked `AudioContext.resume()` Promise (which never settles without a user gesture after page reload in Chromium/Safari) can never permanently deadlock `voiceInitInFlight` and block subsequent scoped-exam or voice activation clicks; also aborts background voice init if the user leaves the Robot tab mid-flight.
   - Suppresses the welcome greeting (`skipGreeting` / active or starting exam) so exam intro and step guidance never collide with or duplicate session greetings.
   - When audio cannot run (explicitly stopped, muted, consent pending, mic denied, or TTS unavailable), writes step guidance to both `#product-guided-progress` and `#product-spoken-caption` so clear visual instructions remain available.
   - Preserves automatic listening recovery once authoritative result narration ends (`finishVoiceSpeakingCycle` -> `syncExamMicSuspension(false)` -> `scheduleVoiceAutoResume`).
@@ -50,7 +51,8 @@
 | `src/MediCareAI.Api/wwwroot/js/app.js` | Unified `launchScopedProductExam` + `autoInitializeVoiceExperience({ skipGreeting })` + visual fallback; added History-independent `latestConfirmedExam` state + `latestConfirmedLoadSeq` race protection + offline notice state. |
 | `src/MediCareAI.Api/wwwroot/js/productExperience.js` | Updated `productHome()` with services-first layout, shared Pulse+SpO2 sensor cycle copy, explicit empty vs error latest-results states, and actionable `#home-exam-notice`. |
 | `src/MediCareAI.Api/wwwroot/css/product.css` | Compact mobile Home hero, 3-column mobile latest-results strip, offline notice/tag styles, and error card styling. |
-| `tests/wwwroot/wwwroot.test.mjs` | Added 2 comprehensive P22-R01 unit test suites (`52/52` tests passing). |
+| `src/MediCareAI.Api/wwwroot/js/cloudSpeech.js` | Bounded `prepare(timeoutMs = 250)` so autoplay-blocked `AudioContext.resume()` never hangs `voiceInitInFlight` permanently after reload. |
+| `tests/wwwroot/wwwroot.test.mjs` | Added 3 comprehensive P22-R01 unit test suites (`53/53` tests passing). |
 | `tests/wwwroot/e2e_playwright.py` | Added live Playwright E2E coverage for FIX-01 (scoped full/temperature/pulse/oxygen launches from Home, duplicate-click guard, voice lifecycle, mic suspension/recovery, explicit stop + visual fallback), FIX-02 (History isolation, cancel preservation, per-device isolation, full reload recovery, snapshot 503 error vs empty + retry), and FIX-03 (offline notice + mobile `390×844` above-the-fold service accessibility & shared-sensor copy). |
 | `docs/screenshots/p22/after_03_home_1280.png`, `docs/screenshots/p22/after_home_390.png` | Refreshed desktop and mobile Home visual evidence after P22-R01. |
 
@@ -61,7 +63,7 @@
 ### Automated Software & Browser Verification
 - **Clean Architecture Boundary Check:** `python scripts/check_architecture.py` — **PASS** (`Domain -> Application -> Infrastructure -> Api`).
 - **Release Build:** `dotnet build MediCareAI.slnx -c Release` — **PASS** (`0 Warnings, 0 Errors`).
-- **JavaScript Unit & Security Tests:** `node --test tests/wwwroot/wwwroot.test.mjs` — **PASS (`52/52`)**.
+- **JavaScript Unit & Security Tests:** `node --test tests/wwwroot/wwwroot.test.mjs` — **PASS (`53/53`)**.
 - **Local Backend Integration Smoke Suites (Release `MediCareAI.Api.dll`):**
   - `scripts/p16_exam_smoke.py` — **PASS**
   - `scripts/p17_journey_smoke.py` — **PASS**
