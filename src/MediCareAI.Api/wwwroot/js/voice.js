@@ -324,6 +324,7 @@ export function createBrowserVoiceAdapter(
         speaking = true;
         wordPulseAt = now();
         armWatchdog(30000);
+        callbacks.onSegmentStart?.(chunkIndex, chunks[chunkIndex]);
         if (!startedNotified) {
           startedNotified = true;
           callbacks.onStart?.();

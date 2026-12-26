@@ -365,7 +365,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function isMeasurementQuery(text) {
-    return /(?:قياس|قياسات|نتائج|نتيجة|نبض|النبض|حرارة|الحرارة|أكسجين|الأكسجين|فحص|معدل|تشبع|result|pulse|heart|temp|spo2|exam|reading)/iu.test(
+    return /(?:نتائج|نتيجة|قياسات|قراءات|قراءة|آخر\s+فحص|اخر\s+فحص|فحصي\s+(?:السابق|الاخير|الأخير)|كم\s+(?:الحرارة|حرارة|النبض|نبضي|الأكسجين|الاكسجين)|result|results|reading|readings|last\s+exam|previous\s+exam)/iu.test(
       String(text ?? ''),
     );
   }
@@ -4610,12 +4610,19 @@ export function mountApp(root, deps = {}) {
     const result = root.querySelector('#product-result');
     if (result) {
       result.hidden = results.length === 0;
-      const isHistorical = !showLiveExam && Boolean(histSnap);
+      const isJustCompleted = !showLiveExam && Boolean(histSnap) && state.conversationExamSessionId === histSnap.sessionId;
+      const isHistorical = !showLiveExam && Boolean(histSnap) && !isJustCompleted;
       const isPartial = results.length > 0 && results.length < 3;
-      const headerHtml = isHistorical
-        ? `<div class="product-result-head"><span>${isPartial ? 'نتائج فحص سابق (جزئية)' : 'نتائج فحص سابق'}</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
-        : `<div class="product-result-head"><span>${isPartial ? 'قياسات مباشرة (جزئية)' : 'قياسات مباشرة'}</span></div>`;
-      const resultFoot = isHistorical ? 'سجل تاريخي — ليست قراءة حالية' : 'قياسات تجريبية مباشرة';
+      const headerHtml = isJustCompleted
+        ? `<div class="product-result-head"><span>${isPartial ? 'نتائج الفحص (جزئية)' : 'نتائج الفحص'}</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
+        : isHistorical
+          ? `<div class="product-result-head"><span>${isPartial ? 'نتائج فحص سابق (جزئية)' : 'نتائج فحص سابق'}</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
+          : `<div class="product-result-head"><span>${isPartial ? 'قياسات مباشرة (جزئية)' : 'قياسات مباشرة'}</span></div>`;
+      const resultFoot = isJustCompleted
+        ? 'قياسات مثبتة من الجلسة الحالية'
+        : isHistorical
+          ? 'سجل تاريخي — ليست قراءة حالية'
+          : 'قياسات تجريبية مباشرة';
       setHtmlIfChanged(result, headerHtml + results.join('') + `<small>${resultFoot}</small>`);
     }
     const isExamMicPaused = micSuspension.isExamSuspended();
