@@ -2361,15 +2361,96 @@ test('P20: api client aborts hung requests with Arabic 504 timeout error instead
     new Promise((_resolve, reject) => {
       init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
     });
-  const client = createApiClient('', hungFetch);
-  const origSetTimeout = globalThis.setTimeout;
-  globalThis.setTimeout = (fn) => origSetTimeout(fn, 10);
-  try {
-    await assert.rejects(
-      () => client.getHealth(),
-      (err) => err?.status === 504 && /انتهت مهلة الاتصال/.test(err?.message ?? ''),
-    );
-  } finally {
-    globalThis.setTimeout = origSetTimeout;
-  }
+  const client = createApiClient('', hungFetch, { default: 15 });
+  await assert.rejects(
+    () => client.getHealth(),
+    (err) => err?.status === 504 && /انتهت مهلة الاتصال/.test(err?.message ?? ''),
+  );
+});
+
+test('P20-R01: api client enforces end-to-end timeout across headers AND text/binary body reads while preserving explicit caller cancellation', async () => {
+  const { API_TIMEOUTS_MS } = await import('../../src/MediCareAI.Api/wwwroot/js/api.js');
+  // SILMA local speech timeout must safely exceed server SpeechWorkerClient's 30s TTS budget
+  assert.ok(API_TIMEOUTS_MS.localSpeech >= 35000, `Expected localSpeech timeout >= 35s, got ${API_TIMEOUTS_MS.localSpeech}`);
+  assert.ok(API_TIMEOUTS_MS.cloudSpeech >= 20000);
+
+  // 1. Text body stalls AFTER headers resolve -> must still time out with 504 (never hang!)
+  const hungTextBodyFetch = async () => ({
+    ok: true,
+    status: 200,
+    text: () => new Promise(() => {}),
+  });
+  const clientTextHang = createApiClient('', hungTextBodyFetch, { default: 20 });
+  await assert.rejects(
+    () => clientTextHang.getCapabilities(),
+    (err) => err?.status === 504 && /انتهت مهلة الاتصال/.test(err?.message ?? ''),
+    'Stalled response.text() after headers MUST trigger 504 timeout',
+  );
+
+  // 2. Direct REST local SILMA speech stalls BEFORE headers AND AFTER headers (arrayBuffer hangs)
+  const hungHeadersSpeech = (_url, init) =>
+    new Promise((_resolve, reject) => {
+      init.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    });
+  const clientLocalSpeechHdrHang = createApiClient('', hungHeadersSpeech, { localSpeech: 20, cloudSpeech: 20 });
+  await assert.rejects(
+    () => clientLocalSpeechHdrHang.synthesizeLocalSpeech('مرحبًا بك'),
+    (err) => err?.status === 504 && /الصوت المحلي/.test(err?.message ?? ''),
+  );
+  await assert.rejects(
+    () => clientLocalSpeechHdrHang.synthesizeSpeech('مرحبًا بك'),
+    (err) => err?.status === 504 && /الصوت السحابي/.test(err?.message ?? ''),
+  );
+
+  const hungBinaryBodyFetch = async () => ({
+    ok: true,
+    status: 200,
+    arrayBuffer: () => new Promise(() => {}),
+  });
+  const clientBinaryHang = createApiClient('', hungBinaryBodyFetch, { localSpeech: 20, cloudSpeech: 20 });
+  await assert.rejects(
+    () => clientBinaryHang.synthesizeLocalSpeech('مرحبًا بك'),
+    (err) => err?.status === 504 && /الصوت المحلي/.test(err?.message ?? ''),
+    'Stalled local speech arrayBuffer() after headers MUST trigger 504 timeout',
+  );
+  await assert.rejects(
+    () => clientBinaryHang.synthesizeSpeech('مرحبًا بك'),
+    (err) => err?.status === 504 && /الصوت السحابي/.test(err?.message ?? ''),
+    'Stalled cloud speech arrayBuffer() after headers MUST trigger 504 timeout',
+  );
+
+  // 3. Explicit caller cancellation (before headers AND mid-body) rejects with AbortError (NOT 504)
+  //    and does not mix or interfere with a subsequent concurrent request.
+  let callIndex = 0;
+  const wavPayload = new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0]).buffer;
+  const mixedFetch = async (_url, init) => {
+    const id = ++callIndex;
+    if (id === 1) {
+      // Request 1 hangs before headers until explicitly cancelled
+      return new Promise((_resolve, reject) => {
+        init.signal.addEventListener('abort', () => reject(new Error('cancelled')), { once: true });
+      });
+    }
+    if (id === 2) {
+      // Request 2 resolves headers immediately then stalls in arrayBuffer() until explicitly cancelled
+      return { ok: true, status: 200, arrayBuffer: () => new Promise(() => {}) };
+    }
+    // Request 3 succeeds cleanly while requests 1 and 2 were cancelled
+    return { ok: true, status: 200, arrayBuffer: async () => wavPayload };
+  };
+  const clientCancel = createApiClient('', mixedFetch, { localSpeech: 5000 });
+
+  const ac1 = new AbortController();
+  const p1 = clientCancel.synthesizeLocalSpeech('قديم 1', 'ar', ac1.signal);
+  setTimeout(() => ac1.abort(), 10);
+  await assert.rejects(() => p1, (err) => err?.name === 'AbortError');
+
+  const ac2 = new AbortController();
+  const p2 = clientCancel.synthesizeLocalSpeech('قديم 2', 'ar', ac2.signal);
+  setTimeout(() => ac2.abort(), 10);
+  await assert.rejects(() => p2, (err) => err?.name === 'AbortError');
+
+  const ac3 = new AbortController();
+  const okBuf = await clientCancel.synthesizeLocalSpeech('جديد 3', 'ar', ac3.signal);
+  assert.equal(okBuf.byteLength, 8);
 });

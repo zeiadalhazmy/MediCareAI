@@ -27,77 +27,177 @@ function extractErrorMessage(status, payload) {
   return `تعذر إتمام الطلب (HTTP ${status}).`;
 }
 
+export const API_TIMEOUTS_MS = Object.freeze({
+  default: 25000,
+  ai: 35000,
+  localSpeech: 40000, // Safely above server SpeechWorkerClient's 30s SILMA synthesis timeout
+  cloudSpeech: 25000,
+});
+
+function createAbortError() {
+  const err = new Error('Request aborted.');
+  err.name = 'AbortError';
+  return err;
+}
+
 /**
  * Pure Same-Origin REST client using HttpOnly cookie sessions.
  * Never embeds or sends secret admin/device keys from browser JavaScript.
  */
-export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThis.fetch(...args)) {
-  async function request(path, init = {}, timeoutMs = 25000) {
+export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThis.fetch(...args), timeoutOverrides = {}) {
+  const timeouts = {
+    default: timeoutOverrides.default ?? API_TIMEOUTS_MS.default,
+    ai: timeoutOverrides.ai ?? API_TIMEOUTS_MS.ai,
+    localSpeech: timeoutOverrides.localSpeech ?? API_TIMEOUTS_MS.localSpeech,
+    cloudSpeech: timeoutOverrides.cloudSpeech ?? API_TIMEOUTS_MS.cloudSpeech,
+  };
+
+  async function executeWithTimeout(path, init, { timeoutMs, readBody, timeoutMessage, networkMessage }) {
+    const callerSignal = init.signal ?? null;
+    if (callerSignal?.aborted) {
+      throw createAbortError();
+    }
+
+    let timeoutId = null;
+    let timedOut = false;
+    let callerAborted = false;
+    let onCallerAbort = null;
+    let rejectAbort = null;
+
+    const AbortCtrl = typeof globalThis.AbortController === 'function' ? globalThis.AbortController : null;
+    const controller = AbortCtrl ? new AbortCtrl() : null;
+    const abortGuard = new Promise((_resolve, reject) => {
+      rejectAbort = reject;
+    });
+    // Prevent unhandled rejection if abortGuard fires right as fetch/readBody rejects first.
+    abortGuard.catch(() => {});
+
+    const triggerAbort = (isTimeout) => {
+      if (isTimeout) {
+        if (callerAborted) return;
+        timedOut = true;
+      } else {
+        callerAborted = true;
+      }
+      try { controller?.abort(); } catch {}
+      rejectAbort?.(isTimeout ? new ApiError(504, timeoutMessage) : createAbortError());
+    };
+
+    if (callerSignal) {
+      onCallerAbort = () => triggerAbort(false);
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+    if (timeoutMs > 0) {
+      timeoutId = setTimeout(() => triggerAbort(true), timeoutMs);
+    }
+
+    const effectiveSignal = controller ? controller.signal : callerSignal ?? undefined;
+    try {
+      let response;
+      try {
+        response = await Promise.race([
+          fetchImpl(`${baseUrl}${path}`, {
+            ...init,
+            signal: effectiveSignal,
+            credentials: 'same-origin',
+            cache: 'no-store',
+          }),
+          abortGuard,
+        ]);
+      } catch (err) {
+        if (callerAborted || callerSignal?.aborted || err?.name === 'AbortError') {
+          throw createAbortError();
+        }
+        if (timedOut) {
+          throw new ApiError(504, timeoutMessage);
+        }
+        if (err instanceof ApiError) throw err;
+        throw new ApiError(0, networkMessage);
+      }
+
+      if (callerAborted || callerSignal?.aborted) {
+        throw createAbortError();
+      }
+      if (timedOut) {
+        throw new ApiError(504, timeoutMessage);
+      }
+
+      try {
+        return await Promise.race([readBody(response), abortGuard]);
+      } catch (err) {
+        if (callerAborted || callerSignal?.aborted || err?.name === 'AbortError') {
+          throw createAbortError();
+        }
+        if (timedOut) {
+          throw new ApiError(504, timeoutMessage);
+        }
+        if (err instanceof ApiError) throw err;
+        throw new ApiError(0, networkMessage);
+      }
+    } finally {
+      if (timeoutId !== null) clearTimeout(timeoutId);
+      if (onCallerAbort && callerSignal) {
+        callerSignal.removeEventListener('abort', onCallerAbort);
+      }
+    }
+  }
+
+  async function request(path, init = {}, timeoutMs = timeouts.default) {
     const headers = new Headers(init.headers);
     if (init.body !== undefined && !headers.has('Content-Type')) {
       headers.set('Content-Type', 'application/json');
     }
 
-    let timeoutId = null;
-    let timedOut = false;
-    let combinedSignal = init.signal;
-    let onCallerAbort = null;
-    const AbortCtrl = typeof globalThis.AbortController === 'function' ? globalThis.AbortController : null;
-    if (AbortCtrl && timeoutMs > 0) {
-      const controller = new AbortCtrl();
-      if (init.signal) {
-        if (init.signal.aborted) {
-          controller.abort(init.signal.reason);
-        } else {
-          onCallerAbort = () => controller.abort(init.signal.reason);
-          init.signal.addEventListener('abort', onCallerAbort, { once: true });
-        }
-      }
-      timeoutId = setTimeout(() => {
-        timedOut = true;
-        controller.abort();
-      }, timeoutMs);
-      combinedSignal = controller.signal;
-    }
+    return executeWithTimeout(
+      path,
+      { ...init, headers },
+      {
+        timeoutMs,
+        timeoutMessage: 'انتهت مهلة الاتصال بالخادم المحلي. يرجى المحاولة مجددًا.',
+        networkMessage: 'تعذر الاتصال بالخادم المحلي. تحقق من تشغيل MediCareAI.Api.',
+        readBody: async (response) => {
+          if (response.status === 204) {
+            return undefined;
+          }
+          const text = await response.text();
+          let parsed;
+          if (text) {
+            try {
+              parsed = JSON.parse(text);
+            } catch {
+              parsed = undefined;
+            }
+          }
+          if (!response.ok) {
+            throw new ApiError(response.status, extractErrorMessage(response.status, parsed), parsed);
+          }
+          return parsed;
+        },
+      },
+    );
+  }
 
-    let response;
-    try {
-      response = await fetchImpl(`${baseUrl}${path}`, {
-        ...init,
-        signal: combinedSignal,
-        headers,
-        credentials: 'same-origin',
-        cache: 'no-store',
-      });
-    } catch {
-      if (timedOut) {
-        throw new ApiError(504, 'انتهت مهلة الاتصال بالخادم المحلي. يرجى المحاولة مجددًا.');
-      }
-      throw new ApiError(0, 'تعذر الاتصال بالخادم المحلي. تحقق من تشغيل MediCareAI.Api.');
-    } finally {
-      if (timeoutId !== null) clearTimeout(timeoutId);
-      if (onCallerAbort && init.signal) init.signal.removeEventListener('abort', onCallerAbort);
-    }
-
-    if (response.status === 204) {
-      return undefined;
-    }
-
-    const text = await response.text();
-    let parsed;
-    if (text) {
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        parsed = undefined;
-      }
-    }
-
-    if (!response.ok) {
-      throw new ApiError(response.status, extractErrorMessage(response.status, parsed), parsed);
-    }
-
-    return parsed;
+  async function requestSpeechBinary(path, body, signal, { timeoutMs, errorMessage, timeoutMessage }) {
+    return executeWithTimeout(
+      path,
+      {
+        method: 'POST',
+        signal,
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      },
+      {
+        timeoutMs,
+        timeoutMessage,
+        networkMessage: errorMessage,
+        readBody: async (response) => {
+          if (!response.ok) {
+            throw new ApiError(response.status, errorMessage);
+          }
+          return response.arrayBuffer();
+        },
+      },
+    );
   }
 
   return {
@@ -150,15 +250,17 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}/snapshot`),
     getSpeechStatus: () =>
       request('/api/v1/assistant/speech-status'),
-    synthesizeLocalSpeech: async (text, language = 'ar', signal) => {
-      const response = await fetchImpl(`${baseUrl}/api/v1/assistant/local-speech`, {
-        method: 'POST', credentials: 'same-origin', cache: 'no-store', signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, language }),
-      });
-      if (!response.ok) throw new ApiError(response.status, 'تعذر تشغيل الصوت المحلي.');
-      return response.arrayBuffer();
-    },
+    synthesizeLocalSpeech: (text, language = 'ar', signal) =>
+      requestSpeechBinary(
+        '/api/v1/assistant/local-speech',
+        { text, language },
+        signal,
+        {
+          timeoutMs: timeouts.localSpeech,
+          errorMessage: 'تعذر تشغيل الصوت المحلي.',
+          timeoutMessage: 'انتهت مهلة توليد الصوت المحلي. يرجى المحاولة مجددًا.',
+        },
+      ),
     startSession: (deviceId) =>
       request('/api/v1/simulation/sessions', {
         method: 'POST',
@@ -176,26 +278,36 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       const query = channel && channel !== 'text' ? `?channel=${encodeURIComponent(channel)}` : '';
       return request(`/api/v1/assistant/sessions/${encodeURIComponent(sessionId)}/messages${query}`);
     },
-    synthesizeSpeech: async (text, signal) => {
-      const response = await fetchImpl(`${baseUrl}/api/v1/assistant/speech`, {
-        method: 'POST', credentials: 'same-origin', cache: 'no-store', signal,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, externalSpeechConsent: true }),
-      });
-      if (!response.ok) throw new ApiError(response.status, 'تعذر تشغيل الصوت السحابي.');
-      return response.arrayBuffer();
-    },
-    sendVoiceConversation: (payload, signal) =>
-      request('/api/v1/assistant/voice', {
-        method: 'POST',
-        body: JSON.stringify(payload),
+    synthesizeSpeech: (text, signal) =>
+      requestSpeechBinary(
+        '/api/v1/assistant/speech',
+        { text, externalSpeechConsent: true },
         signal,
-      }),
+        {
+          timeoutMs: timeouts.cloudSpeech,
+          errorMessage: 'تعذر تشغيل الصوت السحابي.',
+          timeoutMessage: 'انتهت مهلة توليد الصوت السحابي. يرجى المحاولة مجددًا.',
+        },
+      ),
+    sendVoiceConversation: (payload, signal) =>
+      request(
+        '/api/v1/assistant/voice',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+          signal,
+        },
+        timeouts.ai,
+      ),
     sendAssistantChat: (payload) =>
-      request('/api/v1/assistant/chat', {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }),
+      request(
+        '/api/v1/assistant/chat',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        timeouts.ai,
+      ),
     getPreferences: () => request('/api/v1/preferences'),
     updatePreferences: (payload) =>
       request('/api/v1/preferences', {
