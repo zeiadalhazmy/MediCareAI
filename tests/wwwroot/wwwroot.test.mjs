@@ -2239,3 +2239,53 @@ test('P17-R01: voice lifecycle guards stale tokens, recovers stuck exam TTS fail
   assert.ok(appSource.includes('armExamSpeakWatchdog'), 'Must guard WSS speak_local against indefinite stall');
   assert.ok(appSource.includes('state.examFinishFailedSessionId = sessionId'), 'Server finish failure must preserve measurements instead of resetting exam');
 });
+
+test('P18: Arabic speech formatter normalizes medical abbreviations, Arabic/English numerals, significant decimal zeros, ranges, and preserves all words across chunks', async () => {
+  const { formatTextForSpeech, splitSpeechChunks } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/speechFormat.js'
+  );
+
+  // Medical abbreviations & units (ASCII + Arabic-Indic digits)
+  const medAr = formatTextForSpeech('SpO2: 98% وHR: 76 BPM وحرارة MLX90614 هي 36.05°C (المدى 60-100 bpm).', 'ar-SA');
+  assert.match(medAr, /نسبة الأكسجين/);
+  assert.match(medAr, /98 بالمئة/);
+  assert.match(medAr, /معدل النبض/);
+  assert.match(medAr, /76 نبضة في الدقيقة/);
+  assert.match(medAr, /حساس الحرارة/);
+  assert.match(medAr, /36 فاصلة صفر 5 درجة مئوية/, `Significant leading zero in 36.05 must be preserved: ${medAr}`);
+  assert.match(medAr, /من 60 إلى 100 نبضة في الدقيقة/);
+  assert.equal(/\b(?:SpO2|HR|BPM|MLX90614)\b/i.test(medAr), false, `Raw Latin abbreviation leaked: ${medAr}`);
+
+  // Arabic-Indic numerals & Arabic decimal/percent symbols
+  const indicAr = formatTextForSpeech('حرارة السطح ٣٦٫٠٥°C ونسبة الأكسجين ٩٨٪ والنبض ٧٤ نبضة/د.', 'ar-SA');
+  assert.match(indicAr, /36 فاصلة صفر 5 درجة مئوية/);
+  assert.match(indicAr, /98 بالمئة/);
+  assert.match(indicAr, /74 نبضة في الدقيقة/);
+
+  // Significant zero preservation cases: 36.005, 36.0, 36.50, 0.05
+  assert.match(formatTextForSpeech('36.005°C', 'ar-SA'), /36 فاصلة صفر صفر 5 درجة مئوية/);
+  assert.match(formatTextForSpeech('36.0°C', 'ar-SA'), /36 فاصلة 0 درجة مئوية/);
+  assert.match(formatTextForSpeech('36.50°C', 'ar-SA'), /36 فاصلة 50 درجة مئوية/);
+  assert.match(formatTextForSpeech('0.05%', 'ar-SA'), /0 فاصلة صفر 5 بالمئة/);
+
+  // English preservation
+  const medEn = formatTextForSpeech('SpO2 is 98%, HR is 76 bpm, surface temp 36.05°C.', 'en-US');
+  assert.match(medEn, /oxygen saturation is 98 percent/i);
+  assert.match(medEn, /heart rate is 76 beats per minute/i);
+  assert.match(medEn, /36\.05 degrees Celsius/i);
+
+  // Multi-sentence chunking must preserve every word without silent loss
+  const multi =
+    'مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي. ' +
+    'تظهر قراءة الجلسة حرارة السطح 36 فاصلة 7 درجة مئوية ومعدل النبض 76 نبضة في الدقيقة ونسبة الأكسجين 98 بالمئة. ' +
+    'تُعد هذه القياسات مستقرة هندسيًا للتوعية الأولية ولا تغني عن جهاز طبي معاير أو استشارة الطبيب المختص. ' +
+    'هل ما زال الصداع مستمرًا الآن؟';
+  const chunks = splitSpeechChunks(multi, 95);
+  assert.ok(chunks.length >= 3, `Expected multiple chunks, got ${chunks.length}`);
+  assert.equal(chunks.join(' ').replace(/\s+/g, ' ').trim(), multi.replace(/\s+/g, ' ').trim(), 'Chunking dropped or altered words!');
+
+  // Static playback-sync invariants in app.js
+  const appSource = fs.readFileSync(path.join(WWWROOT, 'js', 'app.js'), 'utf8');
+  assert.ok(appSource.includes('lastFinishedWsTurnId'), 'onReply must guard against reverting state after turn playback ends');
+  assert.ok(appSource.includes('pendingWsUnsentText'), 'Partial mid-stream TTS failures must surface remaining unsentText cleanly');
+});

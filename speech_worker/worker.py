@@ -80,7 +80,7 @@ from pydantic import BaseModel
 
 SAMPLE_RATE = 16000
 MAX_PCM_BYTES = SAMPLE_RATE * 2 * 30  # 30 seconds of 16kHz 16-bit mono PCM
-MAX_TTS_CHARS = 700
+MAX_TTS_CHARS = 1000
 STATIC_CACHE_MAX_ITEMS = 64
 
 # Concise Arabic/Yemeni health vocabulary hint for Whisper conditioning (non-private, domain-only).
@@ -112,7 +112,7 @@ _AR_TEENS = [
 ]
 _AR_TENS = ["", "عشرة", "عشرون", "ثلاثون", "أربعون", "خمسون", "ستون", "سبعون", "ثمانون", "تسعون"]
 _AR_HUNDREDS = ["", "مئة", "مئتان", "ثلاثمئة", "أربعمئة", "خمسمئة", "ستمئة", "سبعمئة", "ثمانمئة", "تسعمئة"]
-_AR_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+_AR_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٪₂", "01234567890123456789.%2")
 
 
 def _int_to_arabic_words(n: int) -> str:
@@ -135,22 +135,76 @@ def _int_to_arabic_words(n: int) -> str:
     return str(n)
 
 
+def _frac_digits_to_arabic_words(frac: str) -> str:
+    """Convert decimal fractional digits to spoken Arabic WITHOUT dropping significant zeros:
+    - '0' -> 'صفر'
+    - '05' -> 'صفر خمسة'
+    - '005' -> 'صفر صفر خمسة'
+    - '50' -> 'خمسون'
+    - '25' -> 'خمسة وعشرون'
+    - '7' -> 'سبعة'
+    """
+    if not frac:
+        return "صفر"
+    if len(frac) == 1:
+        return _AR_ONES[int(frac)]
+    if frac.startswith("0"):
+        z = 0
+        while z < len(frac) and frac[z] == "0":
+            z += 1
+        zeros_words = " ".join(["صفر"] * z)
+        tail = frac[z:]
+        if not tail:
+            return zeros_words
+        tail_words = _AR_ONES[int(tail)] if len(tail) == 1 else _int_to_arabic_words(int(tail))
+        return f"{zeros_words} {tail_words}"
+    if len(frac) <= 3:
+        return _int_to_arabic_words(int(frac))
+    return " ".join(_AR_ONES[int(d)] for d in frac)
+
+
 def normalize_numbers_for_arabic_tts(text: str, language: str = "ar") -> str:
-    """Convert ASCII and Arabic-Indic numerals into spoken Arabic words so SILMA TTS
-    pronounces temperatures (36.4), pulse (74), and SpO2 (98%) cleanly without NeMo."""
+    """Normalize medical abbreviations, units, percentages, ranges, and ASCII/Arabic-Indic
+    numerals into natural spoken Arabic words before SILMA TTS while strictly preserving
+    exact values and significant decimal zeros."""
     if language.lower().startswith("en"):
         return text
     out = text.translate(_AR_DIGIT_TRANS)
 
+    # 1. Medical abbreviations & sensor names FIRST (ASCII boundaries so attached Arabic 'وHR' / 'وSpO2' also match)
+    out = re.sub(r"(?<![A-Za-z])(?:SpO2|O2)(?![A-Za-z0-9])", "نسبة الأكسجين", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])HR(?![A-Za-z0-9])", "معدل النبض", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])ECG(?![A-Za-z0-9])", "تخطيط القلب", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])MLX90614(?![A-Za-z0-9])", "حساس الحرارة", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z])MAX30100(?![A-Za-z0-9])", "حساس النبض والأكسجين", out, flags=re.IGNORECASE)
+
+    # 2. Numeric ranges & measurement units
+    out = re.sub(r"(?<!\d)(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)(?!\d)", r"من \1 إلى \2", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))", r"\1 درجة مئوية", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:°\s*[Ff]|℉)", r"\1 درجة فهرنهايت", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 بالمئة", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?<![A-Za-z])(?:bpm|BPM)(?![A-Za-z0-9])", r"\1 نبضة في الدقيقة", out)
+    out = re.sub(r"(?<![A-Za-z])(?:bpm|BPM)(?![A-Za-z0-9])", "نبضة في الدقيقة", out)
+    out = re.sub(r"نبضة\s*/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])", "نبضة في الدقيقة", out)
+
+    # 3. Decimal numbers with exact zero preservation (e.g. 36.05 -> ستة وثلاثون فاصلة صفر خمسة)
     def _replace_decimal(m: re.Match) -> str:
         whole = int(m.group(1))
-        frac = m.group(2).rstrip("0") or "0"
-        if len(frac) == 1:
-            return f"{_int_to_arabic_words(whole)} فاصلة {_AR_ONES[int(frac)]}"
-        return f"{_int_to_arabic_words(whole)} فاصلة {_int_to_arabic_words(int(frac))}"
+        frac = m.group(2)
+        return f"{_int_to_arabic_words(whole)} فاصلة {_frac_digits_to_arabic_words(frac)}"
 
-    out = re.sub(r"(?<!\d)(\d{1,4})\.(\d{1,2})(?!\d)", _replace_decimal, out)
-    out = re.sub(r"(?<!\d)(\d{1,4})(?!\d)", lambda m: _int_to_arabic_words(int(m.group(1))), out)
+    out = re.sub(r"(?<![A-Za-z0-9])(\d{1,4})\.(\d{1,4})(?![A-Za-z0-9])", _replace_decimal, out)
+
+    # 4. Pre-formatted Arabic "فاصلة 05" strings coming from SpeechTextFormatter / examNarration
+    out = re.sub(
+        r"فاصلة\s+(0\d+)(?![A-Za-z0-9])",
+        lambda m: f"فاصلة {_frac_digits_to_arabic_words(m.group(1))}",
+        out,
+    )
+
+    # 5. Standalone integers (avoiding embedded digits inside any surviving Latin identifier)
+    out = re.sub(r"(?<![A-Za-z0-9])(\d{1,4})(?![A-Za-z0-9])", lambda m: _int_to_arabic_words(int(m.group(1))), out)
+    out = re.sub(r"\s+", " ", out).strip()
     return out
 
 
@@ -447,8 +501,9 @@ class SpeechEngineState:
         if os.environ.get("MEDICARE_SILMA_SKIP_WARMUP", "false").lower() == "true":
             return
         warmup_phrases = [
-            "مرحبًا، أنا يرعاني، رفيقك الصحي الذكي.",
-            "نرعاك بين أهلك، كيف يمكنني مساعدتك اليوم؟",
+            "مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي.",
+            "هل ترغب في إجراء فحص صحي، أم لديك مشكلة صحية تود الحديث عنها؟",
+            "بالتأكيد، لنبدأ الفحص. سأرشدك خطوة بخطوة.",
             "أنا يرعاني، رفيقك الصحي الذكي. نرعاك بين أهلك.",
         ]
         t0 = time.perf_counter()
@@ -480,8 +535,9 @@ class SpeechEngineState:
             ref_text_len = max(1, len(ref_txt))
             target_rms = 0.1
             sr = int(getattr(self.silma, "target_sample_rate", 24000))
+            inter_batch_pause = np.zeros(int(sr * 0.08), dtype=np.float32)
 
-            batches = chunk_text(clean_text, max_chars=120) or [clean_text]
+            batches = chunk_text(clean_text, max_chars=150) or [clean_text]
             waves: list[np.ndarray] = []
             with torch.inference_mode():
                 for idx, batch_text in enumerate(batches):
@@ -489,12 +545,15 @@ class SpeechEngineState:
                     if not gt:
                         continue
                     is_last = idx == len(batches) - 1
-                    if is_last:
-                        gt = normalize_last_word(gt)
-                        if gt and gt[-1] not in [".", ",", "،", "؟", "؛", ":", "!", "?", ";"]:
-                            gt = gt + ". "
+                    gt = normalize_last_word(gt)
+                    if is_last and gt and gt[-1] not in [".", ",", "،", "؟", "؛", ":", "!", "?", ";"]:
+                        gt = gt + ". "
+                    elif not is_last and gt and gt[-1] not in [".", ",", "،", "؟", "؛", ":", "!", "?", ";"]:
+                        gt = gt + " "
                     local_speed = (1.0 / 1.3) if len(gt) < 25 else 1.0
-                    duration = ref_len + int((ref_len / ref_text_len) * len(gt) / local_speed)
+                    # Add a small safety tail margin (+6 mel frames ~64ms) so dense Arabic words
+                    # and ending syllables are never clipped prematurely.
+                    duration = ref_len + int((ref_len / ref_text_len) * len(gt) / local_speed) + 6
 
                     gen, _ = self.silma.ema_model.sample(
                         cond=ref_mel,
@@ -511,9 +570,12 @@ class SpeechEngineState:
                         wav_t = self.silma.vocoder(gen_mel)
                     if self._silma_ref_rms < target_rms:
                         wav_t = wav_t * self._silma_ref_rms / target_rms
-                    wav_np = fast_trim(wav_t.squeeze().cpu().numpy(), top_db=40, dont_trim_end=is_last)
+                    # Preserve quiet ending Arabic consonants (ه/ح/ت/س) across intermediate batches too.
+                    wav_np = fast_trim(wav_t.squeeze().cpu().numpy(), top_db=45, dont_trim_end=True)
                     if wav_np.size > 0:
-                        waves.append(wav_np)
+                        waves.append(wav_np.astype(np.float32, copy=False))
+                        if not is_last:
+                            waves.append(inter_batch_pause)
 
             if not waves:
                 raise HTTPException(status_code=500, detail="Generated empty audio")

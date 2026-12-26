@@ -191,6 +191,8 @@ export function mountApp(root, deps = {}) {
   let activeSttOp = null;
   let activeTtsOp = null;
   let activeWsTurnId = null;
+  let lastFinishedWsTurnId = null;
+  let pendingWsUnsentText = null;
   let wsStreamToken = null;
   let pendingSegmentMeta = [];
   let voiceInitInFlight = false;
@@ -530,9 +532,11 @@ export function mountApp(root, deps = {}) {
     voiceRequest?.abort();
     voiceRequest = null;
     activeWsTurnId = null;
+    pendingWsUnsentText = null;
     wsStreamToken = null;
     pendingSegmentMeta = [];
     if (nextStatus === 'inactive' || nextStatus === 'muted') {
+      lastFinishedWsTurnId = null;
       ephemeralVoiceHistory = [];
       lastVoiceSubmission = { key: '', atMs: 0 };
       clearExamSpeakWatchdog();
@@ -666,7 +670,6 @@ export function mountApp(root, deps = {}) {
       state.examVoiceCyclePhase = 'narrating_results';
       state.voiceExamStep = 'complete';
       state.voiceLastGuidance = narration.spokenText;
-      state.voiceCaption = narration.spokenText;
 
       // Preserve continuity across pre-exam symptoms and newly measured results in ephemeral history.
       ephemeralVoiceHistory = [
@@ -675,6 +678,9 @@ export function mountApp(root, deps = {}) {
       ].slice(-6);
 
       if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped && !state.voiceEmergencyActive) {
+        // Do NOT display the full narration as spoken before playback actually begins;
+        // onSegmentStart updates voiceCaption synchronously as each segment starts playing.
+        state.voiceCaption = 'جارٍ تجهيز النتائج...';
         speakVoiceAssistant(narration.spokenText, {
           resumeAfter: true,
           allowCloud: productExperience,
@@ -683,6 +689,7 @@ export function mountApp(root, deps = {}) {
           examRole: 'result_narration',
         });
       } else {
+        state.voiceCaption = narration.spokenText;
         state.examVoiceCyclePhase = null;
         syncExamMicSuspension(false);
         render();
@@ -1849,13 +1856,17 @@ export function mountApp(root, deps = {}) {
             state.continueSummaryId = null;
             state.continueSummaryTitle = null;
           }
-          voiceSocket.setRobotBusy?.(true);
+          // Do NOT flip robotBusy/speaking back ON if playback for this turnId already finished.
+          const alreadyFinished = msg.turnId != null && msg.turnId === lastFinishedWsTurnId;
+          if (!alreadyFinished) {
+            voiceSocket.setRobotBusy?.(true);
+            coordinator.setState('speaking', msg.isEmergency ? SPEECH_PRIORITY.EMERGENCY : SPEECH_PRIORITY.USER_REPLY);
+          }
           // Do NOT dump full reply text before audio begins when syncedWithAudio is active;
           // captions follow actual spoken audio segments via onSegmentStart.
           if (!msg.syncedWithAudio || state.voiceAssistantMuted) {
             state.voiceCaption = replyText || state.voiceCaption;
           }
-          coordinator.setState('speaking', msg.isEmergency ? SPEECH_PRIORITY.EMERGENCY : SPEECH_PRIORITY.USER_REPLY);
           render();
         },
         onAudioStart: (msg) => {
@@ -1865,6 +1876,7 @@ export function mountApp(root, deps = {}) {
           }
           clearExamSpeakWatchdog();
           activeWsTurnId = msg.turnId;
+          pendingWsUnsentText = null;
           pendingSegmentMeta = [];
           const myTurn = msg.turnId;
           const mySeq = voiceModeSeq;
@@ -1891,14 +1903,40 @@ export function mountApp(root, deps = {}) {
             },
             onEnd: () => {
               if (destroyed || opEpoch !== authEpoch) return;
+              const trailingUnsent = activeWsTurnId === myTurn ? pendingWsUnsentText : null;
               if (activeWsTurnId === myTurn) activeWsTurnId = null;
+              lastFinishedWsTurnId = myTurn;
+              pendingWsUnsentText = null;
               wsStreamToken = null;
               pendingSegmentMeta = [];
+              if (trailingUnsent && trailingUnsent.trim() && state.voiceAssistantActive && !state.voiceAssistantMuted) {
+                state.voiceCaption = trailingUnsent;
+                const voiceCaps = voice.getCapabilities();
+                handleSafeTtsFallback(
+                  trailingUnsent,
+                  {
+                    onStart: () => { state.voiceAssistantStatus = 'speaking'; render(); },
+                    onSegmentStart: (_idx, segText) => {
+                      if (segText) {
+                        state.voiceCaption = segText;
+                        updateProductRobot();
+                      }
+                    },
+                    onEnd: () => finishVoiceSpeakingCycle(opEpoch, mySeq, myResumeAfter, mySpeakToken),
+                    onError: () => recoverActiveExamSpeakOnFailure(opEpoch, mySeq, mySpeakToken, 'partial_tts_tail_error'),
+                  },
+                  'partial_tts_tail',
+                  voiceCaps,
+                );
+                return;
+              }
               finishVoiceSpeakingCycle(opEpoch, mySeq, myResumeAfter, mySpeakToken);
             },
             onError: (err) => {
               if (destroyed || opEpoch !== authEpoch) return;
               if (activeWsTurnId === myTurn) activeWsTurnId = null;
+              lastFinishedWsTurnId = myTurn;
+              pendingWsUnsentText = null;
               wsStreamToken = null;
               pendingSegmentMeta = [];
               voiceSocket.setRobotSpeaking(false);
@@ -1921,6 +1959,9 @@ export function mountApp(root, deps = {}) {
         },
         onAudioEnd: (msg) => {
           if (destroyed || opEpoch !== authEpoch || msg.turnId !== activeWsTurnId || wsStreamToken === null) return;
+          if (msg.partial && typeof msg.unsentText === 'string' && msg.unsentText.trim()) {
+            pendingWsUnsentText = msg.unsentText.trim();
+          }
           localSpeech.endStream(wsStreamToken);
         },
         onAudioStop: () => {
@@ -1929,6 +1970,7 @@ export function mountApp(root, deps = {}) {
           voiceSocket.setRobotSpeaking(false);
           voiceSocket.setRobotBusy?.(false);
           activeWsTurnId = null;
+          pendingWsUnsentText = null;
           wsStreamToken = null;
           pendingSegmentMeta = [];
           // If an exam speak_local was stopped externally without being superseded, recover cleanly.
@@ -2644,6 +2686,9 @@ export function mountApp(root, deps = {}) {
     state.continueSummaryId = null;
     state.continueSummaryTitle = null;
     pendingSegmentMeta = [];
+    activeWsTurnId = null;
+    lastFinishedWsTurnId = null;
+    pendingWsUnsentText = null;
     cloudSpeech.dispose();
     localSpeech.dispose();
     voiceSocket.disconnect();

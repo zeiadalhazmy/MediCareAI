@@ -515,6 +515,7 @@ public static class VoiceWebSocketEndpoint
             string? activeProvider = null;
             string? lastDiag = null;
 
+            var unsentSegments = new List<string>();
             for (int i = 0; i < segments.Count; i++)
             {
                 turnCt.ThrowIfCancellationRequested();
@@ -528,13 +529,25 @@ public static class VoiceWebSocketEndpoint
                 else
                 {
                     lastDiag = res.LastDiag;
+                    for (int j = i; j < segments.Count; j++)
+                        unsentSegments.Add(segments[j]);
                     break;
                 }
             }
 
             if (audioStarted)
             {
-                await SendJsonAsync(new { type = "audio_end", turnId, provider = activeProvider, segmentsSent = sentCount, totalSegments = segments.Count }, turnCt);
+                var unsentText = unsentSegments.Count > 0 ? string.Join(" ", unsentSegments) : null;
+                await SendJsonAsync(new
+                {
+                    type = "audio_end",
+                    turnId,
+                    provider = activeProvider,
+                    segmentsSent = sentCount,
+                    totalSegments = segments.Count,
+                    partial = unsentSegments.Count > 0,
+                    unsentText
+                }, turnCt);
                 return;
             }
 
@@ -710,11 +723,18 @@ public static class VoiceWebSocketEndpoint
                 string? activeTtsProvider = null;
                 string? lastTtsDiag = null;
                 var spokenSegments = new List<string>();
+                var unsentSegments = new List<string>();
+                var ttsFailedMidStream = false;
 
                 await foreach (var segment in segmentChannel.Reader.ReadAllAsync(turnCt))
                 {
                     turnCt.ThrowIfCancellationRequested();
                     spokenSegments.Add(segment);
+                    if (ttsFailedMidStream)
+                    {
+                        unsentSegments.Add(segment);
+                        continue;
+                    }
                     if (!audioStarted)
                     {
                         await SendJsonAsync(new { type = "state", state = "speaking", turnId }, turnCt);
@@ -736,7 +756,8 @@ public static class VoiceWebSocketEndpoint
                     else
                     {
                         lastTtsDiag = res.LastDiag;
-                        break;
+                        ttsFailedMidStream = true;
+                        unsentSegments.Add(segment);
                     }
                 }
 
@@ -765,13 +786,16 @@ public static class VoiceWebSocketEndpoint
 
                 if (audioStarted)
                 {
+                    var unsentText = unsentSegments.Count > 0 ? string.Join(" ", unsentSegments) : null;
                     await SendJsonAsync(new
                     {
                         type = "audio_end",
                         turnId,
                         provider = activeTtsProvider,
                         segmentsSent,
-                        totalSegments = spokenSegments.Count
+                        totalSegments = spokenSegments.Count,
+                        partial = unsentSegments.Count > 0,
+                        unsentText
                     }, turnCt);
                 }
                 else if (!string.IsNullOrWhiteSpace(fullSpoken))
@@ -1082,7 +1106,7 @@ public static class VoiceWebSocketEndpoint
                     {
                         var text = root.TryGetProperty("text", out var txtProp) ? (txtProp.GetString() ?? "").Trim() : "";
                         var allowGroq = !root.TryGetProperty("allowGroq", out var agProp) || agProp.GetBoolean();
-                        if (string.IsNullOrWhiteSpace(text) || text.Length > 700) break;
+                        if (string.IsNullOrWhiteSpace(text) || text.Length > SpeechTextFormatter.MaxSpokenCharacters) break;
                         var (turnId, turnCts) = StartNewTurn(isConversation: false);
                         _ = Task.Run(async () =>
                         {
@@ -1190,7 +1214,7 @@ public static class VoiceWebSocketEndpoint
 
         private static int FindSafeCutIndex(string text, int minChars, int maxChars)
         {
-            // Scan for sentence boundaries first (., !, ?, ؟, ؛, \n) while protecting decimals like 36.5.
+            // Scan for sentence boundaries first (., !, ?, ؟, ؛, \n) while protecting decimals like 36.5 and ٣٦٫٥.
             for (int i = minChars; i < text.Length; i++)
             {
                 char c = text[i];
@@ -1198,11 +1222,11 @@ public static class VoiceWebSocketEndpoint
                 if (!isEnd) continue;
                 if (c == '.')
                 {
-                    // Wait for the next char after '.' if it follows a digit so "36." never splits before "5".
-                    if (i > 0 && char.IsDigit(text[i - 1]))
+                    // Wait for the next char after '.' if it follows a digit so "36." never splits before "5" or "05".
+                    if (i > 0 && IsAnyDigit(text[i - 1]))
                     {
                         if (i + 1 >= text.Length) return -1;
-                        if (char.IsDigit(text[i + 1])) continue;
+                        if (IsAnyDigit(text[i + 1])) continue;
                     }
                 }
                 if (EndsWithIncompleteNumberOrUnit(text.AsSpan(0, i + 1))) continue;
@@ -1210,7 +1234,7 @@ public static class VoiceWebSocketEndpoint
             }
 
             // If a single sentence is long (>= maxChars), split at natural clause punctuation (، / , / :)
-            // or clean word boundary without cutting a number/unit pair.
+            // or clean word boundary without cutting a number/unit pair or medical abbreviation.
             if (text.Length >= maxChars)
             {
                 var limit = Math.Min(text.Length - 1, maxChars);
@@ -1229,13 +1253,28 @@ public static class VoiceWebSocketEndpoint
             return -1;
         }
 
+        private static bool IsAnyDigit(char c) =>
+            char.IsDigit(c) || c is (>= '٠' and <= '٩') or (>= '۰' and <= '۹');
+
         private static bool EndsWithIncompleteNumberOrUnit(ReadOnlySpan<char> slice)
         {
             var trimmed = slice.TrimEnd();
             if (trimmed.Length == 0) return true;
             char last = trimmed[^1];
-            // Never end a streamed segment on a bare digit, decimal point, or degree/percent prefix without its unit/context.
-            return char.IsDigit(last) || last is '°' or '%' or '/' or '-';
+            // Never end a streamed segment on a bare digit, decimal separator, degree/percent prefix,
+            // or mid-abbreviation Latin token (e.g. "SpO", "BP", "HR") before its unit/value completes.
+            if (IsAnyDigit(last) || last is '°' or '%' or '٪' or '٫' or '/' or '-' or '–' or '—')
+                return true;
+            if (last is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z'))
+            {
+                int start = trimmed.Length - 1;
+                while (start > 0 && trimmed[start - 1] is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9'))
+                    start--;
+                var tailWord = trimmed[start..];
+                if (tailWord.Length <= 4)
+                    return true;
+            }
+            return false;
         }
     }
 
