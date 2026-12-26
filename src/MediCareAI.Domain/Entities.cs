@@ -102,7 +102,10 @@ public sealed record ExamResultSnapshot(
     bool IsLiveCurrent,
     bool HasAnyAcceptedMeasurement,
     IReadOnlyList<string> MissingFields,
-    string CompletionStatus = "empty");
+    string CompletionStatus = "empty",
+    bool HasConfirmedStableMeasurement = false,
+    string StabilityStatus = "empty",
+    IReadOnlyList<string>? ConfirmedFields = null);
 
 public sealed record ExamDetails(
     ExamSession Session,

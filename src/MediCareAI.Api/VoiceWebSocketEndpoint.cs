@@ -154,7 +154,9 @@ public static class VoiceWebSocketEndpoint
         var summaryPersistLock = new object();
         long turnSeq = 0;
         CancellationTokenSource? activeTurnCts = null;
+        bool activeTurnIsConversation = false;
         CancellationTokenSource? activeSttCts = null;
+        bool micSuspended = false;
         Guid? boundSessionId = null;
         Guid? continueSummaryId = null;
         bool externalAiConsent = false;
@@ -287,19 +289,39 @@ public static class VoiceWebSocketEndpoint
             }
         }
 
-        void CancelActiveSttOnly()
+        bool IsMicSuspended()
+        {
+            lock (stateLock) return micSuspended;
+        }
+
+        long? CancelActiveConversationAndStt()
         {
             CancellationTokenSource? prevStt;
+            CancellationTokenSource? prevConv = null;
+            long? cancelledTurn = null;
             lock (stateLock)
             {
                 prevStt = activeSttCts;
                 activeSttCts = null;
+                if (activeTurnCts is not null && activeTurnIsConversation)
+                {
+                    prevConv = activeTurnCts;
+                    activeTurnCts = null;
+                    activeTurnIsConversation = false;
+                    cancelledTurn = ++turnSeq;
+                }
             }
             if (prevStt is not null)
             {
                 try { prevStt.Cancel(); } catch { }
                 prevStt.Dispose();
             }
+            if (prevConv is not null)
+            {
+                try { prevConv.Cancel(); } catch { }
+                prevConv.Dispose();
+            }
+            return cancelledTurn;
         }
 
         long CancelActiveTurn()
@@ -311,6 +333,7 @@ public static class VoiceWebSocketEndpoint
             {
                 prev = activeTurnCts;
                 activeTurnCts = null;
+                activeTurnIsConversation = false;
                 prevStt = activeSttCts;
                 activeSttCts = null;
                 nextTurn = ++turnSeq;
@@ -360,12 +383,13 @@ public static class VoiceWebSocketEndpoint
                 {
                     done = activeTurnCts;
                     activeTurnCts = null;
+                    activeTurnIsConversation = false;
                 }
             }
             done?.Dispose();
         }
 
-        (long TurnId, CancellationTokenSource Cts) StartNewTurn()
+        (long TurnId, CancellationTokenSource Cts) StartNewTurn(bool isConversation = true)
         {
             CancellationTokenSource? prev;
             var nextCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -374,6 +398,7 @@ public static class VoiceWebSocketEndpoint
             {
                 prev = activeTurnCts;
                 activeTurnCts = nextCts;
+                activeTurnIsConversation = isConversation;
                 nextTurn = ++turnSeq;
             }
             if (prev is not null)
@@ -587,6 +612,7 @@ public static class VoiceWebSocketEndpoint
                     historicalContext);
 
                 turnCt.ThrowIfCancellationRequested();
+                if (IsMicSuspended()) return;
 
                 // 1. Immediate outcome: validation error, consent required, rate limit, or deterministic emergency override.
                 if (prepared.ImmediateOutcome is not null)
@@ -834,7 +860,6 @@ public static class VoiceWebSocketEndpoint
 
         var recvBuffer = new byte[MaxBinaryFrameBytes];
         var cleanCloseRequested = false;
-        var micSuspended = false;
         try
         {
             while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
@@ -874,7 +899,7 @@ public static class VoiceWebSocketEndpoint
 
                 if (result.MessageType == WebSocketMessageType.Binary)
                 {
-                    if (micSuspended) continue;
+                    if (IsMicSuspended()) continue;
                     var chunk = msgStream.ToArray();
                     if (pcmBuffer.Length + chunk.Length <= MaxPcmUtteranceBytes)
                         pcmBuffer.Write(chunk, 0, chunk.Length);
@@ -895,6 +920,10 @@ public static class VoiceWebSocketEndpoint
                             {
                                 boundSessionId = sidProp.ValueKind == JsonValueKind.String && Guid.TryParse(sidProp.GetString(), out var g) ? g : null;
                                 if (boundSessionId.HasValue) linkedExamIds.Add(boundSessionId.Value);
+                            }
+                            if (root.TryGetProperty("linkExamId", out var linkProp) && linkProp.ValueKind == JsonValueKind.String && Guid.TryParse(linkProp.GetString(), out var linkedExam))
+                            {
+                                linkedExamIds.Add(linkedExam);
                             }
                             if (root.TryGetProperty("continueSummaryId", out var csidProp))
                             {
@@ -947,22 +976,26 @@ public static class VoiceWebSocketEndpoint
 
                     case "suspend_mic":
                     {
-                        micSuspended = true;
+                        lock (stateLock) micSuspended = true;
                         pcmBuffer.SetLength(0);
-                        CancelActiveSttOnly();
+                        var cancelledConvTurn = CancelActiveConversationAndStt();
+                        if (cancelledConvTurn.HasValue)
+                        {
+                            await SendJsonAsync(new { type = "audio_stop", turnId = cancelledConvTurn.Value }, ct);
+                        }
                         break;
                     }
 
                     case "resume_mic":
                     {
-                        micSuspended = false;
+                        lock (stateLock) micSuspended = false;
                         pcmBuffer.SetLength(0);
                         break;
                     }
 
                     case "speech_end":
                     {
-                        if (micSuspended)
+                        if (IsMicSuspended())
                         {
                             pcmBuffer.SetLength(0);
                             break;
@@ -977,14 +1010,16 @@ public static class VoiceWebSocketEndpoint
                         {
                             try
                             {
+                                if (IsMicSuspended()) return;
                                 if (!hadActiveReply)
                                     await SendJsonAsync(new { type = "state", state = "transcribing" }, sttCts.Token);
                                 var stt = await speechWorker.TranscribePcm16Async(audioBytes, languageHint, sttCts.Token);
                                 sttCts.Token.ThrowIfCancellationRequested();
+                                if (IsMicSuspended()) return;
                                 var cleanText = (stt.Text ?? "").Trim();
                                 if (stt.StatusCode != 200 || string.IsNullOrWhiteSpace(cleanText))
                                 {
-                                    if (!HasActiveReplyTurn())
+                                    if (!HasActiveReplyTurn() && !IsMicSuspended())
                                     {
                                         if (stt.StatusCode != 200)
                                         {
@@ -997,11 +1032,12 @@ public static class VoiceWebSocketEndpoint
 
                                 lock (stateLock)
                                 {
+                                    if (micSuspended) return;
                                     lastSttQueueMs = stt.QueueWaitMs;
                                     lastSttInferMs = stt.InferenceMs ?? stt.DurationMs;
                                 }
 
-                                var (turnId, turnCts) = StartNewTurn();
+                                var (turnId, turnCts) = StartNewTurn(isConversation: true);
                                 await SendJsonAsync(new
                                 {
                                     type = "transcript",
@@ -1014,7 +1050,7 @@ public static class VoiceWebSocketEndpoint
                                 }, turnCts.Token);
                                 bool delegated;
                                 lock (stateLock) delegated = clientHandlesTranscript;
-                                if (!delegated)
+                                if (!delegated && !IsMicSuspended())
                                 {
                                     await ProcessTranscriptTurnAsync(cleanText, turnId, turnCts.Token);
                                 }
@@ -1026,6 +1062,7 @@ public static class VoiceWebSocketEndpoint
 
                     case "utterance_text":
                     {
+                        if (IsMicSuspended()) break;
                         var text = root.TryGetProperty("text", out var txtProp) ? (txtProp.GetString() ?? "").Trim() : "";
                         if (string.IsNullOrWhiteSpace(text) || text.Length > AssistantPolicy.MaxMessageLength) break;
                         if (root.TryGetProperty("sessionId", out var sidProp))
@@ -1036,7 +1073,7 @@ public static class VoiceWebSocketEndpoint
                                 if (boundSessionId.HasValue) linkedExamIds.Add(boundSessionId.Value);
                             }
                         }
-                        var (turnId, turnCts) = StartNewTurn();
+                        var (turnId, turnCts) = StartNewTurn(isConversation: true);
                         _ = Task.Run(() => ProcessTranscriptTurnAsync(text, turnId, turnCts.Token), CancellationToken.None);
                         break;
                     }
@@ -1046,7 +1083,7 @@ public static class VoiceWebSocketEndpoint
                         var text = root.TryGetProperty("text", out var txtProp) ? (txtProp.GetString() ?? "").Trim() : "";
                         var allowGroq = !root.TryGetProperty("allowGroq", out var agProp) || agProp.GetBoolean();
                         if (string.IsNullOrWhiteSpace(text) || text.Length > 700) break;
-                        var (turnId, turnCts) = StartNewTurn();
+                        var (turnId, turnCts) = StartNewTurn(isConversation: false);
                         _ = Task.Run(async () =>
                         {
                             try

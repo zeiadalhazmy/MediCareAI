@@ -840,6 +840,16 @@ def main() -> int:
         renderer = view.locator("#product-avatar").get_attribute("data-renderer")
         assert renderer == "webgl", "Product must render the articulated WebGL robot in Chromium"
         assert view.locator("#product-avatar canvas").count() == 1
+        # P17: Verify exact opening greeting appears once on login/open and capture greeting screenshot
+        wait_until(
+            view,
+            lambda: view.evaluate("() => window.__fakeUtterances.some(u => (u.text || '').includes('هل ترغب في إجراء فحص صحي'))"),
+            8.0,
+            "Expected P17 automatic opening greeting on Robot screen",
+        )
+        assert "هل ترغب في إجراء فحص صحي" in view.locator("#product-spoken-caption").inner_text()
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p17-greeting-desktop.png"))
         # P15 / P15-B: Verify real WebGL GLB performance stats and zero horizontal overflow on desktop
         view.wait_for_timeout(200)
         stats_active = view.evaluate("() => window.__yaraaniRobotStats?.() ?? null")
@@ -983,6 +993,220 @@ def main() -> int:
             # Cancel examination cleanly via UI escape button
             view.locator("#product-exam-links [data-action='cancel-session']").click()
             view.locator("#product-exam-links [data-action='start-session']").wait_for(state="visible", timeout=10000)
+
+            # P17: Full Intelligent Health Journey E2E in real Chromium:
+            # 1) Negation ("لا أريد أن أبدأ الفحص") must NOT start an exam; routes as conversation
+            # 2) Direct Arabic command ("فحص") starts immediately WITHOUT redundant confirmation
+            # 3) Full-cycle mic suspension engages BEFORE exam_intro ("بالتأكيد، لنبدأ الفحص")
+            # 4) Readings arriving DURING step instruction TTS do NOT skip the step
+            # 5) Presence -> Temp -> Pulse auto-finishes session ONCE, narrates authoritative snapshot,
+            #    and automatically resumes listening ONLY AFTER result narration completes!
+            def finish_product_tts():
+                for _ in range(16):
+                    fired = view.evaluate("""
+                      (() => {
+                        const pending = window.__fakeUtterances.filter(u => !u.__done);
+                        if (!pending.length) return false;
+                        const u = pending[0];
+                        u.__done = true;
+                        if (u.onend) u.onend();
+                        return true;
+                      })()
+                    """)
+                    if not fired:
+                        break
+                    view.wait_for_timeout(40)
+
+            # Re-enable hands-free voice (was explicitly stopped in earlier P13-08D test)
+            recs_before_p17 = view.evaluate("window.__fakeRecognitions.length")
+            view.locator("#voice-activate-btn").click()
+            finish_product_tts()
+            wait_until(
+                view,
+                lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_p17}"),
+                8.0,
+                "Expected hands-free listening after re-activating voice for P17 journey",
+            )
+
+            # Negation must NOT start a session; routes to /api/v1/assistant/voice as conversation
+            utts_before_neg = view.evaluate("window.__fakeUtterances.length")
+            with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST") as neg_resp:
+                view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+                  results: [{0: {transcript: 'لا أريد أن أبدأ الفحص'}, isFinal: true}]
+                })""")
+            assert neg_resp.value.status == 200
+            assert view.locator("#product-exam-links [data-action='start-session']").count() == 1, "Negation must NOT start exam!"
+            wait_until(view, lambda: view.evaluate(f"window.__fakeUtterances.length > {utts_before_neg}"), 5.0)
+            if shot_dir:
+                view.screenshot(path=str(shot_dir / "p17-conversation-desktop.png"))
+
+            # Finish conversation reply TTS -> auto-resumes listening
+            recs_before_start = view.evaluate("window.__fakeRecognitions.length")
+            finish_product_tts()
+            wait_until(
+                view,
+                lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_start}"),
+                8.0,
+                "Expected auto-resume listening after conversation reply",
+            )
+
+            # Direct Arabic exam request ("فحص") -> starts immediately without redundant confirmation!
+            utts_before_exam = view.evaluate("window.__fakeUtterances.length")
+            view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+              results: [{0: {transcript: 'فحص'}, isFinal: true}]
+            })""")
+            view.locator("#product-exam-links [data-action='cancel-session']").wait_for(state="visible", timeout=10000)
+            wait_until(
+                view,
+                lambda: "الاستماع متوقف مؤقتًا أثناء القياس" in view.locator("#product-voice-state").inner_text(),
+                5.0,
+                "P17 full-cycle mic suspension must engage immediately on exam start (before Step 1)",
+            )
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_exam}).some(u => (u.text || '').includes('بالتأكيد، لنبدأ الفحص'))"),
+                5.0,
+                "Expected exact P17 exam start phrase",
+            )
+
+            hb_p17 = product.request.post(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                headers={"X-Device-Key": device_key},
+            ).json()
+            p17_sid = (hb_p17.get("activeSession") or {}).get("id")
+            assert p17_sid, f"Expected active P17 session id: {hb_p17}"
+
+            # Complete exam_intro TTS -> Yaraani speaks Step 1 (presence)
+            utts_before_pres = view.evaluate("window.__fakeUtterances.length")
+            finish_product_tts()
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_pres}).some(u => (u.text || '').includes('حساس الأجسام'))"),
+                6.0,
+                "Expected presence step instruction after exam_intro",
+            )
+
+            # Send 2 presence readings WHILE presence instruction is still speaking -> MUST NOT skip Step 1!
+            for idx in range(2):
+                product.request.post(
+                    f"{base_url}/api/v1/simulation/readings",
+                    headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                    data=json.dumps({
+                        "deviceId": args.device_id,
+                        "sessionId": p17_sid,
+                        "measurementId": f"p17-midspeech-pres-{idx}",
+                        "objectDetected": True,
+                    }),
+                )
+                view.wait_for_timeout(150)
+            assert "الخطوة 1 من 3" in view.locator("#product-guided-progress").inner_text(), "Mid-speech readings must NOT skip presence step!"
+
+            # Complete presence TTS -> send 2 fresh presence readings -> advances to Step 2 (temperature)
+            utts_before_temp = view.evaluate("window.__fakeUtterances.length")
+            finish_product_tts()
+            for idx in range(2):
+                r = product.request.post(
+                    f"{base_url}/api/v1/simulation/readings",
+                    headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                    data=json.dumps({
+                        "deviceId": args.device_id,
+                        "sessionId": p17_sid,
+                        "measurementId": f"p17-pres-{idx}",
+                        "objectDetected": True,
+                    }),
+                )
+                assert r.status in (200, 201)
+                view.wait_for_timeout(200)
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_temp}).some(u => (u.text || '').includes('حساس الحرارة'))"),
+                8.0,
+                "Expected temperature step instruction after presence confirmed",
+            )
+            if shot_dir:
+                view.screenshot(path=str(shot_dir / "p17-exam-guidance-desktop.png"))
+
+            # Complete temperature TTS -> send 2 consistent surface temp readings -> advances to Step 3 (pulse)
+            utts_before_pulse = view.evaluate("window.__fakeUtterances.length")
+            finish_product_tts()
+            for idx, val in enumerate([36.6, 36.7]):
+                r = product.request.post(
+                    f"{base_url}/api/v1/simulation/readings",
+                    headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                    data=json.dumps({
+                        "deviceId": args.device_id,
+                        "sessionId": p17_sid,
+                        "measurementId": f"p17-temp-{idx}",
+                        "objectDetected": True,
+                        "temperatureC": val,
+                    }),
+                )
+                assert r.status in (200, 201)
+                view.wait_for_timeout(200)
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_pulse}).some(u => (u.text || '').includes('حساس النبض'))"),
+                8.0,
+                "Expected pulse step instruction after temperature confirmed",
+            )
+
+            # Complete pulse TTS -> send 2 consistent pulse/SpO2 readings -> AUTO-FINISH + AUTHORITATIVE NARRATION!
+            utts_before_narration = view.evaluate("window.__fakeUtterances.length")
+            finish_product_tts()
+            for idx, (hr, sp) in enumerate([(75, 98), (76, 98)]):
+                r = product.request.post(
+                    f"{base_url}/api/v1/simulation/readings",
+                    headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                    data=json.dumps({
+                        "deviceId": args.device_id,
+                        "sessionId": p17_sid,
+                        "measurementId": f"p17-pulse-{idx}",
+                        "objectDetected": False,
+                        "heartRateBpm": hr,
+                        "spo2Percent": sp,
+                    }),
+                )
+                assert r.status in (200, 201)
+                view.wait_for_timeout(200)
+
+            # Session MUST auto-finish on server and narrate exact snapshot values while mic remains suspended!
+            wait_until(
+                view,
+                lambda: view.locator("#product-exam-links [data-action='start-session']").count() == 1,
+                10.0,
+                "Expected P17 automatic session finish after all measurements stabilized",
+            )
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_narration}).some(u => (u.text || '').includes('36 فاصلة 7') && (u.text || '').includes('76') && (u.text || '').includes('98'))"),
+                10.0,
+                "Expected authoritative snapshot narration matching 36.7 C, 76 bpm, 98%",
+            )
+            assert "الاستماع متوقف مؤقتًا أثناء القياس" in view.locator("#product-voice-state").inner_text(), (
+                "Mic must remain suspended until final result narration finishes!"
+            )
+            assert view.locator("#product-result").is_visible()
+            assert "36.7" in view.locator("#product-result").inner_text()
+            if shot_dir:
+                view.screenshot(path=str(shot_dir / "p17-results-desktop.png"))
+
+            # Complete result narration TTS -> mic suspension lifts & hands-free listening resumes automatically!
+            recs_before_resume = view.evaluate("window.__fakeRecognitions.length")
+            finish_product_tts()
+            wait_until(
+                view,
+                lambda: "الاستماع متوقف مؤقتًا أثناء القياس" not in view.locator("#product-voice-state").inner_text(),
+                8.0,
+                "Mic suspension must clear automatically after result narration ends",
+            )
+            wait_until(
+                view,
+                lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_resume}"),
+                8.0,
+                "Hands-free listening must resume automatically after result narration ends",
+            )
+            # Stop voice cleanly before proceeding to Settings/History/Mobile checks
+            view.locator("#voice-activate-btn").click()
 
         # P13-09 / P15: Verify persistent preferences in Settings (grouped & collapsible diagnostics) & Results/Summaries UX
         view.locator(".product-nav-devices").click()

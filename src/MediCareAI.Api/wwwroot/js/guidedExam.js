@@ -1,27 +1,53 @@
 import { assessReading } from './reliability.js';
 
-const steps = [
-  { key: 'presence', text: 'اقترب من حساس الأجسام حتى يكتشف وجودك.', fields: ['objectDetected'] },
-  { key: 'temperature', text: 'تم رصد وجودك. وجّه الهدف أمام حساس الحرارة وابقَ ثابتًا قليلًا حتى أنتهي من القياس.', fields: ['temperatureC'] },
-  { key: 'pulse', text: 'تم قياس حرارة السطح بنجاح. ضع إصبعك على الحساس وابقَ ثابتًا قليلًا حتى أنتهي من القياس.', fields: ['heartRateBpm', 'spo2Percent'] },
-];
+const STEP_DEFS = {
+  presence: {
+    key: 'presence',
+    text: 'اقترب من حساس الأجسام حتى يكتشف وجودك.',
+    reminder: 'لم يتم تأكيد وجودك بعد. اقترب من حساس الأجسام وحاول ضبط وضعك.',
+    timeout: 'استغرق كشف الوجود وقتًا أطول من المعتاد. يمكنك إعادة المحاولة بعد ضبط التموضع أمام الحساس.',
+    fields: ['objectDetected'],
+  },
+  temperature: {
+    key: 'temperature',
+    text: 'تم رصد وجودك. وجّه الهدف أمام حساس الحرارة وابقَ ثابتًا قليلًا حتى أنتهي من القياس.',
+    reminder: 'لم تثبت قراءة الحرارة بعد. وجّه الهدف أمام حساس الحرارة وابقَ ثابتًا.',
+    timeout: 'لم تثبت قراءة حرارة السطح خلال المهلة المحددة. يمكنك إعادة المحاولة أو إلغاء الفحص.',
+    fields: ['temperatureC'],
+  },
+  pulse: {
+    key: 'pulse',
+    text: 'تم قياس حرارة السطح بنجاح. ضع إصبعك برفق على حساس النبض وابقَ ثابتًا قليلًا حتى أنتهي من القياس.',
+    standaloneText: 'ضع إصبعك برفق على حساس النبض وابقَ ثابتًا قليلًا حتى أنتهي من القياس.',
+    reminder: 'لم تكتمل قراءة النبض والأكسجين بعد. ضع إصبعك برفق وابقَ ثابتًا دون ضغط زائد.',
+    timeout: 'لم تكتمل قراءة النبض أو الأكسجين خلال المهلة. يمكنك إعادة المحاولة أو إنهاء الفحص بالنتائج المتاحة.',
+    fields: ['heartRateBpm', 'spo2Percent'],
+  },
+};
 
-const REMINDERS = [
-  'لم يتم تأكيد وجودك بعد. اقترب من حساس الأجسام وحاول ضبط وضعك.',
-  'لم تثبت قراءة الحرارة بعد. وجّه الهدف أمام حساس الحرارة وابق ثابتًا.',
-  'لم تكتمل قراءة النبض والأكسجين بعد. ضع إصبعك جيدًا وابق ثابتًا دون ضغط زائد.',
-];
+function buildStepList(scope) {
+  if (scope === 'temperature') {
+    return [STEP_DEFS.presence, STEP_DEFS.temperature];
+  }
+  if (scope === 'pulse') {
+    return [{ ...STEP_DEFS.pulse, text: STEP_DEFS.pulse.standaloneText }];
+  }
+  return [STEP_DEFS.presence, STEP_DEFS.temperature, STEP_DEFS.pulse];
+}
 
-const TIMEOUT_PROMPTS = [
-  'استغرق كشف الوجود وقتًا أطول من المعتاد. يمكنك إعادة المحاولة بعد ضبط التموضع أمام الحساس.',
-  'لم تثبت قراءة حرارة السطح خلال المهلة المحددة. يمكنك إعادة المحاولة أو إلغاء الفحص.',
-  'لم تكتمل قراءة النبض أو الأكسجين خلال المهلة. يمكنك إعادة المحاولة أو إنهاء الفحص بالنتائج المتاحة.',
-];
+function requiredFieldsForScope(scope) {
+  if (scope === 'temperature') return ['temperatureC'];
+  if (scope === 'pulse') return ['heartRateBpm', 'spo2Percent'];
+  return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
+}
 
 export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs = 45000 } = {}) {
+  let scope = 'full';
+  let activeSteps = buildStepList('full');
   let sessionId = null;
   let step = 0;
   let instructed = false;
+  let instructionSpeaking = false;
   let stepStartedAt = -Infinity;
   let lastCueAt = -Infinity;
   let lastReadingId = null;
@@ -48,10 +74,15 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     lastObservedUnstable = new Set();
   }
 
-  function reset() {
+  function reset({ keepScope = false } = {}) {
+    if (!keepScope) {
+      scope = 'full';
+      activeSteps = buildStepList('full');
+    }
     sessionId = null;
     step = 0;
     instructed = false;
+    instructionSpeaking = false;
     stepStartedAt = -Infinity;
     lastCueAt = -Infinity;
     lastReadingId = null;
@@ -64,9 +95,34 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     timeoutAnnounced = false;
   }
 
+  function setScope(nextScope = 'full') {
+    const normalized = nextScope === 'temperature' || nextScope === 'pulse' ? nextScope : 'full';
+    scope = normalized;
+    activeSteps = buildStepList(normalized);
+    // Reset step progress cleanly when switching scope before/at start of a session
+    step = 0;
+    instructed = false;
+    instructionSpeaking = false;
+    clearStepWindows();
+    results = {};
+    timedOut = false;
+    timeoutAnnounced = false;
+  }
+
+  function setInstructionSpeaking(speaking, nowMs = Date.now()) {
+    const next = Boolean(speaking);
+    if (instructionSpeaking && !next) {
+      // Instruction finished playing: start fresh timing window & clear partial samples captured mid-speech.
+      stepStartedAt = nowMs;
+      lastCueAt = nowMs;
+      clearStepWindows();
+    }
+    instructionSpeaking = next;
+  }
+
   function cue(key, text, nowMs) {
     lastCueAt = nowMs;
-    return { key, text, sessionId };
+    return { key, text, sessionId, scope };
   }
 
   function pushStableSample(samples, value, tolerance) {
@@ -79,13 +135,14 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
   }
 
   function retryStep(nowMs = Date.now()) {
-    if (!sessionId || step >= steps.length) return null;
+    if (!sessionId || step >= activeSteps.length) return null;
     clearStepWindows();
     timedOut = false;
     timeoutAnnounced = false;
+    instructionSpeaking = false;
     stepStartedAt = nowMs;
     instructed = true;
-    const current = steps[step];
+    const current = activeSteps[step];
     return cue(current.key, `حسنًا، لنُعد المحاولة: ${current.text}`, nowMs);
   }
 
@@ -95,12 +152,13 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       return null;
     }
     if (session.id !== sessionId) {
-      reset();
+      reset({ keepScope: true });
       sessionId = session.id;
     }
     if (!device || !device.active || device.connectionStatus !== 'online' || session.deviceId !== device.deviceId) {
       // Preserve previously accepted measurements across temporary disconnections; only clear in-flight windows.
       clearStepWindows();
+      instructionSpeaking = false;
       if (!disconnected) {
         disconnected = true;
         return cue(
@@ -114,12 +172,13 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     if (disconnected) {
       disconnected = false;
       instructed = false;
+      instructionSpeaking = false;
       timedOut = false;
       timeoutAnnounced = false;
     }
-    if (step >= steps.length) return null;
+    if (step >= activeSteps.length) return null;
 
-    const current = steps[step];
+    const current = activeSteps[step];
     if (!instructed) {
       instructed = true;
       stepStartedAt = nowMs;
@@ -149,6 +208,21 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       !seenIds.has(idKey) &&
       readingTsMs >= lastReadingTsMs;
 
+    // Never skip or advance a step while Yaraani is still speaking the current step instruction.
+    // Mark incoming reading IDs as observed so stale mid-speech frames don't retroactively skip steps.
+    if (instructionSpeaking) {
+      if (belongs && isFreshChronological) {
+        lastReadingId = idKey;
+        lastReadingTsMs = readingTsMs;
+        seenIds.add(idKey);
+        if (seenIds.size > 400) {
+          const oldest = seenIds.values().next().value;
+          seenIds.delete(oldest);
+        }
+      }
+      return null;
+    }
+
     if (belongs && isFreshChronological) {
       lastReadingId = idKey;
       lastReadingTsMs = readingTsMs;
@@ -161,7 +235,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
 
       let stepCompleted = false;
 
-      if (step === 0) {
+      if (current.key === 'presence') {
         if (r.objectDetected === true) {
           presenceConsecutive += 1;
           if (presenceConsecutive >= 2) {
@@ -170,7 +244,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         } else {
           presenceConsecutive = 0;
         }
-      } else if (step === 1) {
+      } else if (current.key === 'temperature') {
         const tempValid =
           r.objectDetected === true &&
           Number.isFinite(r.temperatureC) &&
@@ -183,7 +257,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         } else {
           tempSamples = [];
         }
-      } else if (step === 2) {
+      } else if (current.key === 'pulse') {
         // Independent MAX30100 heart rate & SpO2 acceptance (never coupled to binary IR sensor).
         if (results.heartRateBpm == null) {
           const hrValid = Number.isFinite(r.heartRateBpm) && !a.unreliableFields.includes('heartRateBpm');
@@ -222,14 +296,14 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         timedOut = false;
         timeoutAnnounced = false;
         stepStartedAt = nowMs;
-        if (step === steps.length) {
+        if (step === activeSteps.length) {
           return cue(
             'complete',
-            'تم القياس بنجاح. يمكنك الاطلاع على النتائج أو التحدث معي حولها.',
+            'تم القياس بنجاح. جارٍ إنهاء الفحص وقراءة النتائج.',
             nowMs,
           );
         }
-        return cue(steps[step].key, steps[step].text, nowMs);
+        return cue(activeSteps[step].key, activeSteps[step].text, nowMs);
       }
     }
 
@@ -238,50 +312,46 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       timedOut = true;
       if (!timeoutAnnounced) {
         timeoutAnnounced = true;
-        return cue('timeout', TIMEOUT_PROMPTS[step], nowMs);
+        return cue('timeout', current.timeout, nowMs);
       }
       return null;
     }
 
     if (nowMs - lastCueAt >= cooldownMs) {
-      if (step === 2 && results.heartRateBpm != null && results.spo2Percent == null) {
+      if (current.key === 'pulse' && results.heartRateBpm != null && results.spo2Percent == null) {
         return cue(
           current.key,
           'تم تثبيت معدل النبض وبانتظار استقرار قراءة الأكسجين؛ أبقِ إصبعك ثابتًا قليلًا أو أنهِ الفحص بالنتائج الجزئية.',
           nowMs,
         );
       }
-      return cue(current.key, REMINDERS[step], nowMs);
+      return cue(current.key, current.reminder, nowMs);
     }
     return null;
   }
 
   function progress() {
-    const acceptedCount =
-      (results.temperatureC != null ? 1 : 0) +
-      (results.heartRateBpm != null ? 1 : 0) +
-      (results.spo2Percent != null ? 1 : 0);
-    const missingFields = [];
-    if (results.temperatureC == null) missingFields.push('temperatureC');
-    if (results.heartRateBpm == null) missingFields.push('heartRateBpm');
-    if (results.spo2Percent == null) missingFields.push('spo2Percent');
+    const reqFields = requiredFieldsForScope(scope);
+    const acceptedCount = reqFields.filter((f) => results[f] != null).length;
+    const missingFields = reqFields.filter((f) => results[f] == null);
 
+    const currentStepDef = step < activeSteps.length ? activeSteps[step] : null;
     const status = !sessionId
       ? 'idle'
       : disconnected
         ? 'offline'
-        : step >= steps.length
+        : step >= activeSteps.length
           ? 'complete'
           : timedOut
             ? 'timed_out'
-            : steps[step].key;
+            : currentStepDef.key;
 
-    const metricState = (field, stepIdx) => {
+    const metricState = (field, stepKey) => {
       if (results[field] != null) return 'accepted';
       if (disconnected) return 'unavailable';
-      if (timedOut && step === stepIdx) return 'timed_out';
+      if (timedOut && currentStepDef?.key === stepKey) return 'timed_out';
       if (lastObservedUnstable.has(field)) return 'unstable';
-      if (step === stepIdx) return 'acquiring';
+      if (currentStepDef?.key === stepKey) return 'acquiring';
       return 'unavailable';
     };
 
@@ -289,37 +359,63 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       sessionId &&
       !disconnected &&
       !timedOut &&
-      (step === 1 || step === 2),
+      currentStepDef &&
+      (currentStepDef.key === 'temperature' || currentStepDef.key === 'pulse'),
+    );
+
+    // Full exam cycle active across presence -> temperature -> pulse -> completion handoff
+    const isExamCycleActive = Boolean(
+      sessionId &&
+      !disconnected &&
+      !timedOut,
     );
 
     return {
       sessionId,
+      scope,
       step,
+      totalSteps: activeSteps.length,
+      currentStepKey: currentStepDef?.key ?? (step >= activeSteps.length ? 'complete' : null),
       status,
+      instructionSpeaking,
       isAcquiringMeasurement,
+      isExamCycleActive,
       acquiringBanner: isAcquiringMeasurement ? 'جارٍ القياس، يرجى الثبات.' : null,
       results: { ...results },
       offline: disconnected,
       timedOut,
-      partialResultsAvailable: acceptedCount > 0 && acceptedCount < 3,
-      completionStatus: acceptedCount === 3 ? 'complete' : acceptedCount > 0 ? 'partial' : 'empty',
+      partialResultsAvailable: acceptedCount > 0 && acceptedCount < reqFields.length,
+      completionStatus:
+        acceptedCount === reqFields.length
+          ? 'complete'
+          : acceptedCount > 0
+            ? 'partial'
+            : 'empty',
       missingFields,
       metricStates: {
-        temperatureC: metricState('temperatureC', 1),
-        heartRateBpm: metricState('heartRateBpm', 2),
-        spo2Percent: metricState('spo2Percent', 2),
+        temperatureC: metricState('temperatureC', 'temperature'),
+        heartRateBpm: metricState('heartRateBpm', 'pulse'),
+        spo2Percent: metricState('spo2Percent', 'pulse'),
       },
       instruction: disconnected
         ? 'انتظر عودة اتصال جهاز الفحص.'
-        : step >= steps.length
-          ? 'تم القياس بنجاح. يمكنك الاطلاع على النتائج أو طلب إنهاء الفحص.'
+        : step >= activeSteps.length
+          ? 'تم القياس بنجاح. جارٍ إنهاء الفحص وعرض النتائج.'
           : timedOut
-            ? TIMEOUT_PROMPTS[step]
-            : step === 2 && results.heartRateBpm != null && results.spo2Percent == null
+            ? currentStepDef.timeout
+            : currentStepDef.key === 'pulse' && results.heartRateBpm != null && results.spo2Percent == null
               ? 'تم تثبيت النبض وبانتظار استقرار الأكسجين؛ ابقَ ثابتًا قليلًا أو أعد المحاولة أو أنهِ بالنتائج الجزئية.'
-              : steps[step].text,
+              : currentStepDef.text,
     };
   }
 
-  return { reset, retryStep, evaluate, progress };
+  return {
+    reset,
+    setScope,
+    getScope: () => scope,
+    setInstructionSpeaking,
+    retryStep,
+    evaluate,
+    progress,
+  };
 }

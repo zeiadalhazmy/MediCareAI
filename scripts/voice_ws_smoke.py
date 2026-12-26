@@ -183,11 +183,25 @@ def main() -> int:
     assert op2 == 1 and m2.get("type") == "state" and m2.get("state") == "listening", f"Expected listening state, got {m2}"
     print("[PASS] 4. config and barge_in returned audio_stop + listening state")
 
-    # 4b. P16: suspend_mic drops binary PCM & speech_end without closing socket or running STT; resume_mic recovers
+    # 4b. P16/P17: suspend_mic drops binary PCM, speech_end, AND utterance_text without closing socket,
+    #     while speak_local still functions cleanly during exam suspension, and resume_mic recovers.
     ws_u.send_text(json.dumps({"type": "suspend_mic", "reason": "exam_measurement"}))
     ws_u.send_binary(b"\x01\x02" * 3200)
     ws_u.send_text(json.dumps({"type": "speech_end"}))
-    # Socket must remain open and emit NO transcribing frame while suspended
+    ws_u.send_text(json.dumps({"type": "utterance_text", "text": "ضوضاء أو كلام متأخر أثناء الفحص"}))
+    # Socket must remain open and emit NO transcribing, thinking, or reply frame while suspended!
+    # Verify speak_local STILL works while mic is suspended (used for exam guidance TTS).
+    ws_u.send_text(json.dumps({"type": "speak_local", "text": "جارٍ القياس، يرجى الثبات.", "allowGroq": False}))
+    op_s1, ps1 = ws_u.recv_frame(timeout=3.0)
+    ms1 = json.loads(ps1.decode("utf-8"))
+    assert op_s1 == 1 and ms1.get("type") == "state" and ms1.get("state") == "speaking", (
+        f"Expected speak_local state=speaking (not dropped utterance_text/thinking!), got: {ms1}"
+    )
+    # Drain tts_fallback (since local worker is not running in this standalone smoke test)
+    op_s2, ps2 = ws_u.recv_frame(timeout=3.0)
+    ms2 = json.loads(ps2.decode("utf-8"))
+    assert op_s2 == 1 and ms2.get("type") in ("tts_fallback", "audio_start"), f"Unexpected frame after speak_local: {ms2}"
+
     ws_u.send_text(json.dumps({"type": "resume_mic"}))
     ws_u.send_text(json.dumps({"type": "barge_in"}))
     op_r1, pr1 = ws_u.recv_frame(timeout=3.0)
@@ -196,7 +210,7 @@ def main() -> int:
     mr2 = json.loads(pr2.decode("utf-8"))
     assert op_r1 == 1 and mr1.get("type") == "audio_stop", f"Unexpected frame during suspend_mic/resume_mic: {mr1}"
     assert op_r2 == 1 and mr2.get("type") == "state" and mr2.get("state") == "listening", f"Expected listening after resume_mic: {mr2}"
-    print("[PASS] 4b. P16 suspend_mic dropped PCM/speech_end cleanly and resume_mic kept socket alive")
+    print("[PASS] 4b. P16/P17 suspend_mic dropped PCM/speech_end/utterance_text while keeping speak_local alive and resume_mic recovered")
 
     # 5. Logout revokes user's active /ws/voice socket immediately
     st_out, _, _ = http_post_json(base_url, "/api/v1/auth/logout", {}, cookie=cookie_u)

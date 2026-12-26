@@ -1803,3 +1803,252 @@ test('P16: voiceSocket setSuspended stops PCM/VAD/barge-in forwarding, clears pr
 
   client.disconnect();
 });
+
+test('P17: Arabic/Yemeni deterministic intent parser supports direct full & single-metric exams and rejects negations, questions, and robot echoes', async () => {
+  const { parseVoiceCommand, isExamOfferText, isLikelyRobotEcho } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js'
+  );
+  const { PRODUCT_IDENTITY } = await import('../../src/MediCareAI.Api/wwwroot/js/identity.js');
+
+  // Exact approved P17 greeting & offer detection
+  assert.equal(
+    PRODUCT_IDENTITY.welcomeGreetingAr,
+    'مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي. هل ترغب في إجراء فحص صحي، أم لديك مشكلة صحية تود الحديث عنها؟',
+  );
+  assert.equal(isExamOfferText(PRODUCT_IDENTITY.welcomeGreetingAr), true);
+  assert.equal(isExamOfferText('يمكننا أخذ بعض القياسات الأولية. هل ترغب في بدء جلسة فحص؟'), true);
+  assert.equal(isExamOfferText('أتمنى لك العافية. منذ متى بدأت تشعر بهذا الصداع؟'), false);
+
+  // Explicit full-exam requests (MSA + Yemeni/Gulf dialects)
+  for (const phrase of [
+    'فحص',
+    'الفحص',
+    'اشتي أفحص',
+    'أشتي فحص',
+    'أبغى أفحص',
+    'اعمل لي فحص',
+    'ابدأ الفحص',
+    'خلينا نفحص',
+    'أريد إجراء فحص صحي',
+  ]) {
+    const cmd = parseVoiceCommand(phrase);
+    assert.deepEqual(cmd, { type: 'start_exam', scope: 'full', direct: true }, `Failed full exam parse: ${phrase}`);
+  }
+
+  // Targeted single-metric requests (must NOT force full exam!)
+  for (const phrase of ['أريد أقيس الحرارة', 'اشتي أقيس الحرارة', 'قيس الحرارة', 'قياس حرارة السطح']) {
+    const cmd = parseVoiceCommand(phrase);
+    assert.deepEqual(cmd, { type: 'start_exam', scope: 'temperature', direct: true }, `Failed temp parse: ${phrase}`);
+  }
+  for (const phrase of ['أريد أقيس النبض', 'اشتي أقيس النبض', 'قيس الأكسجين', 'قياس النبض والأكسجين']) {
+    const cmd = parseVoiceCommand(phrase);
+    assert.deepEqual(cmd, { type: 'start_exam', scope: 'pulse', direct: true }, `Failed pulse parse: ${phrase}`);
+  }
+
+  // Contextual short affirmatives
+  for (const ok of ['نعم', 'أيوه', 'ايوه', 'تمام', 'موافق', 'طيب']) {
+    assert.deepEqual(parseVoiceCommand(ok), { type: 'confirm_yes' }, `Failed affirmative: ${ok}`);
+  }
+
+  // Negations, questions, casual mentions, and robot self-speech MUST NEVER trigger start_exam!
+  for (const rejected of [
+    'لا أريد أن أبدأ الفحص',
+    'ما أشتي أفحص الآن',
+    'مش عايز فحص',
+    'لا تبدأ الفحص',
+    'هل أبدأ الفحص؟',
+    'هل أحتاج فحص؟',
+    'كيف يتم الفحص؟',
+    'إيش هو الفحص؟',
+    'عندي صداع وأحس بسخونة من الصباح',
+    'أمس عملت فحص عند الطبيب في العيادة وقال كل شيء طيب',
+    PRODUCT_IDENTITY.welcomeGreetingAr,
+    PRODUCT_IDENTITY.examStartPhraseAr,
+  ]) {
+    assert.equal(parseVoiceCommand(rejected), null, `Must NOT trigger command for: ${rejected}`);
+  }
+
+  assert.equal(isLikelyRobotEcho('بالتأكيد، لنبدأ الفحص. سأرشدك خطوة بخطوة.', ''), true);
+  assert.equal(
+    isLikelyRobotEcho('وجّه الهدف أمام حساس الحرارة وابقَ ثابتًا', 'تم رصد وجودك. وجّه الهدف أمام حساس الحرارة وابقَ ثابتًا قليلًا حتى أنتهي من القياس.'),
+    true,
+  );
+  assert.equal(isLikelyRobotEcho('عندي صداع', PRODUCT_IDENTITY.welcomeGreetingAr), false);
+});
+
+test('P17: render path never consumes examGuidance.evaluate() and readings arriving during instruction TTS never skip steps', async () => {
+  // Static invariant: updateProductRobot() MUST NEVER call examGuidance.evaluate()!
+  const appSource = fs.readFileSync(path.join(WWWROOT, 'js', 'app.js'), 'utf8');
+  const updateRobotIdx = appSource.indexOf('function updateProductRobot()');
+  const ensureShellIdx = appSource.indexOf('function ensureShell(', updateRobotIdx);
+  assert.ok(updateRobotIdx > 0 && ensureShellIdx > updateRobotIdx, 'Could not locate updateProductRobot()');
+  const updateRobotBody = appSource
+    .slice(updateRobotIdx, ensureShellIdx)
+    .replace(/\/\/[^\n]*/g, '')
+    .replace(/\/\*[\s\S]*?\*\//g, '');
+  assert.equal(
+    updateRobotBody.includes('examGuidance.evaluate'),
+    false,
+    'DEFECT REGRESSION: updateProductRobot() must NEVER call examGuidance.evaluate()!',
+  );
+
+  // Behavioral check: readings arriving while instructionSpeaking=true MUST NOT skip presence/temperature/pulse!
+  const g = createGuidedExamController({ cooldownMs: 15000, stepTimeoutMs: 45000 });
+  const dev = { deviceId: 'esp32-p17', active: true, connectionStatus: 'online' };
+  const sess = { id: 'sess-p17-1', deviceId: 'esp32-p17', status: 'active' };
+  const mk = (sec, fields = {}) => ({
+    id: `m-${sec}`,
+    receivedAtUtc: new Date(sec * 1000).toISOString(),
+    deviceId: 'esp32-p17',
+    sessionId: 'sess-p17-1',
+    objectDetected: true,
+    temperatureC: 36.6,
+    heartRateBpm: 75,
+    spo2Percent: 98,
+    ...fields,
+  });
+
+  // Step 0 instruction emitted; Yaraani begins speaking it
+  const c0 = g.evaluate({ device: dev, session: sess, latestReading: null, nowMs: 1000 });
+  assert.equal(c0?.key, 'presence');
+  g.setInstructionSpeaking(true, 1000);
+  // 3 valid readings arrive DURING instruction TTS -> MUST NOT skip Step 0!
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(2), nowMs: 2000 }), null);
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(3), nowMs: 3000 }), null);
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(4), nowMs: 4000 }), null);
+  assert.equal(g.progress().step, 0, 'Readings during instruction TTS must NOT advance step');
+
+  // Instruction TTS finishes -> next 2 fresh readings advance cleanly to temperature!
+  g.setInstructionSpeaking(false, 4500);
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: mk(5), nowMs: 5000 }), null);
+  const c1 = g.evaluate({ device: dev, session: sess, latestReading: mk(6), nowMs: 6000 });
+  assert.equal(c1?.key, 'temperature');
+  assert.equal(g.progress().isExamCycleActive, true);
+
+  // Targeted single-metric scope ('temperature') completes after temperature without forcing pulse!
+  g.reset();
+  g.setScope('temperature');
+  const sessTemp = { id: 'sess-p17-temp', deviceId: 'esp32-p17', status: 'active' };
+  const mkT = (sec, fields = {}) => ({ ...mk(sec, fields), sessionId: 'sess-p17-temp' });
+  assert.equal(g.evaluate({ device: dev, session: sessTemp, latestReading: null, nowMs: 10000 })?.key, 'presence');
+  assert.equal(g.evaluate({ device: dev, session: sessTemp, latestReading: mkT(11), nowMs: 11000 }), null);
+  assert.equal(g.evaluate({ device: dev, session: sessTemp, latestReading: mkT(12), nowMs: 12000 })?.key, 'temperature');
+  assert.equal(g.evaluate({ device: dev, session: sessTemp, latestReading: mkT(13, { temperatureC: 36.4 }), nowMs: 13000 }), null);
+  assert.equal(g.evaluate({ device: dev, session: sessTemp, latestReading: mkT(14, { temperatureC: 36.5 }), nowMs: 14000 })?.key, 'complete');
+  assert.deepEqual(g.progress().results, { temperatureC: 36.5 });
+  assert.equal(g.progress().totalSteps, 2);
+
+  // Targeted single-metric scope ('pulse') starts directly at pulse without forcing IR/temperature!
+  g.reset();
+  g.setScope('pulse');
+  const sessPulse = { id: 'sess-p17-pulse', deviceId: 'esp32-p17', status: 'active' };
+  const mkP = (sec, fields = {}) => ({ ...mk(sec, fields), sessionId: 'sess-p17-pulse', objectDetected: false });
+  assert.equal(g.evaluate({ device: dev, session: sessPulse, latestReading: null, nowMs: 20000 })?.key, 'pulse');
+  assert.equal(g.evaluate({ device: dev, session: sessPulse, latestReading: mkP(21, { heartRateBpm: 72, spo2Percent: 99 }), nowMs: 21000 }), null);
+  assert.equal(g.evaluate({ device: dev, session: sessPulse, latestReading: mkP(22, { heartRateBpm: 73, spo2Percent: 99 }), nowMs: 22000 })?.key, 'complete');
+  assert.deepEqual(g.progress().results, { heartRateBpm: 73, spo2Percent: 99 });
+  assert.equal(g.progress().totalSteps, 1);
+
+  // Repeated exam starts clean with zero leaked results from prior exam!
+  g.reset();
+  assert.deepEqual(g.progress().results, {});
+});
+
+test('P17: authoritative snapshot narrator enforces confirmed_stable, exact units, surface-temp distinction, missing-field honesty, and pre-exam symptom continuity', async () => {
+  const { buildAuthoritativeResultNarration, extractRecentSymptomsAr } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/examNarration.js'
+  );
+
+  // Extract Yemeni/Arabic symptoms from pre-exam conversation
+  const symptoms = extractRecentSymptomsAr([
+    { role: 'user', content: 'عندي صداع وراسي يوجعني وأحس بسخونة من الصباح' },
+    { role: 'assistant', content: 'أتمنى لك العافية.' },
+  ]);
+  assert.ok(symptoms.includes('الصداع') && symptoms.includes('الشعور بالسخونة'));
+
+  // Confirmed stable full snapshot -> exact values + units + surface-temp boundary + symptom follow-up
+  const fullSnap = {
+    surfaceTemperatureC: { value: 36.7, provenance: 'confirmed_stable' },
+    heartRateBpm: { value: 76, provenance: 'confirmed_stable' },
+    spo2Percent: { value: 98, provenance: 'confirmed_stable' },
+  };
+  const narFull = buildAuthoritativeResultNarration(fullSnap, { scope: 'full', reportedSymptoms: symptoms });
+  assert.equal(narFull.hasConfirmedResults, true);
+  assert.match(narFull.spokenText, /36 فاصلة 7 درجة مئوية/);
+  assert.match(narFull.spokenText, /76 نبضة في الدقيقة/);
+  assert.match(narFull.spokenText, /98 بالمئة/);
+  assert.match(narFull.spokenText, /حرارة السطح لا تعادل حرارة الجسم الأساسية/);
+  assert.match(narFull.spokenText, /الصداع/);
+  assert.match(narFull.spokenText, /الشعور بالسخونة/);
+
+  // Single unconfirmed reading MUST NOT be narrated as confirmed completed results!
+  const unstableSnap = {
+    surfaceTemperatureC: { value: 36.7, provenance: 'single_reading' },
+    heartRateBpm: null,
+    spo2Percent: null,
+  };
+  const narUnstable = buildAuthoritativeResultNarration(unstableSnap, { scope: 'full' });
+  assert.equal(narUnstable.hasConfirmedResults, false);
+  assert.match(narUnstable.spokenText, /دون تثبيت قراءات مستقرة/);
+
+  // Partial snapshot reports missing metrics honestly without claiming they are normal
+  const partialSnap = {
+    surfaceTemperatureC: { value: 36.4, provenance: 'confirmed_stable' },
+    heartRateBpm: { value: 74, provenance: 'confirmed_stable' },
+    spo2Percent: null,
+  };
+  const narPartial = buildAuthoritativeResultNarration(partialSnap, { scope: 'full' });
+  assert.equal(narPartial.hasConfirmedResults, true);
+  assert.match(narPartial.spokenText, /لم تكتمل قراءة نسبة الأكسجين/);
+  assert.match(narPartial.spokenText, /لا يمكن افتراض أنها طبيعية/);
+});
+
+test('P17: voiceSocket preserves suspend_mic automatically across WebSocket reconnect', async () => {
+  const { createVoiceSocketClient } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceSocket.js');
+  const sentFrames = [];
+  let wsInstances = [];
+  let scheduledReconnect = null;
+
+  class ReconnectWs {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 1;
+      wsInstances.push(this);
+    }
+    send(data) {
+      if (typeof data === 'string') sentFrames.push(JSON.parse(data));
+    }
+    close() { this.readyState = 3; }
+  }
+
+  const fakeHost = {
+    location: { protocol: 'https:', host: '127.0.0.1:5443' },
+    performance: { now: () => 1000 },
+    setTimeout: (fn, delay) => {
+      if (delay >= 1000 && delay < 4500) scheduledReconnect = fn;
+      return 1;
+    },
+    clearTimeout: () => {},
+    WebSocket: ReconnectWs,
+  };
+
+  const client = createVoiceSocketClient(fakeHost);
+  const p = client.connect({});
+  wsInstances[0].onmessage({ data: JSON.stringify({ type: 'ready', localSpeechAvailable: true }) });
+  await p;
+
+  client.setSuspended(true, 'exam_measurement');
+  assert.equal(sentFrames.at(-1).type, 'suspend_mic');
+
+  // Simulate abrupt WSS drop & reconnect while exam is still active
+  wsInstances[0].onclose();
+  assert.ok(scheduledReconnect, 'Expected automatic WSS reconnect timer');
+  scheduledReconnect();
+  wsInstances[1].onmessage({ data: JSON.stringify({ type: 'ready', localSpeechAvailable: true }) });
+
+  // Reconnect MUST immediately re-send suspend_mic so server stays isolated!
+  const afterReconnect = sentFrames.slice(-2);
+  assert.ok(afterReconnect.some((m) => m.type === 'suspend_mic'), `Expected suspend_mic re-sent on reconnect: ${JSON.stringify(afterReconnect)}`);
+  assert.equal(client.isSuspended(), true);
+  client.disconnect();
+});

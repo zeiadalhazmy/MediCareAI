@@ -202,14 +202,27 @@ public static class ExamResultSnapshotEvaluator
         if (hr is null) missing.Add("heartRateBpm");
         if (spo2 is null) missing.Add("spo2Percent");
 
+        var confirmedFields = new List<string>(3);
+        if (confirmedTemp is not null) confirmedFields.Add("temperatureC");
+        if (confirmedHr is not null) confirmedFields.Add("heartRateBpm");
+        if (confirmedSpo2 is not null) confirmedFields.Add("spo2Percent");
+
         var isActive = string.Equals(session.Status, "active", StringComparison.OrdinalIgnoreCase);
         var isLiveCurrent = isActive && latestReadingAt is not null && (nowUtc - latestReadingAt.Value) <= staleThreshold;
         var hasAny = temp is not null || hr is not null || spo2 is not null;
+        var hasConfirmedStable = confirmedFields.Count > 0;
         var completionStatus = missing.Count == 0
             ? "complete"
             : hasAny
                 ? "partial"
                 : "empty";
+        var stabilityStatus = confirmedFields.Count == 3
+            ? "confirmed_stable"
+            : hasConfirmedStable
+                ? "partial_stable"
+                : hasAny
+                    ? "unconfirmed"
+                    : "empty";
 
         return new ExamResultSnapshot(
             session.Id,
@@ -226,6 +239,9 @@ public static class ExamResultSnapshotEvaluator
             isLiveCurrent,
             hasAny,
             missing,
-            completionStatus);
+            completionStatus,
+            hasConfirmedStable,
+            stabilityStatus,
+            confirmedFields);
     }
 }

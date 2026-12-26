@@ -13,5 +13,6 @@ public static class ProductIdentity
     public const string InternalName = "MediCareAI";
     public const string SelfIntroductionAr = "أنا يرعاني، رفيقك الصحي الذكي. نرعاك بين أهلك.";
     public const string SelfIntroductionEn = "I am Yaraani, your smart health companion.";
-    public const string WelcomeGreetingAr = "مرحبًا، أنا يرعاني، رفيقك الصحي الذكي. نرعاك بين أهلك، كيف يمكنني مساعدتك اليوم؟";
+    public const string WelcomeGreetingAr = "مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي. هل ترغب في إجراء فحص صحي، أم لديك مشكلة صحية تود الحديث عنها؟";
+    public const string ExamStartPhraseAr = "بالتأكيد، لنبدأ الفحص. سأرشدك خطوة بخطوة.";
 }

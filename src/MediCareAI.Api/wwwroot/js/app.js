@@ -16,6 +16,7 @@ import {
 } from './format.js';
 import { createGuidedExamController } from './guidedExam.js';
 import { createExamGuidanceController } from './examGuidance.js';
+import { buildAuthoritativeResultNarration, extractRecentSymptomsAr } from './examNarration.js';
 import { createSimulationHubClient } from './realtime.js';
 import { assessReading } from './reliability.js';
 import { detectSpokenLang } from './speechFormat.js';
@@ -37,7 +38,12 @@ import { createCloudSpeechPlayer } from './cloudSpeech.js';
 import { createBargeInMonitor } from './bargeIn.js';
 import { createConversationCoordinator, SPEECH_PRIORITY } from './conversationCoordinator.js';
 import { createBrowserVoiceAdapter } from './voice.js';
-import { createConfirmationGuard, parseVoiceCommand } from './voiceCommands.js';
+import {
+  createConfirmationGuard,
+  isExamOfferText,
+  isLikelyRobotEcho,
+  parseVoiceCommand,
+} from './voiceCommands.js';
 import { createVoiceSocketClient } from './voiceSocket.js';
 import { createMicSuspensionController, MIC_SUSPEND_REASONS } from './micSuspension.js';
 
@@ -144,6 +150,8 @@ export function mountApp(root, deps = {}) {
       lastMetrics: null,
     },
     voiceExamStep: null,
+    examVoiceCyclePhase: null, // null | 'starting' | 'guiding' | 'finishing' | 'narrating_results'
+    conversationExamSessionId: null,
     voiceEmergencyActive: false,
     voiceInterruptedUntilMs: 0,
     lastCompletedSnapshot: null,
@@ -182,6 +190,11 @@ export function mountApp(root, deps = {}) {
   let voiceModeSeq = 0;
   let voiceResumeTimerId = null;
   let lastVoiceSubmission = { key: '', atMs: 0 };
+  let activeExamSpeakRole = null; // null | 'exam_intro' | 'step_instruction' | 'result_narration'
+  let lastSpokenAssistantText = '';
+  let examOfferExpiresAtMs = 0;
+  let autoFinishInFlightSessionId = null;
+  const autoFinishedSessionIds = new Set();
   const deviceOnlineStateById = new Map();
   let lastRenderedVoiceThreadKey = null;
   let realtimeStarted = false;
@@ -255,7 +268,10 @@ export function mountApp(root, deps = {}) {
       if (mountedShellMode && mountedShellMode.startsWith('dashboard:')) {
         setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
         updateReadingAge();
-        if (productExperience) { updateProductRobot(); maybeTriggerExamGuidance(); }
+        if (productExperience) {
+          processExamOrchestration();
+          updateProductRobot();
+        }
       }
     }, 1000);
   }
@@ -281,14 +297,54 @@ export function mountApp(root, deps = {}) {
     );
   }
 
-  function voiceContextSession() {
+  function voiceContextSession({ allowHistoricalLookup = false } = {}) {
     const dev = selectedDevice();
     if (!dev) return null;
     const act = activeSession();
     if (act && act.deviceId === dev.deviceId) return act;
+    if (productExperience) {
+      // Never attach an unrelated historical session to a fresh general health conversation.
+      if (state.conversationExamSessionId) {
+        const linked = state.sessions.find(
+          (s) => s.id === state.conversationExamSessionId && s.deviceId === dev.deviceId,
+        );
+        if (linked) return linked;
+      }
+      if (allowHistoricalLookup) {
+        return state.sessions.find((s) => s.deviceId === dev.deviceId && s.status === 'completed') ?? null;
+      }
+      return null;
+    }
     const sel = selectedSession();
     if (sel && sel.deviceId === dev.deviceId) return sel;
     return state.sessions.find((s) => s.deviceId === dev.deviceId && s.status === 'completed') ?? null;
+  }
+
+  function isExamCycleInProgress() {
+    if (!productExperience) return false;
+    if (state.examVoiceCyclePhase !== null) return true;
+    const act = activeSession();
+    const dev = selectedDevice();
+    if (!act || !dev || !dev.active || dev.connectionStatus !== 'online' || act.deviceId !== dev.deviceId) {
+      return false;
+    }
+    const prog = examGuidance.progress?.();
+    if (prog && prog.sessionId === act.id) {
+      return Boolean(prog.isExamCycleActive);
+    }
+    return true;
+  }
+
+  function markExamOfferActive(nowMs = serverNowMs()) {
+    examOfferExpiresAtMs = nowMs + 90_000;
+  }
+
+  function clearExamOffer() {
+    examOfferExpiresAtMs = 0;
+  }
+
+  function isExamOfferActive(nowMs = serverNowMs()) {
+    return examOfferExpiresAtMs > 0 && nowMs <= examOfferExpiresAtMs;
   }
 
   function currentSessionId() {
@@ -389,6 +445,11 @@ export function mountApp(root, deps = {}) {
     if (nextStatus === 'inactive' || nextStatus === 'muted') {
       ephemeralVoiceHistory = [];
       lastVoiceSubmission = { key: '', atMs: 0 };
+      activeExamSpeakRole = null;
+      examGuidance.setInstructionSpeaking?.(false, serverNowMs());
+      if (state.examVoiceCyclePhase === 'starting' || state.examVoiceCyclePhase === 'narrating_results') {
+        state.examVoiceCyclePhase = null;
+      }
       state.voiceCaption = '';
       state.voiceExamStep = null;
       state.voiceEmergencyActive = false;
@@ -460,7 +521,256 @@ export function mountApp(root, deps = {}) {
     return true;
   }
 
+  async function completeExamAndNarrateResults(sessionId, opEpoch = authEpoch) {
+    if (!productExperience || !sessionId || destroyed || opEpoch !== authEpoch) return;
+    if (autoFinishInFlightSessionId === sessionId || autoFinishedSessionIds.has(sessionId)) return;
+
+    autoFinishInFlightSessionId = sessionId;
+    state.examVoiceCyclePhase = 'finishing';
+    syncExamMicSuspension(true);
+    render();
+
+    const finishedScope = examGuidance.getScope?.() ?? 'full';
+    try {
+      const updated = await api.finishSession(sessionId);
+      if (destroyed || opEpoch !== authEpoch) return;
+      autoFinishedSessionIds.add(sessionId);
+      state.sessions = upsertSession(state.sessions, updated);
+      if (state.selectedSessionDetails && state.selectedSessionDetails.session.id === updated.id) {
+        state.selectedSessionDetails = { ...state.selectedSessionDetails, session: updated };
+      }
+      state.conversationExamSessionId = updated.id;
+
+      let snap = null;
+      try {
+        snap = await api.getSessionSnapshot(updated.id);
+      } catch {
+        try {
+          const det = await api.getSessionDetails(updated.id);
+          snap = det?.snapshot ?? null;
+        } catch {}
+      }
+      if (destroyed || opEpoch !== authEpoch) return;
+
+      if (snap) {
+        state.lastCompletedSnapshot = snap;
+        state.showHistoricalResults = Boolean(snap.hasAnyAcceptedMeasurement);
+      }
+      if (voiceSocket.isConnected()) {
+        voiceSocket.updateConfig({ sessionId: updated.id, linkExamId: updated.id });
+      }
+
+      const reportedSymptoms = extractRecentSymptomsAr(ephemeralVoiceHistory);
+      const narration = buildAuthoritativeResultNarration(snap, {
+        scope: finishedScope,
+        reportedSymptoms,
+      });
+
+      // Reset guided controller cleanly so a repeated exam starts with zero stale readings.
+      examGuidance.reset();
+      state.examVoiceCyclePhase = 'narrating_results';
+      state.voiceExamStep = 'complete';
+      state.voiceLastGuidance = narration.spokenText;
+      state.voiceCaption = narration.spokenText;
+
+      // Preserve continuity across pre-exam symptoms and newly measured results in ephemeral history.
+      ephemeralVoiceHistory = [
+        ...ephemeralVoiceHistory,
+        { role: 'assistant', content: narration.spokenText.slice(0, MAX_MESSAGE_LENGTH) },
+      ].slice(-6);
+
+      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+        speakVoiceAssistant(narration.spokenText, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.EXAM_STAGE,
+          cacheable: false,
+          examRole: 'result_narration',
+        });
+      } else {
+        state.examVoiceCyclePhase = null;
+        syncExamMicSuspension(false);
+        render();
+      }
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.sessionError = err instanceof Error ? err.message : 'تعذر إنهاء الجلسة تلقائيًا.';
+      state.examVoiceCyclePhase = null;
+      examGuidance.reset();
+      syncExamMicSuspension(false);
+      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+        speakVoiceAssistant('تم أخذ القياسات لكن تعذر حفظ إنهاء الجلسة على الخادم مؤقتًا. يمكنك إعادة المحاولة.', {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      } else {
+        render();
+      }
+    } finally {
+      if (autoFinishInFlightSessionId === sessionId) {
+        autoFinishInFlightSessionId = null;
+      }
+    }
+  }
+
+  async function startProductExamFlow(scope = 'full', opEpoch = authEpoch) {
+    if (!productExperience || destroyed || opEpoch !== authEpoch) return;
+    clearExamOffer();
+    const dev = selectedDevice();
+    if (!dev || !dev.active) {
+      speakVoiceAssistant('لا يوجد جهاز فحص نشط محدد حاليًا. يرجى التحقق من إعدادات الجهاز أولًا.', {
+        resumeAfter: true,
+        allowCloud: true,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+      return;
+    }
+    if (dev.connectionStatus !== 'online') {
+      speakVoiceAssistant('جهاز الفحص غير متصل حاليًا. يرجى التأكد من تشغيل الجهاز ثم المحاولة مجددًا.', {
+        resumeAfter: true,
+        allowCloud: true,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+      return;
+    }
+
+    // Engage full-cycle mic suspension BEFORE creating the session or speaking the opening phrase.
+    state.examVoiceCyclePhase = 'starting';
+    state.voiceEmergencyActive = false;
+    state.showHistoricalResults = false;
+    syncExamMicSuspension(true);
+    examGuidance.reset();
+    examGuidance.setScope?.(scope);
+
+    if (!activeSession()) {
+      await handleStartSession({ preserveVoiceConversation: true, scope, skipAutoOrchestrate: true });
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (state.sessionError || !activeSession()) {
+        state.examVoiceCyclePhase = null;
+        syncExamMicSuspension(false);
+        const errMsg = state.sessionError
+          ? `تعذر بدء جلسة الفحص: ${state.sessionError}`
+          : 'تعذر بدء جلسة الفحص حاليًا.';
+        speakVoiceAssistant(errMsg, {
+          resumeAfter: true,
+          allowCloud: true,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+        return;
+      }
+    } else {
+      state.conversationExamSessionId = activeSession().id;
+      syncVoiceSocketConfig();
+    }
+
+    if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+      state.voiceExamStep = 'presence';
+      speakVoiceAssistant(PRODUCT_IDENTITY.examStartPhraseAr, {
+        resumeAfter: false,
+        allowCloud: true,
+        priority: SPEECH_PRIORITY.COMMAND,
+        cacheable: true,
+        examRole: 'exam_intro',
+      });
+    } else {
+      state.examVoiceCyclePhase = 'guiding';
+      processExamOrchestration();
+    }
+  }
+
+  function processExamOrchestration() {
+    if (!productExperience || destroyed || !state.auth) return;
+
+    const actSess = activeSession();
+    const dev = selectedDevice();
+    if (!actSess) {
+      if (state.examVoiceCyclePhase !== 'starting' && state.examVoiceCyclePhase !== 'finishing' && state.examVoiceCyclePhase !== 'narrating_results') {
+        examGuidance.reset();
+        state.examVoiceCyclePhase = null;
+        syncExamMicSuspension(false);
+      }
+      return;
+    }
+
+    // Never evaluate sensor readings while opening phrase, auto-finish, or final result narration is running.
+    if (
+      state.examVoiceCyclePhase === 'starting' ||
+      state.examVoiceCyclePhase === 'finishing' ||
+      state.examVoiceCyclePhase === 'narrating_results'
+    ) {
+      syncExamMicSuspension(true);
+      return;
+    }
+
+    if (state.examVoiceCyclePhase === null) {
+      state.examVoiceCyclePhase = 'guiding';
+    }
+
+    const readings = state.selectedSessionDetails?.session?.id === actSess.id
+      ? state.selectedSessionDetails.readings
+      : [];
+    const latestReading = readings.length > 0 ? readings[readings.length - 1] : null;
+    const prevStep = examGuidance.progress?.()?.step ?? 0;
+
+    // Single authoritative examGuidance.evaluate() call in product mode — NEVER called from render paths!
+    const cue = examGuidance.evaluate({
+      device: dev,
+      session: actSess,
+      latestReading,
+      nowMs: serverNowMs(),
+    });
+
+    const prog = examGuidance.progress?.();
+    const shouldHoldMic = Boolean(
+      !state.voiceEmergencyActive &&
+      (prog?.isExamCycleActive || state.examVoiceCyclePhase === 'finishing' || state.examVoiceCyclePhase === 'narrating_results'),
+    );
+    syncExamMicSuspension(shouldHoldMic);
+
+    if (!cue) {
+      updateProductRobot();
+      return;
+    }
+
+    if (cue.key === 'complete') {
+      void completeExamAndNarrateResults(actSess.id, authEpoch);
+      return;
+    }
+
+    if (cue.key === 'offline' || cue.key === 'timeout') {
+      syncExamMicSuspension(false);
+    }
+
+    state.voiceLastGuidance = cue.text;
+    state.voiceExamStep = cue.key;
+
+    if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+      const nextStep = prog?.step ?? prevStep;
+      const isReminder = cue.key !== 'offline' && cue.key !== 'timeout' && nextStep === prevStep && prevStep >= 0 && state.voiceCaption === cue.text;
+      const priority = isReminder ? SPEECH_PRIORITY.REMINDER : SPEECH_PRIORITY.EXAM_STAGE;
+      const isStepInstruction = cue.key === 'presence' || cue.key === 'temperature' || cue.key === 'pulse';
+      if (isStepInstruction) {
+        examGuidance.setInstructionSpeaking?.(true, serverNowMs());
+      }
+      speakVoiceAssistant(cue.text, {
+        resumeAfter: cue.key === 'offline' || cue.key === 'timeout',
+        allowCloud: true,
+        priority,
+        cacheable: true,
+        examRole: isStepInstruction ? 'step_instruction' : null,
+      });
+    } else {
+      updateProductRobot();
+    }
+  }
+
   function maybeTriggerExamGuidance() {
+    if (productExperience) {
+      processExamOrchestration();
+      return;
+    }
     if (
       !state.voiceAssistantActive ||
       state.voiceAssistantMuted ||
@@ -475,14 +785,8 @@ export function mountApp(root, deps = {}) {
     ) {
       return;
     }
-    // Separate conversation from examination: when no exam is active in product mode,
-    // ESP32 connection changes NEVER interrupt or announce over ordinary conversation.
-    const actSess = activeSession();
-    if (productExperience && !actSess) {
-      return;
-    }
     const dev = selectedDevice();
-    const sess = productExperience ? actSess : selectedSession();
+    const sess = selectedSession();
     const readings = state.selectedSessionDetails?.session?.id === sess?.id
       ? state.selectedSessionDetails.readings
       : [];
@@ -508,15 +812,11 @@ export function mountApp(root, deps = {}) {
     });
     if (decision.action !== 'speak') return;
 
-    if (cue.key === 'complete') {
-      state.showHistoricalResults = true;
-    }
     state.voiceLastGuidance = cue.text;
     state.voiceExamStep = cue.key;
-    // Use the exact same female voice pipeline for ALL exam guidance (including offline notice).
     speakVoiceAssistant(cue.text, {
       resumeAfter: true,
-      allowCloud: productExperience,
+      allowCloud: false,
       priority,
       cacheable: true,
     });
@@ -606,7 +906,31 @@ export function mountApp(root, deps = {}) {
     voiceSocket.setRobotSpeaking(false);
     voiceSocket.setRobotBusy?.(false);
     activeTtsOp = null;
+    const finishedRole = activeExamSpeakRole;
+    activeExamSpeakRole = null;
+
     if (state.voiceExamStep === 'greeting') state.voiceExamStep = null;
+
+    if (productExperience && finishedRole === 'exam_intro') {
+      state.examVoiceCyclePhase = 'guiding';
+      processExamOrchestration();
+      return;
+    }
+
+    if (productExperience && finishedRole === 'step_instruction') {
+      examGuidance.setInstructionSpeaking?.(false, serverNowMs());
+      state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
+      coordinator.setState(state.voiceAssistantStatus);
+      render();
+      processExamOrchestration();
+      return;
+    }
+
+    if (productExperience && finishedRole === 'result_narration') {
+      state.examVoiceCyclePhase = null;
+      state.voiceExamStep = null;
+      syncExamMicSuspension(false);
+    }
 
     // Drain any deferred exam-stage cue queued while user or higher-priority speech was active.
     const queued = coordinator.consumeQueuedCue();
@@ -627,15 +951,17 @@ export function mountApp(root, deps = {}) {
     const isHandsFreeWs = productExperience && voiceSocket.isConnected() && voiceSocket.isMicActive?.();
     const nextSt = state.voiceAssistantMuted
       ? 'muted'
-      : pending
-        ? 'confirming'
-        : isHandsFreeWs
-          ? 'listening'
-          : 'ready';
+      : micSuspension.isSuspended()
+        ? 'ready'
+        : pending
+          ? 'confirming'
+          : isHandsFreeWs
+            ? 'listening'
+            : 'ready';
     coordinator.setState(nextSt);
     state.voiceAssistantStatus = nextSt;
     render();
-    if (resumeAfter && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+    if (resumeAfter && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped && !micSuspension.isSuspended()) {
       scheduleVoiceAutoResume(opEpoch, modeSeq);
     }
   }
@@ -653,7 +979,13 @@ export function mountApp(root, deps = {}) {
 
   function speakVoiceAssistant(
     text,
-    { resumeAfter = true, allowCloud = false, priority = SPEECH_PRIORITY.USER_REPLY, cacheable = false } = {},
+    {
+      resumeAfter = true,
+      allowCloud = false,
+      priority = SPEECH_PRIORITY.USER_REPLY,
+      cacheable = false,
+      examRole = null,
+    } = {},
   ) {
     if (!state.voiceAssistantActive || destroyed) return;
     const opEpoch = authEpoch;
@@ -661,9 +993,20 @@ export function mountApp(root, deps = {}) {
     clearVoiceResumeTimer();
     if (activeSttOp) cancelListeningOps(false);
     stopTtsOps();
+    lastSpokenAssistantText = String(text ?? '');
+    activeExamSpeakRole = examRole;
+    if (productExperience && isExamOfferText(text)) {
+      markExamOfferActive(serverNowMs());
+    }
 
     if (state.voiceAssistantMuted) {
       state.voiceCaption = text;
+      activeExamSpeakRole = null;
+      if (examRole === 'step_instruction') examGuidance.setInstructionSpeaking?.(false, serverNowMs());
+      if (examRole === 'result_narration') {
+        state.examVoiceCyclePhase = null;
+        syncExamMicSuspension(false);
+      }
       coordinator.setState('muted');
       state.voiceAssistantStatus = 'muted';
       render();
@@ -690,11 +1033,8 @@ export function mountApp(root, deps = {}) {
       state.capabilities?.cloudSpeechAvailable && isArabic;
     if (!voiceCaps.ttsSupported && !useCloud && !useLocalWorkerTts) {
       state.voiceCaption = text;
-      coordinator.setState('ready');
-      state.voiceAssistantStatus = 'ready';
       state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا.';
-      render();
-      if (resumeAfter) scheduleVoiceAutoResume(opEpoch, modeSeq);
+      finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter);
       return;
     }
 
@@ -984,6 +1324,14 @@ export function mountApp(root, deps = {}) {
     const trimmed = String(transcript ?? '').trim();
     if (!trimmed) return;
 
+    // Ignore acoustic self-echoes of Yaraani's own prompts so robot speech never triggers commands.
+    if (isLikelyRobotEcho(trimmed, lastSpokenAssistantText)) {
+      if (productExperience && !micSuspension.isSuspended()) {
+        scheduleVoiceAutoResume(opEpoch, modeSeq);
+      }
+      return;
+    }
+
     const nowMs = serverNowMs();
     const sess = selectedSession();
     const dev = selectedDevice();
@@ -999,9 +1347,9 @@ export function mountApp(root, deps = {}) {
     }
     lastVoiceSubmission = { key: dedupKey, atMs: nowMs };
 
-    const cmd = parseVoiceCommand(trimmed);
+    const cmd = parseVoiceCommand(trimmed, { lastSpokenText: lastSpokenAssistantText });
 
-    // 1. Check pending confirmation first
+    // 1. Check pending explicit confirmation first
     const pendingResolution = voiceConfirm.resolve(cmd?.type ?? '', nowMs);
     if (pendingResolution.status === 'confirmed') {
       await executeConfirmedVoiceCommand(pendingResolution.action, opEpoch);
@@ -1019,7 +1367,7 @@ export function mountApp(root, deps = {}) {
     }
     state.voicePendingConfirmation = voiceConfirm.getPending(nowMs);
 
-    // 2. Direct voice controls & exam lifecycle commands (always confirmed for consequential actions)
+    // 2. Direct voice controls & contextual/explicit exam lifecycle intents
     if (cmd?.type === 'stop_speaking') {
       stopVoiceAssistantActivity('ready');
       render();
@@ -1033,11 +1381,34 @@ export function mountApp(root, deps = {}) {
       render();
       return;
     }
+    // Contextual short affirmative ("نعم" / "أيوه" / "تمام") starts an exam ONLY when answering
+    // a current explicit exam offer (e.g., greeting or assistant suggestion).
+    if (productExperience && cmd?.type === 'confirm_yes' && isExamOfferActive(nowMs)) {
+      clearExamOffer();
+      await startProductExamFlow('full', opEpoch);
+      return;
+    }
+    if (productExperience && cmd?.type === 'confirm_no' && isExamOfferActive(nowMs)) {
+      clearExamOffer();
+      speakVoiceAssistant('حسنًا، لا بأس. أخبرني بما تشعر به أو أي سؤال صحي تود الحديث عنه.', {
+        resumeAfter: true,
+        allowCloud: true,
+        priority: SPEECH_PRIORITY.USER_REPLY,
+        cacheable: true,
+      });
+      return;
+    }
     if (cmd?.type === 'start_exam') {
+      clearExamOffer();
+      if (productExperience) {
+        // Explicit user request ("فحص" / "اشتي أفحص" / "أريد أقيس الحرارة") starts directly without redundant confirmation.
+        await startProductExamFlow(cmd.scope ?? 'full', opEpoch);
+        return;
+      }
       if (!dev || !dev.active) {
         speakVoiceAssistant('لا يوجد جهاز نشط محدد حاليًا لبدء الفحص.', {
           resumeAfter: true,
-          allowCloud: productExperience,
+          allowCloud: false,
           priority: SPEECH_PRIORITY.COMMAND,
         });
         return;
@@ -1045,7 +1416,7 @@ export function mountApp(root, deps = {}) {
       if (activeSession()) {
         speakVoiceAssistant('توجد جلسة فحص نشطة بالفعل لهذا الجهاز.', {
           resumeAfter: true,
-          allowCloud: productExperience,
+          allowCloud: false,
           priority: SPEECH_PRIORITY.COMMAND,
         });
         return;
@@ -1055,7 +1426,7 @@ export function mountApp(root, deps = {}) {
       state.voiceAssistantStatus = 'confirming';
       speakVoiceAssistant(req.prompt, {
         resumeAfter: true,
-        allowCloud: productExperience,
+        allowCloud: false,
         priority: SPEECH_PRIORITY.COMMAND,
         cacheable: true,
       });
@@ -1083,6 +1454,9 @@ export function mountApp(root, deps = {}) {
       return;
     }
 
+    // Any ordinary non-affirmative conversational turn clears an earlier pending exam offer.
+    clearExamOffer();
+
     // 3. Conversational health assistant over independent channel='voice'
     if (productExperience && PRODUCT_IDENTITY.identityQuestionPattern.test(trimmed)) {
       speakVoiceAssistant(PRODUCT_IDENTITY.selfIntroductionAr, { resumeAfter: true, allowCloud: true, cacheable: true });
@@ -1103,15 +1477,16 @@ export function mountApp(root, deps = {}) {
     }
 
     // Show historical measurements ONLY when explicitly requested during ordinary conversation;
-    // hide previous results cleanly when the user moves on to unrelated topics.
+    // never bind an unrelated historical exam to a fresh symptom conversation.
+    const asksMeasurements = isMeasurementQuery(trimmed);
     if (productExperience && !activeSession()) {
-      state.showHistoricalResults = isMeasurementQuery(trimmed);
+      state.showHistoricalResults = asksMeasurements;
     }
 
     // When authenticated WSS /ws/voice is active in product mode, send directly over WSS
     // so AI reply + sentence-pipelined SILMA TTS WAV chunks stream back without HTTP round-trips.
     if (productExperience && voiceSocket.isConnected()) {
-      const ctxSession = voiceContextSession();
+      const ctxSession = voiceContextSession({ allowHistoricalLookup: asksMeasurements });
       state.voiceAssistantError = null;
       state.voiceAssistantStatus = 'processing';
       state.voiceCaption = 'أفكر في الإجابة...';
@@ -1148,7 +1523,7 @@ export function mountApp(root, deps = {}) {
           else lease?.release();
         });
         try {
-          const ctxSession = voiceContextSession();
+          const ctxSession = voiceContextSession({ allowHistoricalLookup: asksMeasurements });
           response = await api.sendVoiceConversation({
             sessionId: ctxSession?.id ?? null,
             message: trimmed,
@@ -1187,6 +1562,9 @@ export function mountApp(root, deps = {}) {
         response.providerStatus === 'emergency_override';
       state.voiceEmergencyActive = Boolean(isEmergency);
       const spokenText = response.spokenReply || response.reply;
+      if (productExperience && !isEmergency && isExamOfferText(spokenText)) {
+        markExamOfferActive(serverNowMs());
+      }
       speakVoiceAssistant(spokenText, {
         resumeAfter: true,
         allowCloud: productExperience && !isEmergency,
@@ -1224,10 +1602,19 @@ export function mountApp(root, deps = {}) {
           state.localSpeechReady = Boolean(info?.localSpeechAvailable && info?.ttsEngine && info.ttsEngine !== 'disabled' && info.ttsEngine !== 'browser-fallback');
           refreshSpeechDiagnostics({ wssConnected: true });
           syncVoiceSocketConfig();
+          if (micSuspension.isSuspended()) {
+            voiceSocket.setSuspended?.(true, MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+          }
           if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
             void voiceSocket.startMicCapture().then(() => {
               refreshSpeechDiagnostics();
-              if (state.voiceAssistantStatus !== 'speaking' && state.voiceAssistantStatus !== 'processing') {
+              if (micSuspension.isSuspended()) {
+                voiceSocket.setSuspended?.(true, MIC_SUSPEND_REASONS.EXAM_MEASUREMENT);
+                if (state.voiceAssistantStatus !== 'speaking' && state.voiceAssistantStatus !== 'processing') {
+                  state.voiceAssistantStatus = 'ready';
+                  coordinator.setState('ready');
+                }
+              } else if (state.voiceAssistantStatus !== 'speaking' && state.voiceAssistantStatus !== 'processing') {
                 state.voiceAssistantStatus = 'listening';
                 coordinator.setState('listening');
               }
@@ -1286,6 +1673,12 @@ export function mountApp(root, deps = {}) {
           if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted || micSuspension.isSuspended()) return;
           const cleaned = String(text ?? '').trim();
           if (!cleaned) return;
+          if (productExperience && !isLikelyRobotEcho(cleaned, lastSpokenAssistantText)) {
+            ephemeralVoiceHistory = [
+              ...ephemeralVoiceHistory,
+              { role: 'user', content: cleaned.slice(0, MAX_MESSAGE_LENGTH) },
+            ].slice(-6);
+          }
           coordinator.noteUserActivity(serverNowMs());
           state.voiceInterimTranscript = '';
           void handleVoiceAssistantTranscript(cleaned, opEpoch, voiceModeSeq);
@@ -1293,6 +1686,13 @@ export function mountApp(root, deps = {}) {
         onReply: (msg) => {
           if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
           state.voiceEmergencyActive = Boolean(msg.isEmergency);
+          const replyText = msg.spokenReply || msg.reply || '';
+          if (replyText) {
+            lastSpokenAssistantText = replyText;
+            if (!msg.isEmergency && isExamOfferText(replyText)) {
+              markExamOfferActive(serverNowMs());
+            }
+          }
           if (msg.examSnapshot && msg.examSnapshot.hasAnyAcceptedMeasurement) {
             state.lastCompletedSnapshot = msg.examSnapshot;
           }
@@ -1305,7 +1705,7 @@ export function mountApp(root, deps = {}) {
           // Do NOT dump full reply text before audio begins when syncedWithAudio is active;
           // captions follow actual spoken audio segments via onSegmentStart.
           if (!msg.syncedWithAudio || state.voiceAssistantMuted) {
-            state.voiceCaption = msg.spokenReply || msg.reply || state.voiceCaption;
+            state.voiceCaption = replyText || state.voiceCaption;
           }
           coordinator.setState('speaking', msg.isEmergency ? SPEECH_PRIORITY.EMERGENCY : SPEECH_PRIORITY.USER_REPLY);
           render();
@@ -1561,6 +1961,7 @@ export function mountApp(root, deps = {}) {
       if (readSessionFlag(greetKey) !== '1') {
         writeSessionFlag(greetKey, '1');
         state.voiceExamStep = 'greeting';
+        markExamOfferActive(serverNowMs());
         speakVoiceAssistant(PRODUCT_IDENTITY.welcomeGreetingAr, {
           resumeAfter: true,
           allowCloud: true,
@@ -1570,9 +1971,9 @@ export function mountApp(root, deps = {}) {
         return;
       }
 
-      // Already greeted earlier in this session: resume continuous listening directly.
-      if (activeSession()) maybeTriggerExamGuidance();
-      if (!wsMicActive && state.voiceAssistantStatus !== 'speaking') {
+      // Already greeted earlier in this session: resume continuous listening directly (unless exam cycle holds mic).
+      if (activeSession()) processExamOrchestration();
+      if (!wsMicActive && state.voiceAssistantStatus !== 'speaking' && !micSuspension.isSuspended()) {
         startVoiceAssistantListening();
       }
     } finally {
@@ -1790,11 +2191,28 @@ export function mountApp(root, deps = {}) {
         }
         if (session.status === 'active') {
           if (state.selectedSessionId && state.selectedSessionId !== session.id) {
-            resetSessionVoiceAndErrors();
+            if (productExperience && state.examVoiceCyclePhase === 'starting') {
+              // Exam was just initiated by startProductExamFlow: preserve voice conversation & scope!
+              voiceConfirm.clear();
+              state.voicePendingConfirmation = null;
+            } else if (productExperience) {
+              voiceConfirm.clear();
+              examGuidance.reset();
+              state.voicePendingConfirmation = null;
+              state.voiceLastGuidance = null;
+            } else {
+              resetSessionVoiceAndErrors();
+            }
           }
           state.selectedSessionId = session.id;
+          if (productExperience) {
+            state.conversationExamSessionId = session.id;
+          }
           void loadSessionContext(session.id, hubEpoch).then(() => maybeTriggerExamGuidance());
         } else {
+          if (productExperience) {
+            processExamOrchestration();
+          }
           render();
         }
       },
@@ -1829,8 +2247,13 @@ export function mountApp(root, deps = {}) {
           state.selectedSessionDetails,
           reading,
         );
-        render();
-        maybeTriggerExamGuidance();
+        if (productExperience) {
+          processExamOrchestration();
+          render();
+        } else {
+          render();
+          maybeTriggerExamGuidance();
+        }
       },
     });
   }
@@ -2010,6 +2433,13 @@ export function mountApp(root, deps = {}) {
     writeSessionFlag('medicare_voice_session_greeted', null);
     writeSessionFlag('medicare_voice_consent_prompted', null);
     state.voiceExamStep = null;
+    state.examVoiceCyclePhase = null;
+    state.conversationExamSessionId = null;
+    activeExamSpeakRole = null;
+    lastSpokenAssistantText = '';
+    examOfferExpiresAtMs = 0;
+    autoFinishInFlightSessionId = null;
+    autoFinishedSessionIds.clear();
     state.voiceEmergencyActive = false;
     state.voiceInterruptedUntilMs = 0;
     state.lastCompletedSnapshot = null;
@@ -2261,7 +2691,7 @@ export function mountApp(root, deps = {}) {
     }
   }
 
-  async function handleStartSession() {
+  async function handleStartSession({ preserveVoiceConversation = false, scope = 'full', skipAutoOrchestrate = false } = {}) {
     const dev = selectedDevice();
     if (!dev || !dev.active || activeSession() || state.busyAction !== null) return;
     const opEpoch = authEpoch;
@@ -2271,9 +2701,23 @@ export function mountApp(root, deps = {}) {
     try {
       const created = await api.startSession(dev.deviceId);
       if (destroyed || opEpoch !== authEpoch) return;
-      resetSessionVoiceAndErrors();
+      if (productExperience && preserveVoiceConversation) {
+        // Preserve ongoing voice conversation history & WSS session across exam transition!
+        voiceConfirm.clear();
+        examGuidance.reset();
+        examGuidance.setScope?.(scope);
+        state.voicePendingConfirmation = null;
+        state.voiceLastGuidance = null;
+        state.chatLocalError = null;
+        state.voiceError = null;
+        state.voiceAssistantError = null;
+      } else {
+        resetSessionVoiceAndErrors();
+        if (productExperience) examGuidance.setScope?.(scope);
+      }
       state.sessions = upsertSession(state.sessions, created);
       state.selectedSessionId = created.id;
+      state.conversationExamSessionId = created.id;
       state.selectedSessionDetails = {
         session: created,
         readings: mergeReadings(
@@ -2283,6 +2727,13 @@ export function mountApp(root, deps = {}) {
         ),
       };
       state.persistedBySession[created.id] = [];
+      if (productExperience) {
+        syncVoiceSocketConfig();
+        if (!skipAutoOrchestrate) {
+          state.examVoiceCyclePhase = 'guiding';
+          syncExamMicSuspension(true);
+        }
+      }
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
@@ -2294,6 +2745,9 @@ export function mountApp(root, deps = {}) {
       if (!destroyed && opEpoch === authEpoch) {
         state.busyAction = null;
         render();
+        if (productExperience && !skipAutoOrchestrate && activeSession()) {
+          processExamOrchestration();
+        }
       }
     }
   }
@@ -2316,6 +2770,8 @@ export function mountApp(root, deps = {}) {
         state.selectedSessionDetails = { ...state.selectedSessionDetails, session: updated };
       }
       if (outcome === 'completed') {
+        autoFinishedSessionIds.add(updated.id);
+        state.conversationExamSessionId = updated.id;
         try {
           const snap = await api.getSessionSnapshot(updated.id);
           if (!destroyed && opEpoch === authEpoch && snap?.hasAnyAcceptedMeasurement) {
@@ -2324,6 +2780,16 @@ export function mountApp(root, deps = {}) {
         } catch {}
       } else {
         state.lastCompletedSnapshot = null;
+        if (state.conversationExamSessionId === updated.id) {
+          state.conversationExamSessionId = null;
+        }
+      }
+      if (productExperience) {
+        examGuidance.reset();
+        state.examVoiceCyclePhase = null;
+        activeExamSpeakRole = null;
+        syncExamMicSuspension(false);
+        syncVoiceSocketConfig();
       }
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
@@ -4072,39 +4538,31 @@ export function mountApp(root, deps = {}) {
     const active = activeSession();
     const showLiveExam = Boolean(active && online);
     const results = [];
-    const progress = examGuidance.progress?.();
+    // Pure read-only projection of exam state — NEVER calls examGuidance.evaluate() during render!
+    const syncedProgress = examGuidance.progress?.();
     const liveSnap = showLiveExam && state.selectedSessionDetails?.session?.id === active.id
       ? state.selectedSessionDetails.snapshot
       : null;
-    // Keep exam step progress synchronized for visual guidance & robot gestures even when voice is muted/stopped.
-    if (showLiveExam) {
-      const readings = state.selectedSessionDetails?.session?.id === active.id
-        ? state.selectedSessionDetails.readings
-        : [];
-      const latestReading = readings.length > 0 ? readings[readings.length - 1] : null;
-      examGuidance.evaluate({
-        device,
-        session: active,
-        latestReading,
-        nowMs: serverNowMs(),
-      });
-    }
-    const syncedProgress = examGuidance.progress?.();
     const histSnap = !active && state.showHistoricalResults && state.lastCompletedSnapshot?.deviceId === device?.deviceId
       ? state.lastCompletedSnapshot
       : null;
-    const serverSnap = liveSnap ?? histSnap;
 
     const resolvedMetrics = showLiveExam
       ? {
           temperatureC:
-            liveSnap?.surfaceTemperatureC?.value ??
+            (liveSnap?.surfaceTemperatureC?.provenance === 'confirmed_stable'
+              ? liveSnap.surfaceTemperatureC.value
+              : null) ??
             (syncedProgress?.sessionId === active.id ? syncedProgress.results.temperatureC : null),
           heartRateBpm:
-            liveSnap?.heartRateBpm?.value ??
+            (liveSnap?.heartRateBpm?.provenance === 'confirmed_stable'
+              ? liveSnap.heartRateBpm.value
+              : null) ??
             (syncedProgress?.sessionId === active.id ? syncedProgress.results.heartRateBpm : null),
           spo2Percent:
-            liveSnap?.spo2Percent?.value ??
+            (liveSnap?.spo2Percent?.provenance === 'confirmed_stable'
+              ? liveSnap.spo2Percent.value
+              : null) ??
             (syncedProgress?.sessionId === active.id ? syncedProgress.results.spo2Percent : null),
         }
       : histSnap
@@ -4133,17 +4591,20 @@ export function mountApp(root, deps = {}) {
       guidance.hidden = !current;
       if (current) {
         const step = syncedProgress.step;
-        const heading = step >= 3
+        const totalSteps = Math.max(1, syncedProgress.totalSteps ?? 3);
+        const heading = step >= totalSteps
           ? 'تم القياس بنجاح'
           : syncedProgress.timedOut
-            ? `الخطوة ${step + 1} من 3 — تعذّر التثبيت`
+            ? `الخطوة ${step + 1} من ${totalSteps} — تعذّر التثبيت`
             : syncedProgress.acquiringBanner
-              ? `الخطوة ${step + 1} من 3 — ${syncedProgress.acquiringBanner}`
-              : `الخطوة ${step + 1} من 3`;
+              ? `الخطوة ${step + 1} من ${totalSteps} — ${syncedProgress.acquiringBanner}`
+              : `الخطوة ${step + 1} من ${totalSteps}`;
         const retryBtn = syncedProgress.timedOut
           ? ' <button type="button" class="btn btn-secondary btn-xs" data-action="retry-exam-step">إعادة المحاولة</button>'
           : '';
-        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}</span><div class="product-guided-track" aria-hidden="true">${[0,1,2].map(i => `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('')}</div>`);
+        const trackDots = Array.from({ length: totalSteps }, (_, i) =>
+          `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('');
+        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}</span><div class="product-guided-track" aria-hidden="true">${trackDots}</div>`);
       } else setHtmlIfChanged(guidance, '');
     }
     const result = root.querySelector('#product-result');
@@ -4157,26 +4618,18 @@ export function mountApp(root, deps = {}) {
       const resultFoot = isHistorical ? 'سجل تاريخي — ليست قراءة حالية' : 'قياسات تجريبية مباشرة';
       setHtmlIfChanged(result, headerHtml + results.join('') + `<small>${resultFoot}</small>`);
     }
-    // Automatically suspend microphone during active physical sensor acquisition/validation
-    // and automatically recover as soon as the window completes, times out, disconnects, or exits.
-    const shouldSuspendMicForExam = Boolean(
-      visible &&
-      showLiveExam &&
-      syncedProgress?.sessionId === active.id &&
-      syncedProgress.isAcquiringMeasurement &&
-      !state.voiceEmergencyActive,
-    );
-    syncExamMicSuspension(shouldSuspendMicForExam);
     const isExamMicPaused = micSuspension.isExamSuspended();
 
     const activeExamStepKey =
       state.voiceExamStep === 'greeting'
         ? 'greeting'
-        : showLiveExam && syncedProgress?.sessionId === active.id && !syncedProgress.offline
-          ? ['presence', 'temperature', 'pulse', 'complete'][Math.min(3, syncedProgress.step)]
-          : results.length > 0
-            ? 'complete'
-            : null;
+        : state.examVoiceCyclePhase === 'narrating_results'
+          ? 'complete'
+          : showLiveExam && syncedProgress?.sessionId === active.id && !syncedProgress.offline
+            ? syncedProgress.currentStepKey
+            : results.length > 0
+              ? 'complete'
+              : null;
     const isConnectionRecovering =
       state.realtimeStatus === 'reconnecting' ||
       Boolean(active && !online);
@@ -4388,7 +4841,8 @@ export function mountApp(root, deps = {}) {
           if (nextTab !== 'chat' && activeSttOp?.owner === 'text-chat') {
             cancelListeningOps(false);
           }
-          if (productExperience && nextTab !== 'voice' && state.voiceAssistantActive) {
+          // Preserve active exam cycle & full-cycle mic suspension across tab switches!
+          if (productExperience && nextTab !== 'voice' && state.voiceAssistantActive && !isExamCycleInProgress()) {
             state.voiceAssistantActive = false;
             state.voicePendingConfirmation = null;
             voiceConfirm.clear();
@@ -4396,7 +4850,7 @@ export function mountApp(root, deps = {}) {
           }
           state.mobileTab = nextTab;
           render();
-          if (productExperience && nextTab === 'voice' && !state.voiceUserStopped && !state.voiceAssistantMuted) {
+          if (productExperience && nextTab === 'voice' && !state.voiceUserStopped && !state.voiceAssistantMuted && !state.voiceAssistantActive) {
             void autoInitializeVoiceExperience(authEpoch, { fromUserGesture: true });
           }
         }
@@ -4567,14 +5021,24 @@ export function mountApp(root, deps = {}) {
         if (target.dataset.deviceId) void handleRevokeDevice(target.dataset.deviceId);
         break;
       case 'start-session':
-        void handleStartSession();
+        void handleStartSession({ preserveVoiceConversation: productExperience, scope: 'full' });
         break;
       case 'retry-exam-step': {
         const retryCue = examGuidance.retryStep?.(serverNowMs());
         if (retryCue) {
           state.voiceLastGuidance = retryCue.text;
-          if (state.voiceAssistantActive && !state.voiceEmergencyActive) {
-            speakVoiceAssistant(retryCue.text, { resumeAfter: true, allowCloud: productExperience });
+          if (productExperience && !state.voiceEmergencyActive) {
+            state.examVoiceCyclePhase = 'guiding';
+            syncExamMicSuspension(true);
+          }
+          if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceEmergencyActive) {
+            examGuidance.setInstructionSpeaking?.(true, serverNowMs());
+            speakVoiceAssistant(retryCue.text, {
+              resumeAfter: false,
+              allowCloud: productExperience,
+              priority: SPEECH_PRIORITY.EXAM_STAGE,
+              examRole: 'step_instruction',
+            });
           }
           render();
         }
@@ -4583,6 +5047,9 @@ export function mountApp(root, deps = {}) {
       case 'trigger-emergency-help': {
         // Immediate deterministic safety escape control while microphone listening is suspended.
         state.voiceEmergencyActive = true;
+        state.examVoiceCyclePhase = null;
+        activeExamSpeakRole = null;
+        examGuidance.setInstructionSpeaking?.(false, serverNowMs());
         state.showVoiceCaptions = true;
         state.voiceCaption = LOCAL_EMERGENCY_GUIDANCE_AR;
         syncExamMicSuspension(false);
