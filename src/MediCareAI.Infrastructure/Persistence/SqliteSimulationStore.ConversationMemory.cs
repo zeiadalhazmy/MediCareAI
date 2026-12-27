@@ -44,20 +44,51 @@ public sealed partial class SqliteSimulationStore
             );
             """;
         cmd.ExecuteNonQuery();
+        EnsureUserPreferenceColumns(connection);
+    }
+
+    private static void EnsureUserPreferenceColumns(SqliteConnection connection)
+    {
+        var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        using (var pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA table_info(user_preferences);";
+            using var reader = pragma.ExecuteReader();
+            while (reader.Read()) cols.Add(reader.GetString(1));
+        }
+
+        (string Name, string Sql)[] migrations =
+        [
+            ("proactive_reminders_enabled", "ALTER TABLE user_preferences ADD COLUMN proactive_reminders_enabled INTEGER NOT NULL DEFAULT 0;"),
+            ("browser_notifications_enabled", "ALTER TABLE user_preferences ADD COLUMN browser_notifications_enabled INTEGER NOT NULL DEFAULT 0;"),
+            ("sensitive_notification_preview", "ALTER TABLE user_preferences ADD COLUMN sensitive_notification_preview INTEGER NOT NULL DEFAULT 0;"),
+            ("share_reminders_with_ai_consent", "ALTER TABLE user_preferences ADD COLUMN share_reminders_with_ai_consent INTEGER NOT NULL DEFAULT 0;"),
+            ("preferred_timezone_id", "ALTER TABLE user_preferences ADD COLUMN preferred_timezone_id TEXT;")
+        ];
+
+        foreach (var (name, sql) in migrations)
+        {
+            if (cols.Contains(name)) continue;
+            using var alter = connection.CreateCommand();
+            alter.CommandText = sql;
+            alter.ExecuteNonQuery();
+        }
     }
 
     public UserPreferencesRecord GetUserPreferences(string username)
     {
         using var connection = Open();
         using var cmd = Command(connection, """
-            SELECT auto_save_voice_summaries, external_ai_consent_default, voice_privacy_prompt_completed, updated_at_utc
+            SELECT auto_save_voice_summaries, external_ai_consent_default, voice_privacy_prompt_completed,
+                   updated_at_utc, proactive_reminders_enabled, browser_notifications_enabled,
+                   sensitive_notification_preview, share_reminders_with_ai_consent, preferred_timezone_id
             FROM user_preferences
             WHERE username = $u;
             """, ("$u", username));
         using var reader = cmd.ExecuteReader();
         if (!reader.Read())
         {
-            // Privacy-by-default: persistence is OFF until explicit informed user consent.
+            // Privacy-by-default: persistence, proactive announcements, notifications & AI sharing are OFF until opted in.
             return new UserPreferencesRecord(username, false, false, false, DateTimeOffset.UtcNow);
         }
         return new UserPreferencesRecord(
@@ -65,7 +96,12 @@ public sealed partial class SqliteSimulationStore
             reader.GetInt64(0) == 1,
             reader.GetInt64(1) == 1,
             reader.GetInt64(2) == 1,
-            DateTimeOffset.Parse(reader.GetString(3), CultureInfo.InvariantCulture));
+            DateTimeOffset.Parse(reader.GetString(3), CultureInfo.InvariantCulture),
+            reader.GetInt64(4) == 1,
+            reader.GetInt64(5) == 1,
+            reader.GetInt64(6) == 1,
+            reader.GetInt64(7) == 1,
+            reader.IsDBNull(8) ? null : reader.GetString(8));
     }
 
     public UserPreferencesRecord SaveUserPreferences(UserPreferencesRecord preferences)
@@ -75,20 +111,32 @@ public sealed partial class SqliteSimulationStore
             using var connection = Open();
             using var cmd = Command(connection, """
                 INSERT INTO user_preferences(
-                    username, auto_save_voice_summaries, external_ai_consent_default, voice_privacy_prompt_completed, updated_at_utc
+                    username, auto_save_voice_summaries, external_ai_consent_default, voice_privacy_prompt_completed,
+                    updated_at_utc, proactive_reminders_enabled, browser_notifications_enabled,
+                    sensitive_notification_preview, share_reminders_with_ai_consent, preferred_timezone_id
                 )
-                VALUES($u, $autoSave, $extAi, $promptDone, $updated)
+                VALUES($u, $autoSave, $extAi, $promptDone, $updated, $proactive, $browserNotif, $sensitivePrev, $shareRemAi, $tz)
                 ON CONFLICT(username) DO UPDATE SET
                     auto_save_voice_summaries = excluded.auto_save_voice_summaries,
                     external_ai_consent_default = excluded.external_ai_consent_default,
                     voice_privacy_prompt_completed = excluded.voice_privacy_prompt_completed,
-                    updated_at_utc = excluded.updated_at_utc;
+                    updated_at_utc = excluded.updated_at_utc,
+                    proactive_reminders_enabled = excluded.proactive_reminders_enabled,
+                    browser_notifications_enabled = excluded.browser_notifications_enabled,
+                    sensitive_notification_preview = excluded.sensitive_notification_preview,
+                    share_reminders_with_ai_consent = excluded.share_reminders_with_ai_consent,
+                    preferred_timezone_id = excluded.preferred_timezone_id;
                 """,
                 ("$u", preferences.Username),
                 ("$autoSave", preferences.AutoSaveVoiceSummaries ? 1 : 0),
                 ("$extAi", preferences.ExternalAiConsentDefault ? 1 : 0),
                 ("$promptDone", preferences.VoicePrivacyPromptCompleted ? 1 : 0),
-                ("$updated", preferences.UpdatedAtUtc.ToString("O", CultureInfo.InvariantCulture)));
+                ("$updated", preferences.UpdatedAtUtc.ToString("O", CultureInfo.InvariantCulture)),
+                ("$proactive", preferences.ProactiveRemindersEnabled ? 1 : 0),
+                ("$browserNotif", preferences.BrowserNotificationsEnabled ? 1 : 0),
+                ("$sensitivePrev", preferences.SensitiveNotificationPreview ? 1 : 0),
+                ("$shareRemAi", preferences.ShareRemindersWithAiConsent ? 1 : 0),
+                ("$tz", (object?)preferences.PreferredTimeZoneId ?? DBNull.Value));
             cmd.ExecuteNonQuery();
             return preferences;
         }

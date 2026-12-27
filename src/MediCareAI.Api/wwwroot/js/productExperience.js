@@ -13,6 +13,8 @@ const icons = {
   oxygen: '<path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/><path d="M9.5 14.5a2.5 2.5 0 0 0 5 0"/>',
   presence: '<circle cx="12" cy="12" r="2.2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>',
   about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7h.01"/>',
+  bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
+  followup: '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
 };
 
 const icon = (name) =>
@@ -47,6 +49,182 @@ export function productNav(active) {
     .join('');
 }
 
+const REMINDER_CATEGORY_LABELS = {
+  examination: 'تذكير فحص',
+  symptom_followup: 'متابعة أعراض',
+  appointment: 'موعد',
+  custom: 'تذكير شخصي',
+};
+
+const REMINDER_SCHEDULE_LABELS = {
+  once: 'مرة واحدة',
+  daily: 'يوميًا',
+  weekly: 'أسبوعيًا',
+  custom: 'مخصص',
+};
+
+const FOLLOWUP_STATUS_LABELS = {
+  pending: 'بانتظار المتابعة',
+  improved: 'تحسّن',
+  persisted: 'مستمر',
+  changed: 'تغيّر',
+  worsened: 'ازداد',
+};
+
+const WEEKDAY_LABELS_AR = [
+  [0, 'الأحد'],
+  [1, 'الاثنين'],
+  [2, 'الثلاثاء'],
+  [3, 'الأربعاء'],
+  [4, 'الخميس'],
+  [5, 'الجمعة'],
+  [6, 'السبت'],
+];
+
+function formatReminderTimeAr(isoUtc, timeZoneId) {
+  if (!isoUtc) return '—';
+  const d = new Date(isoUtc);
+  if (Number.isNaN(d.getTime())) return String(isoUtc);
+  try {
+    return new Intl.DateTimeFormat('ar-SA', {
+      timeZone: timeZoneId || undefined,
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(d);
+  } catch {
+    return d.toISOString().replace('T', ' ').slice(0, 16) + ' UTC';
+  }
+}
+
+function renderReminderFormHtml({ editingReminder, defaultTimeZoneId, reminderBusy, reminderError }) {
+  const isEdit = Boolean(editingReminder);
+  const sched = editingReminder?.scheduleType || 'once';
+  const cat = editingReminder?.category || 'examination';
+  const tz = editingReminder?.timeZoneId || defaultTimeZoneId || 'UTC';
+  const selectedDays = new Set(editingReminder?.daysOfWeek || [0, 2, 4]);
+  const defaultDate = (() => {
+    const dt = editingReminder?.nextDueAtUtc ? new Date(editingReminder.nextDueAtUtc) : new Date(Date.now() + 3600_000);
+    return Number.isNaN(dt.getTime()) ? '' : dt.toISOString().slice(0, 10);
+  })();
+  const defaultTime = editingReminder?.localTime || (() => {
+    const dt = editingReminder?.nextDueAtUtc ? new Date(editingReminder.nextDueAtUtc) : new Date(Date.now() + 3600_000);
+    return Number.isNaN(dt.getTime()) ? '09:00' : dt.toTimeString().slice(0, 5);
+  })();
+
+  return `<form id="reminder-form" class="reminder-form" data-edit-id="${isEdit ? escapeHtml(editingReminder.id) : ''}" novalidate>
+    <div class="reminder-form-head">
+      <strong>${isEdit ? 'تعديل التذكير الشخصي' : 'إنشاء تذكير شخصي جديد'}</strong>
+      <button type="button" class="btn btn-secondary btn-sm" data-action="close-reminder-form">إغلاق</button>
+    </div>
+    ${reminderError ? `<div class="alert alert-danger" role="alert">${escapeHtml(reminderError)}</div>` : ''}
+    <div class="reminder-form-grid">
+      <label class="field-group">
+        <span>عنوان التذكير *</span>
+        <input id="reminder-title" name="title" type="text" maxlength="160" required placeholder="مثال: قياس حرارة السطح المسائي" value="${escapeHtml(editingReminder?.title || '')}" />
+      </label>
+      <label class="field-group">
+        <span>التصنيف</span>
+        <select id="reminder-category" name="category">
+          <option value="examination" ${cat === 'examination' ? 'selected' : ''}>تذكير فحص</option>
+          <option value="symptom_followup" ${cat === 'symptom_followup' ? 'selected' : ''}>متابعة أعراض</option>
+          <option value="appointment" ${cat === 'appointment' ? 'selected' : ''}>موعد</option>
+          <option value="custom" ${cat === 'custom' ? 'selected' : ''}>تذكير شخصي</option>
+        </select>
+      </label>
+      <label class="field-group">
+        <span>التكرار</span>
+        <select id="reminder-schedule" name="scheduleType">
+          <option value="once" ${sched === 'once' ? 'selected' : ''}>مرة واحدة</option>
+          <option value="daily" ${sched === 'daily' ? 'selected' : ''}>يوميًا</option>
+          <option value="weekly" ${sched === 'weekly' ? 'selected' : ''}>أسبوعيًا</option>
+          <option value="custom" ${sched === 'custom' ? 'selected' : ''}>كل مدة مخصصة (دقائق)</option>
+        </select>
+      </label>
+      <label class="field-group">
+        <span>التاريخ (لتذكير مرة واحدة)</span>
+        <input id="reminder-local-date" name="localDate" type="date" value="${escapeHtml(defaultDate)}" />
+      </label>
+      <label class="field-group">
+        <span>الوقت المحلي (24 ساعة)</span>
+        <input id="reminder-local-time" name="localTime" type="time" value="${escapeHtml(defaultTime)}" />
+      </label>
+      <label class="field-group">
+        <span>المنطقة الزمنية</span>
+        <input id="reminder-timezone" name="timeZoneId" type="text" dir="ltr" value="${escapeHtml(tz)}" placeholder="Asia/Aden أو UTC" />
+      </label>
+      <label class="field-group">
+        <span>الفاصل بالدقائق (للمخصص: 5–43200)</span>
+        <input id="reminder-interval" name="intervalMinutes" type="number" min="5" max="43200" value="${editingReminder?.intervalMinutes ?? 120}" />
+      </label>
+      <label class="field-group reminder-field-full">
+        <span>ملاحظة اختيارية</span>
+        <input id="reminder-notes" name="notes" type="text" maxlength="500" placeholder="ملاحظة تنظيمية قصيرة (بدون وصفات دوائية)" value="${escapeHtml(editingReminder?.notes || '')}" />
+      </label>
+    </div>
+    <fieldset class="reminder-days-fieldset">
+      <legend>أيام الأسبوع (للتكرار الأسبوعي)</legend>
+      <div class="reminder-days-row">
+        ${WEEKDAY_LABELS_AR.map(
+          ([d, lbl]) => `<label class="reminder-day-chip"><input type="checkbox" name="daysOfWeek" value="${d}" ${selectedDays.has(d) ? 'checked' : ''} /><span>${lbl}</span></label>`,
+        ).join('')}
+      </div>
+    </fieldset>
+    <p class="muted-text reminder-safety-hint">للتنظيم الشخصي والتوعية فقط — لا يضع يرعاني جداول أو جرعات أدوية.</p>
+    <div class="reminder-form-actions">
+      <button type="submit" class="btn btn-primary btn-sm" ${reminderBusy ? 'disabled' : ''}>${reminderBusy ? 'جارٍ الحفظ...' : isEdit ? 'حفظ التعديلات' : 'حفظ التذكير'}</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-action="close-reminder-form">إلغاء</button>
+    </div>
+  </form>`;
+}
+
+export function renderReminderPreferencesSection({
+  preferences = null,
+  notificationPermission = 'default',
+  notificationSupported = false,
+  notificationError = null,
+} = {}) {
+  const proactive = Boolean(preferences?.proactiveRemindersEnabled);
+  const browserNotif = Boolean(preferences?.browserNotificationsEnabled);
+  const sensitivePrev = Boolean(preferences?.sensitiveNotificationPreview);
+  const shareAi = Boolean(preferences?.shareRemindersWithAiConsent);
+  const permLabel = !notificationSupported
+    ? 'المتصفح لا يدعم إشعارات النظام (تعمل التذكيرات داخل التطبيق فقط)'
+    : notificationPermission === 'granted'
+      ? 'إذن إشعارات المتصفح: مسموح'
+      : notificationPermission === 'denied'
+        ? 'إذن إشعارات المتصفح: مرفوض — ستستمر التذكيرات داخل التطبيق بشكل طبيعي'
+        : 'إذن إشعارات المتصفح: لم يُطلب بعد';
+
+  return `<div class="reminder-prefs-box">
+    <label class="voice-toggle">
+      <input type="checkbox" id="pref-proactive-reminders" ${proactive ? 'checked' : ''} />
+      <span>ذكر التذكيرات المستحقة صوتيًا بشكل طبيعي بعد ترحيب ${PRODUCT_IDENTITY.publicNameAr}.</span>
+    </label>
+    <label class="voice-toggle">
+      <input type="checkbox" id="pref-browser-notifications" ${browserNotif ? 'checked' : ''} ${!notificationSupported ? 'disabled' : ''} />
+      <span>تفعيل إشعارات المتصفح أثناء فتح التطبيق واتصال الخادم المحلي.</span>
+    </label>
+    <label class="voice-toggle">
+      <input type="checkbox" id="pref-sensitive-preview" ${sensitivePrev ? 'checked' : ''} />
+      <span>إظهار عنوان التذكير داخل معاينة إشعار المتصفح (مغلق افتراضيًا لحماية الخصوصية).</span>
+    </label>
+    <label class="voice-toggle">
+      <input type="checkbox" id="pref-share-reminders-ai" ${shareAi ? 'checked' : ''} />
+      <span>السماح بمشاركة التذكيرات مع المساعد الذكي عند الحاجة فقط (مغلق افتراضيًا).</span>
+    </label>
+    <div class="reminder-perm-row">
+      <span class="muted-text" id="notification-permission-status">${escapeHtml(permLabel)}</span>
+      ${
+        notificationSupported && notificationPermission !== 'granted'
+          ? `<button type="button" class="btn btn-secondary btn-sm" id="request-notification-perm-btn" data-action="request-notification-permission">طلب إذن المتصفح</button>`
+          : ''
+      }
+    </div>
+    ${notificationError ? `<div class="alert alert-warn" role="alert">${escapeHtml(notificationError)}</div>` : ''}
+    <p class="muted-text">تنبيه تشغيلي: تعمل إشعارات المتصفح والتنبيهات داخل التطبيق فقط أثناء تشغيل الخادم المحلي وفتح المتصفح، ولا تُرسل التذكيرات عند إغلاق المتصفح أو توقف الخادم.</p>
+  </div>`;
+}
+
 export function productHome({
   username = '',
   hasActiveDevice = true,
@@ -57,6 +235,16 @@ export function productHome({
   latestConfirmedStatus = 'idle',
   latestConfirmedError = null,
   examNotice = null,
+  reminders = [],
+  reminderFormOpen = false,
+  editingReminder = null,
+  reminderBusy = false,
+  reminderError = null,
+  reminderMessage = null,
+  defaultTimeZoneId = 'UTC',
+  followUp = null,
+  followUpError = null,
+  followUpMessage = null,
 } = {}) {
   const greetingName = username ? `مرحبًا، ${escapeHtml(username)}` : 'مرحبًا بك';
   const latestMetrics = [];
@@ -113,20 +301,149 @@ export function productHome({
       </div>`
     : '';
 
+  const dueReminders = (reminders || []).filter((r) => r.enabled && r.status === 'due');
+  const activeReminders = (reminders || []).filter((r) => r.status !== 'completed' && r.status !== 'dismissed');
+
+  const dueBannerHtml =
+    dueReminders.length > 0
+      ? `<section id="home-due-reminders" class="product-due-banner" aria-label="تذكيرات مستحقة الآن" role="region">
+          <div class="product-due-head">
+            <strong>${icon('bell')} لديك ${dueReminders.length === 1 ? 'تذكير مستحق الآن' : `${dueReminders.length} تذكيرات مستحقة الآن`}</strong>
+          </div>
+          <ul class="product-due-list">
+            ${dueReminders
+              .slice(0, 3)
+              .map(
+                (r) => `<li class="product-due-item">
+                  <div class="product-due-copy">
+                    <strong>${escapeHtml(r.title)}</strong>
+                    <small>${escapeHtml(REMINDER_CATEGORY_LABELS[r.category] || 'تذكير')} • ${escapeHtml(formatReminderTimeAr(r.snoozedUntilUtc || r.nextDueAtUtc, r.timeZoneId))}${r.missedCount > 0 ? ` • فاتت ${r.missedCount} مرات سابقة` : ''}</small>
+                  </div>
+                  <div class="product-due-actions">
+                    <button type="button" class="btn btn-primary btn-sm" data-action="complete-reminder" data-reminder-id="${escapeHtml(r.id)}">تم</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-action="snooze-reminder" data-reminder-id="${escapeHtml(r.id)}" data-minutes="15">تأجيل 15 د</button>
+                    <button type="button" class="btn btn-secondary btn-sm" data-action="dismiss-reminder" data-reminder-id="${escapeHtml(r.id)}">تجاهل</button>
+                  </div>
+                </li>`,
+              )
+              .join('')}
+          </ul>
+        </section>`
+      : '';
+
+  const remindersListHtml =
+    activeReminders.length === 0
+      ? `<p class="product-home-latest-empty">لا توجد تذكيرات نشطة حاليًا. أضف تذكيرًا للفحص أو لمتابعة الأعراض أو موعدك القادم.</p>`
+      : `<ul class="reminder-list">
+          ${activeReminders
+            .slice(0, 6)
+            .map((r) => {
+              const effectiveIso = r.snoozedUntilUtc || r.nextDueAtUtc;
+              const isDue = r.enabled && r.status === 'due';
+              const statusBadge = isDue
+                ? '<span class="pill pill-danger">مستحق الآن</span>'
+                : r.status === 'snoozed'
+                  ? '<span class="pill pill-warn">مؤجّل</span>'
+                  : !r.enabled
+                    ? '<span class="pill pill-neutral">معطّل</span>'
+                    : '<span class="pill pill-ok">مجدول</span>';
+              return `<li class="reminder-item ${isDue ? 'reminder-item-due' : ''}">
+                <div class="reminder-item-main">
+                  <div class="reminder-item-title-row">
+                    <strong>${escapeHtml(r.title)}</strong>
+                    ${statusBadge}
+                  </div>
+                  <div class="reminder-item-meta">
+                    <span>${escapeHtml(REMINDER_CATEGORY_LABELS[r.category] || r.category)}</span>
+                    <span>• ${escapeHtml(REMINDER_SCHEDULE_LABELS[r.scheduleType] || r.scheduleType)}</span>
+                    <span>• ${escapeHtml(formatReminderTimeAr(effectiveIso, r.timeZoneId))}</span>
+                    <span dir="ltr">(${escapeHtml(r.timeZoneId || 'UTC')})</span>
+                  </div>
+                  ${r.notes ? `<p class="reminder-item-notes">${escapeHtml(r.notes)}</p>` : ''}
+                </div>
+                <div class="reminder-item-actions">
+                  ${r.enabled ? `<button type="button" class="btn btn-primary btn-sm" data-action="complete-reminder" data-reminder-id="${escapeHtml(r.id)}">تم</button>` : ''}
+                  ${r.enabled ? `<button type="button" class="btn btn-secondary btn-sm" data-action="snooze-reminder" data-reminder-id="${escapeHtml(r.id)}" data-minutes="15">تأجيل</button>` : ''}
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="toggle-reminder-enabled" data-reminder-id="${escapeHtml(r.id)}" data-enabled="${r.enabled ? 'false' : 'true'}">${r.enabled ? 'تعطيل' : 'تفعيل'}</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="edit-reminder" data-reminder-id="${escapeHtml(r.id)}">تعديل</button>
+                  <button type="button" class="btn btn-outline-danger btn-sm" data-action="delete-reminder" data-reminder-id="${escapeHtml(r.id)}">حذف</button>
+                </div>
+              </li>`;
+            })
+            .join('')}
+        </ul>`;
+
+  const recentSymptoms = followUp?.recentSymptoms || [];
+  const prevComp = followUp?.previousComparison || null;
+  const deltaChips = [];
+  if (prevComp?.surfaceTemperatureC?.delta != null) {
+    const d = Number(prevComp.surfaceTemperatureC.delta);
+    deltaChips.push(`<span>حرارة السطح: <strong dir="ltr">${d >= 0 ? '+' : ''}${d.toFixed(1)} °C</strong></span>`);
+  }
+  if (prevComp?.heartRateBpm?.delta != null) {
+    const d = Number(prevComp.heartRateBpm.delta);
+    deltaChips.push(`<span>النبض: <strong dir="ltr">${d >= 0 ? '+' : ''}${Math.round(d)} bpm</strong></span>`);
+  }
+  if (prevComp?.spo2Percent?.delta != null) {
+    const d = Number(prevComp.spo2Percent.delta);
+    deltaChips.push(`<span>الأكسجين: <strong dir="ltr">${d >= 0 ? '+' : ''}${Math.round(d)}%</strong></span>`);
+  }
+
+  const followUpBodyHtml =
+    recentSymptoms.length === 0 && deltaChips.length === 0
+      ? `<p class="product-home-latest-empty">لا توجد متابعات صحية مسجلة بعد. عند حفظ ملخص محادثة يحتوي على أعراض أو إتمام فحصين مؤكدين ستظهر المتابعة هنا دون أي بيانات مختلقة.</p>`
+      : `${
+          recentSymptoms.length > 0
+            ? `<ul class="followup-symptom-list">
+                ${recentSymptoms
+                  .slice(0, 4)
+                  .map(
+                    (s) => `<li class="followup-symptom-item">
+                      <div class="followup-symptom-copy">
+                        <div class="followup-symptom-head">
+                          <strong>${escapeHtml(s.symptomLabelAr)}</strong>
+                          <span class="pill ${s.latestStatus === 'improved' ? 'pill-ok' : s.latestStatus === 'worsened' ? 'pill-danger' : 'pill-info'}">${escapeHtml(FOLLOWUP_STATUS_LABELS[s.latestStatus] || s.latestStatus)}</span>
+                        </div>
+                        <small>${escapeHtml(s.followUpPromptAr)}</small>
+                        <small class="muted-text">تاريخ التسجيل: ${escapeHtml(formatReminderTimeAr(s.latestCheckInAtUtc || s.reportedAtUtc, defaultTimeZoneId))}</small>
+                      </div>
+                      <div class="followup-checkin-actions">
+                        <button type="button" class="btn btn-secondary btn-sm" data-action="followup-checkin" data-symptom-key="${escapeHtml(s.symptomKey)}" data-symptom-label="${escapeHtml(s.symptomLabelAr)}" data-summary-id="${escapeHtml(s.sourceSummaryId)}" data-status="improved">تحسّن</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-action="followup-checkin" data-symptom-key="${escapeHtml(s.symptomKey)}" data-symptom-label="${escapeHtml(s.symptomLabelAr)}" data-summary-id="${escapeHtml(s.sourceSummaryId)}" data-status="persisted">مستمر</button>
+                        <button type="button" class="btn btn-secondary btn-sm" data-action="followup-checkin" data-symptom-key="${escapeHtml(s.symptomKey)}" data-symptom-label="${escapeHtml(s.symptomLabelAr)}" data-summary-id="${escapeHtml(s.sourceSummaryId)}" data-status="changed">تغيّر</button>
+                      </div>
+                    </li>`,
+                  )
+                  .join('')}
+              </ul>`
+            : ''
+        }
+        ${
+          deltaChips.length > 0
+            ? `<div class="followup-delta-box">
+                <strong>تغيّر القياسات المؤكدة مقارنةً بآخر فحص سابق مماثل:</strong>
+                <div class="followup-delta-chips">${deltaChips.join('')}</div>
+                <small class="muted-text">قراءات تجريبية للمتابعة الأولية فقط ولا تُعد دليلًا سريريًا أو تشخيصًا طبيًا.</small>
+              </div>`
+            : ''
+        }`;
+
   return `<section class="product-home" aria-label="الخدمات الرئيسية في ${PRODUCT_IDENTITY.publicNameAr}">
     <div class="product-home-hero">
       <div class="product-home-hero-copy">
         <span class="product-home-slogan">${PRODUCT_IDENTITY.publicNameAr} • ${PRODUCT_IDENTITY.sloganAr}</span>
         <h2>${greetingName} — كيف يمكنني رعايتك اليوم؟</h2>
-        <p class="product-home-lead">تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو اختر الفحص المناسب فورًا.</p>
+        <p class="product-home-lead">تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو تابع فحوصاتك وتذكيراتك الشخصية بهدوء ووضوح.</p>
         <div class="product-home-stats" aria-label="ملخص الحالة الحالية">
           <span class="product-home-stat"><i class="product-home-stat-dot ${deviceOnline ? 'online' : ''}"></i>${deviceStatusLabel}</span>
           <span class="product-home-stat">${activeExam ? 'توجد جلسة فحص نشطة' : deviceOnline ? 'جاهز لبدء فحص جديد' : 'الفحص متوقف حتى اتصال الجهاز'}</span>
+          <span class="product-home-stat">التذكيرات النشطة: ${activeReminders.length}${dueReminders.length > 0 ? ` (${dueReminders.length} مستحق)` : ''}</span>
           <span class="product-home-stat">الملخصات: ${Number(summariesCount) || 0}</span>
         </div>
         <div class="product-home-cta-row">
           <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">التحدث مع ${PRODUCT_IDENTITY.publicNameAr}</button>
           <button type="button" class="btn btn-secondary ${!deviceOnline && !activeExam ? 'is-device-offline' : ''}" data-action="start-scoped-exam" data-exam-scope="full">${activeExam ? 'متابعة الفحص النشط' : 'بدء فحص شامل'}</button>
+          <button type="button" class="btn btn-secondary" data-action="mobile-tab" data-tab="history">السجل والتقارير</button>
         </div>
       </div>
       <span class="product-home-mark" aria-hidden="true">${icon('voice')}</span>
@@ -192,6 +509,31 @@ export function productHome({
         }
       </div>
       ${latestBodyHtml}
+    </div>
+
+    ${dueBannerHtml}
+
+    <div class="product-home-personal-grid">
+      <section id="home-reminders-section" class="product-home-card" aria-label="التذكيرات الشخصية">
+        <div class="product-home-latest-head">
+          <h3>التذكيرات الشخصية</h3>
+          <button type="button" class="btn btn-primary btn-sm" id="open-reminder-form-btn" data-action="open-reminder-form">+ تذكير جديد</button>
+        </div>
+        ${reminderMessage ? `<div class="alert alert-info" role="status">${escapeHtml(reminderMessage)}</div>` : ''}
+        ${!reminderFormOpen && reminderError ? `<div class="alert alert-danger" role="alert">${escapeHtml(reminderError)}</div>` : ''}
+        ${reminderFormOpen ? renderReminderFormHtml({ editingReminder, defaultTimeZoneId, reminderBusy, reminderError }) : ''}
+        ${remindersListHtml}
+      </section>
+
+      <section id="home-followup-section" class="product-home-card" aria-label="المتابعة الصحية الشخصية">
+        <div class="product-home-latest-head">
+          <h3>المتابعة الصحية الشخصية</h3>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="history">السجل والتقارير</button>
+        </div>
+        ${followUpMessage ? `<div class="alert alert-info" role="status">${escapeHtml(followUpMessage)}</div>` : ''}
+        ${followUpError ? `<div class="alert alert-danger" role="alert">${escapeHtml(followUpError)}</div>` : ''}
+        ${followUpBodyHtml}
+      </section>
     </div>
 
     <div class="product-home-footer">

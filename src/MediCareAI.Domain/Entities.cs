@@ -139,7 +139,12 @@ public sealed record UserPreferencesRecord(
     bool AutoSaveVoiceSummaries,
     bool ExternalAiConsentDefault,
     bool VoicePrivacyPromptCompleted,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    bool ProactiveRemindersEnabled = false,
+    bool BrowserNotificationsEnabled = false,
+    bool SensitiveNotificationPreview = false,
+    bool ShareRemindersWithAiConsent = false,
+    string? PreferredTimeZoneId = null);
 
 public sealed record VoiceConversationSummary(
     Guid Id,

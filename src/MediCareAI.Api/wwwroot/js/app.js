@@ -5,6 +5,7 @@ import {
   productHome,
   productLoginEmblem,
   productNav,
+  renderReminderPreferencesSection,
   robotStage,
   sensorIcon,
 } from './productExperience.js';
@@ -64,6 +65,12 @@ import {
 } from './voiceCommands.js';
 import { createVoiceSocketClient } from './voiceSocket.js';
 import { createMicSuspensionController, MIC_SUSPEND_REASONS } from './micSuspension.js';
+import {
+  buildSafeBrowserNotificationPayload,
+  canAnnounceProactiveReminders,
+  formatDueRemindersAnnouncementAr,
+  parseReminderVoiceCommand,
+} from './reminderVoiceCommands.js';
 
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_MESSAGE_LENGTH = 1000;
@@ -241,9 +248,26 @@ export function mountApp(root, deps = {}) {
 
     discussExamSessionId: null,
     discussExamLabel: null,
+
+    reminders: [],
+    remindersDueCount: 0,
+    remindersUpcomingCount: 0,
+    reminderFormOpen: false,
+    editingReminderId: null,
+    reminderBusy: false,
+    reminderError: null,
+    reminderMessage: null,
+    followUp: null,
+    followUpError: null,
+    followUpMessage: null,
+    notificationError: null,
+    pendingVoiceReminderAction: null,
   };
 
   let authEpoch = 0;
+  let remindersLoadSeq = 0;
+  let proactiveClaimInFlight = false;
+  const shownNotificationKeys = new Set();
   let deviceLoadSeq = 0;
   let sessionLoadSeq = 0;
   let latestConfirmedLoadSeq = 0;
@@ -1507,7 +1531,8 @@ export function mountApp(root, deps = {}) {
     const finishedSpeak = activeExamSpeak && activeExamSpeak.token === speakCycleSeq ? activeExamSpeak : null;
     activeExamSpeak = null;
 
-    if (state.voiceExamStep === 'greeting') state.voiceExamStep = null;
+    const wasGreeting = state.voiceExamStep === 'greeting';
+    if (wasGreeting) state.voiceExamStep = null;
 
     if (productExperience && finishedSpeak && !state.voiceEmergencyActive) {
       if (finishedSpeak.role === 'exam_intro') {
@@ -1566,6 +1591,9 @@ export function mountApp(root, deps = {}) {
     coordinator.setState(nextSt);
     state.voiceAssistantStatus = nextSt;
     render();
+    if (wasGreeting && productExperience && !state.voiceEmergencyActive && !activeSession() && !micSuspension.isExamSuspended()) {
+      void maybeAnnounceProactiveReminders(opEpoch);
+    }
     if (resumeAfter && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped && !micSuspension.isSuspended()) {
       scheduleVoiceAutoResume(opEpoch, modeSeq);
     }
@@ -1962,6 +1990,7 @@ export function mountApp(root, deps = {}) {
       clearExamOffer();
       voiceConfirm.clear();
       state.voicePendingConfirmation = null;
+      state.pendingVoiceReminderAction = null;
       state.voiceEmergencyActive = true;
       state.examVoiceCyclePhase = null;
       clearExamSpeakWatchdog();
@@ -1995,6 +2024,38 @@ export function mountApp(root, deps = {}) {
       return;
     }
     state.voicePendingConfirmation = voiceConfirm.getPending(nowMs);
+
+    // 1b. P25: Check pending voice reminder confirmation (ONLY when not preempted by emergency).
+    if (!isUrgentTranscript && state.pendingVoiceReminderAction) {
+      if (nowMs > state.pendingVoiceReminderAction.expiresAtMs) {
+        state.pendingVoiceReminderAction = null;
+      } else if (cmd?.type === 'confirm_yes') {
+        const pendingRem = state.pendingVoiceReminderAction;
+        state.pendingVoiceReminderAction = null;
+        await executeConfirmedVoiceReminderAction(pendingRem, opEpoch);
+        return;
+      } else if (cmd?.type === 'confirm_no') {
+        state.pendingVoiceReminderAction = null;
+        speakVoiceAssistant('حسنًا، تم إلغاء إجراء التذكير ولم يتم حفظ أي تغيير.', {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+        render();
+        return;
+      }
+    }
+
+    // 1c. P25: Deterministic voice reminder intents (create, review, complete, snooze, dismiss, cancel).
+    // Never runs when emergency symptoms are present; LLM never mutates reminders independently.
+    const remCmd = isUrgentTranscript
+      ? null
+      : parseReminderVoiceCommand(trimmed, { nowMs, timeZoneId: detectBrowserTimeZoneId() });
+    if (remCmd) {
+      clearExamOffer();
+      await handleVoiceReminderCommand(remCmd, nowMs, opEpoch);
+      return;
+    }
 
     // 2. Direct voice controls & contextual/explicit exam lifecycle intents
     if (cmd?.type === 'stop_speaking') {
@@ -2983,7 +3044,425 @@ export function mountApp(root, deps = {}) {
           maybeTriggerExamGuidance();
         }
       },
+      onReminderChanged: () => {
+        if (destroyed || hubEpoch !== authEpoch) return;
+        void loadRemindersAndFollowUp(hubEpoch);
+      },
+      onReminderDue: (reminder) => {
+        if (destroyed || hubEpoch !== authEpoch) return;
+        void loadRemindersAndFollowUp(hubEpoch);
+        maybeShowBrowserNotification(reminder);
+        if (productExperience && state.mobileTab === 'voice') {
+          void maybeAnnounceProactiveReminders(hubEpoch, [reminder.id]);
+        }
+      },
     });
+  }
+
+  function detectBrowserTimeZoneId() {
+    try {
+      const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      return tz && typeof tz === 'string' ? tz : 'UTC';
+    } catch {
+      return 'UTC';
+    }
+  }
+
+  function getNotificationCapabilities() {
+    const supported = typeof window !== 'undefined' && typeof window.Notification === 'function';
+    const permission = supported ? window.Notification.permission : 'unsupported';
+    return { supported, permission };
+  }
+
+  function maybeShowBrowserNotification(reminder) {
+    if (!reminder || !state.userPreferences?.browserNotificationsEnabled) return;
+    const { supported, permission } = getNotificationCapabilities();
+    if (!supported || permission !== 'granted') return;
+    const dedupKey = `${reminder.id}:${reminder.snoozedUntilUtc || reminder.nextDueAtUtc}`;
+    if (shownNotificationKeys.has(dedupKey)) return;
+    shownNotificationKeys.add(dedupKey);
+    const payload = buildSafeBrowserNotificationPayload(reminder, {
+      sensitivePreview: Boolean(state.userPreferences?.sensitiveNotificationPreview),
+    });
+    try {
+      new window.Notification(payload.title, { body: payload.body, tag: `yaraani-rem-${reminder.id}` });
+    } catch {
+      // Browser may block Notification constructor in restricted contexts; in-app due banner remains active.
+    }
+  }
+
+  async function requestBrowserNotificationPermission() {
+    state.notificationError = null;
+    const { supported } = getNotificationCapabilities();
+    if (!supported) {
+      state.notificationError = 'هذا المتصفح لا يدعم إشعارات النظام؛ ستستمر التذكيرات بالظهور داخل التطبيق.';
+      render();
+      return;
+    }
+    try {
+      const perm = await window.Notification.requestPermission();
+      if (destroyed) return;
+      if (perm === 'granted') {
+        await saveUserPreferencesPatch({ browserNotificationsEnabled: true });
+      } else {
+        state.notificationError = 'تم رفض إذن إشعارات المتصفح. ستستمر التذكيرات بالعمل داخل التطبيق بشكل طبيعي.';
+        await saveUserPreferencesPatch({ browserNotificationsEnabled: false });
+      }
+    } catch {
+      state.notificationError = 'تعذر طلب إذن إشعارات المتصفح؛ ستستمر التذكيرات داخل التطبيق.';
+      render();
+    }
+  }
+
+  async function loadRemindersAndFollowUp(opEpoch = authEpoch) {
+    if (!state.auth || destroyed || opEpoch !== authEpoch || typeof api.listReminders !== 'function') return;
+    const seq = ++remindersLoadSeq;
+    try {
+      const [remRes, fuRes] = await Promise.all([
+        api.listReminders({ status: 'all', includeCompleted: true }),
+        typeof api.getPersonalFollowUp === 'function'
+          ? api.getPersonalFollowUp(state.selectedDeviceId).catch(() => null)
+          : Promise.resolve(null),
+      ]);
+      if (destroyed || opEpoch !== authEpoch || seq !== remindersLoadSeq) return;
+      if (remRes) {
+        syncServerClock(remRes.serverTimeUtc);
+        state.reminders = Array.isArray(remRes.items) ? remRes.items : [];
+        state.remindersDueCount = Number(remRes.dueCount) || 0;
+        state.remindersUpcomingCount = Number(remRes.upcomingCount) || 0;
+      }
+      if (fuRes) {
+        state.followUp = fuRes;
+      }
+      render();
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch || seq !== remindersLoadSeq) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+    }
+  }
+
+  async function maybeAnnounceProactiveReminders(opEpoch = authEpoch, reminderIds = null) {
+    if (destroyed || opEpoch !== authEpoch || proactiveClaimInFlight) return;
+    if (typeof api.claimDueReminders !== 'function') return;
+
+    const allowed = canAnnounceProactiveReminders({
+      proactiveEnabled: Boolean(state.userPreferences?.proactiveRemindersEnabled),
+      voiceActive: Boolean(state.voiceAssistantActive),
+      voiceMuted: Boolean(state.voiceAssistantMuted),
+      emergencyActive: Boolean(state.voiceEmergencyActive),
+      activeExam: Boolean(activeSession()),
+      micExamSuspended: micSuspension.isExamSuspended(),
+      voiceThinking: state.voiceAssistantStatus === 'thinking',
+      voiceSpeaking: state.voiceAssistantStatus === 'speaking',
+      hasActiveRequest: Boolean(state.sendingSessionId || examStartInFlight),
+    });
+    if (!allowed) return;
+
+    proactiveClaimInFlight = true;
+    try {
+      const res = await api.claimDueReminders(reminderIds);
+      if (destroyed || opEpoch !== authEpoch) return;
+      const claimed = Array.isArray(res?.claimed) ? res.claimed : [];
+      if (claimed.length === 0) return;
+
+      // Re-verify priority right before speaking in case an exam or emergency started while awaiting claim!
+      const stillAllowed = canAnnounceProactiveReminders({
+        proactiveEnabled: Boolean(state.userPreferences?.proactiveRemindersEnabled),
+        voiceActive: Boolean(state.voiceAssistantActive),
+        voiceMuted: Boolean(state.voiceAssistantMuted),
+        emergencyActive: Boolean(state.voiceEmergencyActive),
+        activeExam: Boolean(activeSession()),
+        micExamSuspended: micSuspension.isExamSuspended(),
+        voiceThinking: state.voiceAssistantStatus === 'thinking',
+        voiceSpeaking: state.voiceAssistantStatus === 'speaking',
+        hasActiveRequest: Boolean(state.sendingSessionId || examStartInFlight),
+      });
+      if (!stillAllowed) return;
+
+      const text = formatDueRemindersAnnouncementAr(claimed);
+      if (text) {
+        speakVoiceAssistant(text, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.REMINDER,
+        });
+      }
+      void loadRemindersAndFollowUp(opEpoch);
+    } catch {
+      // Never block or break conversation on proactive reminder lookup error.
+    } finally {
+      proactiveClaimInFlight = false;
+    }
+  }
+
+  async function handleVoiceReminderCommand(remCmd, nowMs, opEpoch) {
+    if (remCmd.type === 'clarify_reminder') {
+      speakVoiceAssistant(remCmd.promptAr, {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+      return;
+    }
+
+    if (remCmd.type === 'list_reminders') {
+      try {
+        const res = await api.listReminders({ status: 'all', includeCompleted: false });
+        if (destroyed || opEpoch !== authEpoch) return;
+        const items = (res?.items || []).filter((r) => r.enabled);
+        if (items.length === 0) {
+          speakVoiceAssistant('لا توجد لديك تذكيرات نشطة حاليًا. يمكنك إنشاء تذكير بقول: ذكرني بقياس الحرارة بعد ساعة.', {
+            resumeAfter: true,
+            allowCloud: productExperience,
+            priority: SPEECH_PRIORITY.COMMAND,
+          });
+          return;
+        }
+        const due = items.filter((r) => r.status === 'due');
+        const names = items.slice(0, 3).map((r) => r.title).join('، و');
+        const msg = due.length > 0
+          ? `لديك ${due.length} تذكير مستحق الآن، وأهم تذكيراتك النشطة: ${names}.`
+          : `لديك ${items.length} تذكيرات مجدولة، منها: ${names}.`;
+        speakVoiceAssistant(msg, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      } catch {
+        speakVoiceAssistant('تعذر قراءة قائمة التذكيرات حاليًا.', {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      }
+      return;
+    }
+
+    if (remCmd.type === 'create_reminder') {
+      state.pendingVoiceReminderAction = {
+        type: 'create_reminder',
+        payload: {
+          ...remCmd.payload,
+          idempotencyKey: `voice:${Math.floor(nowMs / 10000)}:${remCmd.payload.title.slice(0, 40)}`,
+        },
+        expiresAtMs: nowMs + 25_000,
+      };
+      speakVoiceAssistant(remCmd.confirmationPromptAr, {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+      render();
+      return;
+    }
+
+    // Complete, snooze, dismiss, or cancel target the most urgent due (or next active) reminder
+    const targetReminder =
+      state.reminders.find((r) => r.enabled && r.status === 'due') ||
+      state.reminders.find((r) => r.enabled && r.status !== 'completed' && r.status !== 'dismissed');
+    if (!targetReminder) {
+      speakVoiceAssistant('لا يوجد تذكير نشط لتنفيذ هذا الإجراء عليه حاليًا.', {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+      return;
+    }
+
+    if (remCmd.type === 'cancel_reminder') {
+      state.pendingVoiceReminderAction = {
+        type: 'cancel_reminder',
+        reminderId: targetReminder.id,
+        title: targetReminder.title,
+        expiresAtMs: nowMs + 25_000,
+      };
+      speakVoiceAssistant(`هل أؤكد حذف تذكير «${targetReminder.title}»؟ قل نعم للتأكيد أو لا للإلغاء.`, {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+      render();
+      return;
+    }
+
+    await executeConfirmedVoiceReminderAction(
+      {
+        type: remCmd.type,
+        reminderId: targetReminder.id,
+        title: targetReminder.title,
+        minutes: remCmd.minutes ?? 15,
+      },
+      opEpoch,
+    );
+  }
+
+  async function executeConfirmedVoiceReminderAction(action, opEpoch) {
+    try {
+      if (action.type === 'create_reminder') {
+        const created = await api.createReminder(action.payload);
+        if (destroyed || opEpoch !== authEpoch) return;
+        await loadRemindersAndFollowUp(opEpoch);
+        speakVoiceAssistant(`تم حفظ تذكير «${created.title}» بنجاح.`, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      } else if (action.type === 'complete_reminder') {
+        await api.completeReminder(action.reminderId);
+        if (destroyed || opEpoch !== authEpoch) return;
+        await loadRemindersAndFollowUp(opEpoch);
+        speakVoiceAssistant(`تم تسجيل إكمال تذكير «${action.title}».`, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      } else if (action.type === 'snooze_reminder') {
+        const mins = action.minutes ?? 15;
+        await api.snoozeReminder(action.reminderId, mins);
+        if (destroyed || opEpoch !== authEpoch) return;
+        await loadRemindersAndFollowUp(opEpoch);
+        speakVoiceAssistant(`تم تأجيل تذكير «${action.title}» لمدة ${mins} دقيقة.`, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      } else if (action.type === 'dismiss_reminder') {
+        await api.dismissReminder(action.reminderId);
+        if (destroyed || opEpoch !== authEpoch) return;
+        await loadRemindersAndFollowUp(opEpoch);
+        speakVoiceAssistant(`تم تجاهل تذكير «${action.title}».`, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      } else if (action.type === 'cancel_reminder') {
+        await api.deleteReminder(action.reminderId);
+        if (destroyed || opEpoch !== authEpoch) return;
+        await loadRemindersAndFollowUp(opEpoch);
+        speakVoiceAssistant(`تم حذف تذكير «${action.title}».`, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      }
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      speakVoiceAssistant('تعذر تنفيذ إجراء التذكير حاليًا. يمكنك تعديله من الصفحة الرئيسية.', {
+        resumeAfter: true,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+    }
+  }
+
+  async function handleSaveReminderForm(form) {
+    const opEpoch = authEpoch;
+    state.reminderBusy = true;
+    state.reminderError = null;
+    state.reminderMessage = null;
+    render();
+    try {
+      const fd = new FormData(form);
+      const title = String(fd.get('title') || '').trim();
+      const category = String(fd.get('category') || 'custom');
+      const scheduleType = String(fd.get('scheduleType') || 'once');
+      const localDate = String(fd.get('localDate') || '').trim() || null;
+      const localTime = String(fd.get('localTime') || '').trim() || null;
+      const timeZoneId = String(fd.get('timeZoneId') || detectBrowserTimeZoneId()).trim() || 'UTC';
+      const notes = String(fd.get('notes') || '').trim() || null;
+      const intervalRaw = Number.parseInt(String(fd.get('intervalMinutes') || ''), 10);
+      const daysOfWeek = fd.getAll('daysOfWeek').map((v) => Number.parseInt(String(v), 10)).filter((n) => !Number.isNaN(n));
+
+      const payload = {
+        title,
+        notes,
+        category,
+        scheduleType,
+        timeZoneId,
+        localDate: scheduleType === 'once' ? localDate : null,
+        localTime: scheduleType !== 'custom' ? localTime : null,
+        daysOfWeek: scheduleType === 'weekly' ? daysOfWeek : [],
+        intervalMinutes: scheduleType === 'custom' && Number.isFinite(intervalRaw) ? intervalRaw : null,
+      };
+
+      const editId = form.dataset.editId;
+      if (editId) {
+        await api.updateReminder(editId, payload);
+        state.reminderMessage = 'تم تحديث التذكير بنجاح.';
+      } else {
+        await api.createReminder(payload);
+        state.reminderMessage = 'تم حفظ التذكير الشخصي بنجاح.';
+      }
+      if (destroyed || opEpoch !== authEpoch) return;
+      state.reminderFormOpen = false;
+      state.editingReminderId = null;
+      await loadRemindersAndFollowUp(opEpoch);
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.reminderError = err instanceof Error ? err.message : 'تعذر حفظ التذكير. يرجى التحقق من الحقول.';
+    } finally {
+      if (!destroyed && opEpoch === authEpoch) {
+        state.reminderBusy = false;
+        render();
+      }
+    }
+  }
+
+  async function handleReminderQuickAction(action, id, extra = {}) {
+    const opEpoch = authEpoch;
+    state.reminderError = null;
+    state.reminderMessage = null;
+    try {
+      if (action === 'complete-reminder') {
+        await api.completeReminder(id);
+        state.reminderMessage = 'تم تسجيل إكمال التذكير.';
+      } else if (action === 'snooze-reminder') {
+        const mins = Number(extra.minutes) || 15;
+        await api.snoozeReminder(id, mins);
+        state.reminderMessage = `تم تأجيل التذكير لمدة ${mins} دقيقة.`;
+      } else if (action === 'dismiss-reminder') {
+        await api.dismissReminder(id);
+        state.reminderMessage = 'تم تجاهل التذكير.';
+      } else if (action === 'toggle-reminder-enabled') {
+        const enabled = extra.enabled === 'true';
+        await api.setReminderEnabled(id, enabled);
+        state.reminderMessage = enabled ? 'تم تفعيل التذكير.' : 'تم تعطيل التذكير.';
+      } else if (action === 'delete-reminder') {
+        await api.deleteReminder(id);
+        state.reminderMessage = 'تم حذف التذكير.';
+      }
+      if (destroyed || opEpoch !== authEpoch) return;
+      await loadRemindersAndFollowUp(opEpoch);
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.reminderError = err instanceof Error ? err.message : 'تعذر تنفيذ الإجراء على التذكير.';
+      render();
+    }
+  }
+
+  async function handleFollowUpCheckIn(dataset) {
+    const opEpoch = authEpoch;
+    state.followUpError = null;
+    state.followUpMessage = null;
+    try {
+      await api.recordSymptomCheckIn({
+        symptomKey: dataset.symptomKey || null,
+        symptomLabelAr: dataset.symptomLabel || '',
+        status: dataset.status || 'persisted',
+        sourceSummaryId: dataset.summaryId || null,
+      });
+      if (destroyed || opEpoch !== authEpoch) return;
+      state.followUpMessage = 'تم تسجيل تحديث متابعة العرض بنجاح.';
+      await loadRemindersAndFollowUp(opEpoch);
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.followUpError = err instanceof Error ? err.message : 'تعذر تسجيل تحديث المتابعة.';
+      render();
+    }
   }
 
   async function loadUserPreferencesAndSummaries(opEpoch = authEpoch) {
@@ -2997,6 +3476,11 @@ export function mountApp(root, deps = {}) {
             autoSaveVoiceSummaries: Boolean(prefs.autoSaveVoiceSummaries),
             externalAiConsentDefault: Boolean(prefs.externalAiConsentDefault),
             voicePrivacyPromptCompleted: Boolean(prefs.voicePrivacyPromptCompleted),
+            proactiveRemindersEnabled: Boolean(prefs.proactiveRemindersEnabled),
+            browserNotificationsEnabled: Boolean(prefs.browserNotificationsEnabled),
+            sensitiveNotificationPreview: Boolean(prefs.sensitiveNotificationPreview),
+            shareRemindersWithAiConsent: Boolean(prefs.shareRemindersWithAiConsent),
+            preferredTimeZoneId: prefs.preferredTimeZoneId ?? null,
           };
           state.preferencesLoaded = true;
           if (prefs.externalAiConsentDefault) {
@@ -3027,6 +3511,11 @@ export function mountApp(root, deps = {}) {
           autoSaveVoiceSummaries: Boolean(saved.autoSaveVoiceSummaries),
           externalAiConsentDefault: Boolean(saved.externalAiConsentDefault),
           voicePrivacyPromptCompleted: Boolean(saved.voicePrivacyPromptCompleted),
+          proactiveRemindersEnabled: Boolean(saved.proactiveRemindersEnabled),
+          browserNotificationsEnabled: Boolean(saved.browserNotificationsEnabled),
+          sensitiveNotificationPreview: Boolean(saved.sensitiveNotificationPreview),
+          shareRemindersWithAiConsent: Boolean(saved.shareRemindersWithAiConsent),
+          preferredTimeZoneId: saved.preferredTimeZoneId ?? null,
         };
       }
     } catch (err) {
@@ -3186,7 +3675,26 @@ export function mountApp(root, deps = {}) {
       autoSaveVoiceSummaries: false,
       externalAiConsentDefault: false,
       voicePrivacyPromptCompleted: false,
+      proactiveRemindersEnabled: false,
+      browserNotificationsEnabled: false,
+      sensitiveNotificationPreview: false,
+      shareRemindersWithAiConsent: false,
+      preferredTimeZoneId: null,
     };
+    state.reminders = [];
+    state.remindersDueCount = 0;
+    state.remindersUpcomingCount = 0;
+    state.reminderFormOpen = false;
+    state.editingReminderId = null;
+    state.reminderBusy = false;
+    state.reminderError = null;
+    state.reminderMessage = null;
+    state.followUp = null;
+    state.followUpError = null;
+    state.followUpMessage = null;
+    state.notificationError = null;
+    state.pendingVoiceReminderAction = null;
+    shownNotificationKeys.clear();
     state.preferencesLoaded = false;
     state.historySection = 'exams';
     state.conversationSummaries = [];
@@ -3317,6 +3825,7 @@ export function mountApp(root, deps = {}) {
         loadUserPreferencesAndSummaries(opEpoch),
         productExperience ? loadHealthProfile(opEpoch) : Promise.resolve(),
         productExperience ? loadPersonalExams(opEpoch, 1) : Promise.resolve(),
+        productExperience ? loadRemindersAndFollowUp(opEpoch) : Promise.resolve(),
       ]);
       if (destroyed || opEpoch !== authEpoch) return;
       startRealtimeIfNeeded();
@@ -6098,6 +6607,10 @@ export function mountApp(root, deps = {}) {
                 <div id="slot-health-profile"></div>
               </div>
               <div class="product-settings-section">
+                <h3>التذكيرات والإشعارات والخصوصية</h3>
+                <div id="slot-reminder-preferences"></div>
+              </div>
+              <div class="product-settings-section">
                 <h3>الخصوصية والملخصات</h3>
                 <div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}</div>
                 <p class="muted-text">لا تُحفظ التسجيلات الصوتية أو النصوص الحرفية الكاملة أبدًا؛ تُحفظ ملخصات منظمة فقط عند تفعيل الخيار أعلاه.</p>
@@ -6181,18 +6694,46 @@ export function mountApp(root, deps = {}) {
                 dateLabel: formatUtcTimestamp(state.latestConfirmedExam.endedAtUtc),
               }
             : null;
+        const activeInReminderForm =
+          typeof document !== 'undefined' &&
+          Boolean(document.activeElement?.closest?.('#reminder-form'));
+        if (!activeInReminderForm) {
+          const editingRem = state.editingReminderId
+            ? state.reminders.find((r) => r.id === state.editingReminderId) ?? null
+            : null;
+          setHtmlIfChanged(
+            root.querySelector('#panel-slot-home'),
+            productHome({
+              username: state.healthProfile?.preferredName || state.auth?.username || '',
+              hasActiveDevice,
+              deviceOnline,
+              activeExam: Boolean(activeSession()),
+              summariesCount: state.conversationSummaries.length,
+              latestConfirmed: authoritativeLatest,
+              latestConfirmedStatus: state.latestConfirmedExamStatus,
+              latestConfirmedError: state.latestConfirmedExamError,
+              examNotice: deviceOnline ? null : state.homeExamNotice,
+              reminders: state.reminders,
+              reminderFormOpen: state.reminderFormOpen,
+              editingReminder: editingRem,
+              reminderBusy: state.reminderBusy,
+              reminderError: state.reminderError,
+              reminderMessage: state.reminderMessage,
+              defaultTimeZoneId: state.userPreferences?.preferredTimeZoneId || detectBrowserTimeZoneId(),
+              followUp: state.followUp,
+              followUpError: state.followUpError,
+              followUpMessage: state.followUpMessage,
+            }),
+          );
+        }
+        const notifCaps = getNotificationCapabilities();
         setHtmlIfChanged(
-          root.querySelector('#panel-slot-home'),
-          productHome({
-            username: state.healthProfile?.preferredName || state.auth?.username || '',
-            hasActiveDevice,
-            deviceOnline,
-            activeExam: Boolean(activeSession()),
-            summariesCount: state.conversationSummaries.length,
-            latestConfirmed: authoritativeLatest,
-            latestConfirmedStatus: state.latestConfirmedExamStatus,
-            latestConfirmedError: state.latestConfirmedExamError,
-            examNotice: deviceOnline ? null : state.homeExamNotice,
+          root.querySelector('#slot-reminder-preferences'),
+          renderReminderPreferencesSection({
+            preferences: state.userPreferences,
+            notificationPermission: notifCaps.permission,
+            notificationSupported: notifCaps.supported,
+            notificationError: state.notificationError,
           }),
         );
         const capSettingsInput = root.querySelector('#settings-captions-toggle');
@@ -6359,6 +6900,43 @@ export function mountApp(root, deps = {}) {
         break;
       case 'delete-health-profile':
         void handleDeleteHealthProfile();
+        break;
+      case 'open-reminder-form':
+        state.reminderFormOpen = true;
+        state.editingReminderId = null;
+        state.reminderError = null;
+        state.reminderMessage = null;
+        render();
+        break;
+      case 'close-reminder-form':
+        state.reminderFormOpen = false;
+        state.editingReminderId = null;
+        state.reminderError = null;
+        render();
+        break;
+      case 'edit-reminder':
+        if (target.dataset.reminderId) {
+          state.reminderFormOpen = true;
+          state.editingReminderId = target.dataset.reminderId;
+          state.reminderError = null;
+          state.reminderMessage = null;
+          render();
+        }
+        break;
+      case 'complete-reminder':
+      case 'snooze-reminder':
+      case 'dismiss-reminder':
+      case 'toggle-reminder-enabled':
+      case 'delete-reminder':
+        if (target.dataset.reminderId) {
+          void handleReminderQuickAction(action, target.dataset.reminderId, target.dataset);
+        }
+        break;
+      case 'followup-checkin':
+        void handleFollowUpCheckIn(target.dataset);
+        break;
+      case 'request-notification-permission':
+        void requestBrowserNotificationPermission();
         break;
       case 'open-health-report':
         if (target.dataset.sessionId) {
@@ -6675,6 +7253,9 @@ export function mountApp(root, deps = {}) {
     } else if (form.id === 'health-profile-form') {
       event.preventDefault();
       void handleSaveHealthProfile(form);
+    } else if (form.id === 'reminder-form') {
+      event.preventDefault();
+      void handleSaveReminderForm(form);
     }
   }
 
@@ -6759,6 +7340,24 @@ export function mountApp(root, deps = {}) {
       if (state.reportExamId) void openHealthReport(state.reportExamId);
     } else if (event.target.id === 'auto-save-summaries-toggle') {
       void saveUserPreferencesPatch({ autoSaveVoiceSummaries: Boolean(event.target.checked) });
+    } else if (event.target.id === 'pref-proactive-reminders') {
+      void saveUserPreferencesPatch({ proactiveRemindersEnabled: Boolean(event.target.checked) });
+    } else if (event.target.id === 'pref-browser-notifications') {
+      const want = Boolean(event.target.checked);
+      if (want) {
+        const { supported, permission } = getNotificationCapabilities();
+        if (supported && permission !== 'granted') {
+          void requestBrowserNotificationPermission();
+        } else {
+          void saveUserPreferencesPatch({ browserNotificationsEnabled: true });
+        }
+      } else {
+        void saveUserPreferencesPatch({ browserNotificationsEnabled: false });
+      }
+    } else if (event.target.id === 'pref-sensitive-preview') {
+      void saveUserPreferencesPatch({ sensitiveNotificationPreview: Boolean(event.target.checked) });
+    } else if (event.target.id === 'pref-share-reminders-ai') {
+      void saveUserPreferencesPatch({ shareRemindersWithAiConsent: Boolean(event.target.checked) });
     } else if (
       event.target.id === 'external-ai-consent-toggle' ||
       event.target.id === 'voice-external-ai-consent-toggle'

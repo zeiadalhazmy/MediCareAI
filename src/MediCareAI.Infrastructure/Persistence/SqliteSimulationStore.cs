@@ -51,6 +51,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         InitializeAssistant(connection);
         InitializeConversationMemory(connection);
         InitializeHealthProfiles(connection);
+        InitializeReminders(connection);
     }
 
     private static void EnsureLastSeenColumn(SqliteConnection connection)

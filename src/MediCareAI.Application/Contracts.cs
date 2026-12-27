@@ -66,7 +66,54 @@ public sealed record AssistantChatResponse(
 public sealed record UserPreferencesUpdateRequest(
     bool? AutoSaveVoiceSummaries = null,
     bool? ExternalAiConsentDefault = null,
-    bool? VoicePrivacyPromptCompleted = null);
+    bool? VoicePrivacyPromptCompleted = null,
+    bool? ProactiveRemindersEnabled = null,
+    bool? BrowserNotificationsEnabled = null,
+    bool? SensitiveNotificationPreview = null,
+    bool? ShareRemindersWithAiConsent = null,
+    string? PreferredTimeZoneId = null);
+
+public sealed record CreateReminderRequest(
+    string? Title,
+    string? Notes = null,
+    string? Category = "custom",
+    string? ExamScope = null,
+    string? ScheduleType = "once",
+    string? TimeZoneId = null,
+    DateTimeOffset? ScheduledAtUtc = null,
+    string? LocalDate = null,
+    string? LocalTime = null,
+    IReadOnlyList<int>? DaysOfWeek = null,
+    int? IntervalMinutes = null,
+    bool Enabled = true,
+    Guid? LinkedSummaryId = null,
+    string? LinkedSymptom = null,
+    string? IdempotencyKey = null);
+
+public sealed record UpdateReminderRequest(
+    string? Title = null,
+    string? Notes = null,
+    string? Category = null,
+    string? ExamScope = null,
+    string? ScheduleType = null,
+    string? TimeZoneId = null,
+    DateTimeOffset? ScheduledAtUtc = null,
+    string? LocalDate = null,
+    string? LocalTime = null,
+    IReadOnlyList<int>? DaysOfWeek = null,
+    int? IntervalMinutes = null,
+    bool? Enabled = null);
+
+public sealed record SnoozeReminderRequest(int? Minutes = 15);
+public sealed record SetReminderEnabledRequest(bool Enabled);
+public sealed record ClaimDueRemindersRequest(IReadOnlyList<Guid>? ReminderIds = null);
+
+public sealed record SymptomFollowUpCheckInRequest(
+    string? SymptomKey,
+    string? SymptomLabelAr,
+    string? Status,
+    string? Note = null,
+    Guid? SourceSummaryId = null);
 
 public sealed record UserHealthProfileUpdateRequest(
     string? PreferredName = null,
@@ -184,6 +231,7 @@ public interface IRealtimeEventBus
     void PublishReading(Reading reading, string? sessionOwnerUsername = null);
     void PublishSession(ExamSession session);
     void PublishDevice(DeviceInfo device);
+    void PublishReminder(PersonalReminder reminder, bool isDueNotification = false);
 }
 
 public sealed record IngestAttempt(IngestResult Status, Reading? StoredReading = null);
@@ -225,4 +273,15 @@ public interface ISimulationStore
     IReadOnlyList<VoiceConversationSummary> ListConversationSummaries(string ownerUsername, string? query = null, int limit = 50);
     VoiceConversationSummary? GetConversationSummary(string ownerUsername, Guid id);
     bool DeleteConversationSummary(string ownerUsername, Guid id);
+
+    (PersonalReminder Reminder, bool Created) CreateReminder(PersonalReminder reminder);
+    PersonalReminder? UpdateReminder(PersonalReminder reminder);
+    PersonalReminder? GetReminder(string ownerUsername, Guid id);
+    IReadOnlyList<PersonalReminder> ListReminders(string ownerUsername);
+    IReadOnlyList<PersonalReminder> ListAllEnabledReminders();
+    IReadOnlyList<PersonalReminder> ClaimUnannouncedDueReminders(string ownerUsername, DateTimeOffset nowUtc, IReadOnlyList<Guid>? filterIds);
+    bool DeleteReminder(string ownerUsername, Guid id);
+
+    SymptomFollowUpCheckIn AddFollowUpCheckIn(SymptomFollowUpCheckIn checkIn);
+    IReadOnlyList<SymptomFollowUpCheckIn> ListFollowUpCheckIns(string ownerUsername, int limit = 30);
 }

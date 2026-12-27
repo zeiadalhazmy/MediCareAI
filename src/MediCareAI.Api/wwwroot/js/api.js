@@ -289,6 +289,60 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       request('/api/v1/health-profile', {
         method: 'DELETE',
       }),
+    listReminders: ({ status = 'all', includeCompleted = true } = {}) => {
+      const params = new URLSearchParams();
+      if (status && status !== 'all') params.set('status', status);
+      params.set('includeCompleted', includeCompleted ? 'true' : 'false');
+      return request(`/api/v1/reminders?${params.toString()}`);
+    },
+    getDueReminders: (unannouncedOnly = false) =>
+      request(`/api/v1/reminders/due?unannouncedOnly=${unannouncedOnly ? 'true' : 'false'}`),
+    claimDueReminders: (reminderIds = null) =>
+      request('/api/v1/reminders/due/claim', {
+        method: 'POST',
+        body: JSON.stringify(reminderIds ? { reminderIds } : {}),
+      }),
+    createReminder: (payload) =>
+      request('/api/v1/reminders', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    updateReminder: (id, payload) =>
+      request(`/api/v1/reminders/${encodeURIComponent(id)}`, {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    completeReminder: (id) =>
+      request(`/api/v1/reminders/${encodeURIComponent(id)}/complete`, {
+        method: 'POST',
+      }),
+    snoozeReminder: (id, minutes = 15) =>
+      request(`/api/v1/reminders/${encodeURIComponent(id)}/snooze`, {
+        method: 'POST',
+        body: JSON.stringify({ minutes }),
+      }),
+    dismissReminder: (id) =>
+      request(`/api/v1/reminders/${encodeURIComponent(id)}/dismiss`, {
+        method: 'POST',
+      }),
+    setReminderEnabled: (id, enabled) =>
+      request(`/api/v1/reminders/${encodeURIComponent(id)}/enabled`, {
+        method: 'POST',
+        body: JSON.stringify({ enabled: Boolean(enabled) }),
+      }),
+    deleteReminder: (id) =>
+      request(`/api/v1/reminders/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      }),
+    getPersonalFollowUp: (deviceId = null) => {
+      const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+      return request(`/api/v1/health-followup${qs}`);
+    },
+    recordSymptomCheckIn: (payload) =>
+      request('/api/v1/health-followup/check-in', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
     getSpeechStatus: () =>
       request('/api/v1/assistant/speech-status'),
     synthesizeLocalSpeech: (text, language = 'ar', signal) =>

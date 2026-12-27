@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <NuGetAudit>false</NuGetAudit>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\MediCareAI.Domain\MediCareAI.Domain.csproj" />
+    <ProjectReference Include="..\..\src\MediCareAI.Application\MediCareAI.Application.csproj" />
+    <ProjectReference Include="..\..\src\MediCareAI.Infrastructure\MediCareAI.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

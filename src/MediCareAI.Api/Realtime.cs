@@ -184,6 +184,13 @@ public sealed class RealtimeEventBus : IRealtimeEventBus
     public void PublishDevice(DeviceInfo device) =>
         Enqueue("DeviceChanged", device, targetOwnerUsername: null, allowLegacyAdminKey: false);
 
+    public void PublishReminder(PersonalReminder reminder, bool isDueNotification = false) =>
+        Enqueue(
+            isDueNotification ? "ReminderDue" : "ReminderChanged",
+            reminder,
+            targetOwnerUsername: reminder.OwnerUsername,
+            allowLegacyAdminKey: false);
+
     private void Enqueue(string method, object payload, string? targetOwnerUsername, bool allowLegacyAdminKey) =>
         _channel.Writer.TryWrite(new RealtimeEvent(method, payload, targetOwnerUsername, allowLegacyAdminKey));
 }
@@ -194,6 +201,7 @@ public sealed class RealtimeBroadcaster(
     AppAuthService auth,
     SignalRSessionRegistry registry,
     TelemetryUseCases telemetry,
+    RemindersAndFollowUpUseCases reminders,
     ILogger<RealtimeBroadcaster> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -207,7 +215,7 @@ public sealed class RealtimeBroadcaster(
                 try
                 {
                     auth.PurgeExpiredSessions();
-                    var isOwnerScoped = evt.Method is "SessionChanged" or "ReadingReceived";
+                    var isOwnerScoped = evt.Method is "SessionChanged" or "ReadingReceived" or "ReminderChanged" or "ReminderDue";
                     if (isOwnerScoped)
                     {
                         var targetConnections = registry.GetAuthorizedConnectionIds(evt.TargetOwnerUsername, evt.AllowLegacyAdminKey);
@@ -272,6 +280,14 @@ public sealed class RealtimeBroadcaster(
                 catch (Exception ex)
                 {
                     logger.LogWarning(ex, "Failed to evaluate device connectivity transitions.");
+                }
+                try
+                {
+                    reminders.EvaluateAllDueReminders();
+                }
+                catch (Exception ex)
+                {
+                    logger.LogWarning(ex, "Failed to evaluate due personal reminders.");
                 }
             }
         }

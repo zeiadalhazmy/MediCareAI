@@ -34,11 +34,11 @@ const AR_ATTACH = '(?:و|ف)?(?:ب|ل|ك)?';
 
 // Mirrors AssistantPolicy.EmergencyMarkers plus normalized Arabic/Yemeni urgent variants.
 const EMERGENCY_SYMPTOM_PATTERNS = [
-  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:ال)?(?:الم|وجع|ثقل|ضغط)\\s+(?:شديد\\s+)?(?:في\\s+|علي\\s+)?(?:ال)?صدر(?:ي)?(?=\\s|$)`),
-  new RegExp(`(?:^|\\s)${AR_ATTACH}صدري\\s+(?:يوجعني|يؤلمني|يعورني|مشدود|يحرقني)(?=\\s|$)`),
-  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:ضيق\\s+(?:شديد\\s+)?(?:في\\s+)?(?:ال)?(?:تنفس|نفس)|لا\\s+استطيع\\s+التنفس|ما\\s+(?:اقدر|استطيع|قدرش|اقدرش)\\s+اتنفس|مخنوق|اختناق|انقطاع\\s+النفس)(?=\\s|$)`),
-  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:فقدان\\s+الوعي|فقد\\s+الوعي|اغماء(?:ه)?|اغمي\\s+علي|مغمي\\s+عليه|نزيف\\s+شديد|تشنج|تشنجات|جلطه|سكته|تسمم|انتحار|شلل\\s+مفاجئ|تلعثم\\s+مفاجئ)(?=\\s|$)`),
-  /(?:^|\s)(?:chest\s+pain|cannot\s+breathe|can\s*t\s+breathe|shortness\s+of\s+breath|difficulty\s+breathing|unconscious|severe\s+bleeding|stroke|heart\s+attack|emergency)(?=\s|$)/,
+  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:ال)?(?:الم|وجع|ثقل|ضغط|كتمه)\\s+(?:شديد(?:ه)?\\s+)?(?:في\\s+|علي\\s+)?(?:ال)?صدر(?:ي)?(?=\\s|$)`),
+  new RegExp(`(?:^|\\s)${AR_ATTACH}صدري\\s+(?:يوجعني|يؤلمني|يعورني|مشدود|يحرقني|مكتوم)(?=\\s|$)`),
+  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:(?:ضيق|صعوبه|عسر|كتمه)\\s+(?:شديد(?:ه)?\\s+)?(?:في\\s+)?(?:ال)?(?:تنفس|نفس)|لا\\s+استطيع\\s+التنفس|ما\\s+(?:اقدر|استطيع|قدرش|اقدرش)\\s+اتنفس|مخنوق|اختناق|انقطاع\\s+النفس|نفسي\\s+مقطوع|انكتم\\s+نفسي)(?=\\s|$)`),
+  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:فقدان\\s+الوعي|فقد\\s+الوعي|اغماء(?:ه)?|اغمي\\s+علي|مغمي\\s+عليه|غيبوبه|نزيف\\s+شديد|استفراغ\\s+دم|قيء\\s+دم|ازرقاق\\s+(?:في\\s+)?الشفاه|تشنج|تشنجات|جلطه|سكته|تسمم|انتحار|شلل\\s+مفاجئ|تلعثم\\s+مفاجئ)(?=\\s|$)`),
+  /(?:^|\s)(?:chest\s+pain|cannot\s+breathe|can\s*t\s+breathe|shortness\s+of\s+breath|difficulty\s+breathing|trouble\s+breathing|unconscious|severe\s+bleeding|stroke|heart\s+attack|emergency)(?=\s|$)/,
 ];
 
 export function hasEmergencySymptoms(rawTranscript) {
@@ -71,6 +71,11 @@ const QUESTION_ABOUT_EXAM_PATTERN =
 // MUST NEVER be mistaken for a sensor measurement command.
 const NON_MEASUREMENT_INTENT_PATTERN =
   /(?:^|\s)(?:علاج|اعالج|تعالج|دواء|ادويه|وصفه|مسكن|خافض|اخفض|خفض|تخفيض|انزل|تنزيل|تهدئه|تخفيف|سبب|اسباب|لماذا|ليش|كيف\s+(?:اخفض|انزل|اعالج|اتعامل)|ما\s+سبب|ايش\s+سبب|وش\s+سبب|treat|treatment|cure|lower|reduce|medicine|medication|why\s+do\s+i\s+have|cause\s+of)(?=\s|$)/;
+
+// Unclear mixed-intent statements (hesitation, competing conversation/advice requests, or conditional doubt)
+// MUST NEVER unsafely trigger exam initiation.
+const UNCLEAR_MIXED_INTENT_PATTERN =
+  /(?:^|\s)(?:لكن|ولكن|بس\s+(?:عندي|مو|مش|ما|سؤال|اريد|ابغي|ابي)|او\s+(?:اعطني|اخبرني|اشرح|قلي|قول\s+لي|نتكلم|نسولف|نصيحه)|ام\s+(?:اعطني|اخبرني|اشرح|نتكلم|نصيحه)|ولا\s+ادري|مو\s+متاكد|مش\s+متاكد|لست\s+متاكد|متردد|ربما|يمكن\s+بعدين|بعدين|لاحقا|not\s+sure|maybe\s+later|or\s+(?:explain|tell\s+me|advice|just\s+talk))(?=\s|$)/;
 
 const FINISH_EXAM_PATTERNS = [
   /(?:^|\s)(?:انهي|انه|انهاء|اكمل|اكمال|اختم|خلص)\s+(?:الفحص|الجلسه|جلسه\s*الفحص)(?=\s|$)/,
@@ -166,10 +171,11 @@ export function detectOfferedExamScope(replyText) {
       continue;
     }
 
-    // Isolate ONLY the explicit offer clause from the offer cue onward, excluding trailing disclaimers/exclusions.
+    // Isolate ONLY the explicit offer clause from the offer cue onward, excluding trailing disclaimers/exclusions
+    // (e.g. "هل ترغب في قياس النبض وليس الحرارة؟" -> keeps only "هل ترغب في قياس النبض").
     const rawOfferClause = normSentence.slice(match.index);
     const offerClause = rawOfferClause
-      .split(/(?:^|\s)(?:علما\s+ان|مع\s+العلم|دون\s+|بدون\s+|وليس\s+|بدلا\s+من)(?=\s|$)/)[0]
+      .split(/(?:^|\s)(?:علما\s+ان|مع\s+العلم|دون|بدون|وليس|وليست|ليس|بدلا\s+من|لا\s+قياس|لا\s+الحراره|لا\s+النبض|غير\s+الحراره|غير\s+النبض|مو|مش|rather\s+than|not\s+the|without)(?=\s|$)/)[0]
       .trim();
     const offersTemp = /(?:^|\s)(?:و|ب|ل)?(?:الحراره|حراره|حرارتك|temperature|temp)(?=\s|$)/.test(offerClause);
     const offersPulse = /(?:^|\s)(?:و|ب|ل)?(?:النبض|نبض|نبضك|الاكسجين|اكسجين|تشبع\s+الاكسجين|pulse|heart\s*rate|oxygen|spo2)(?=\s|$)/.test(offerClause);
@@ -234,10 +240,11 @@ export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
     if (MUTE_PATTERNS.some((re) => re.test(norm))) return { type: 'mute' };
   }
 
-  // Never trigger exam actions on negations, questions/inquiries, or treatment/explanation requests
+  // Never trigger exam actions on negations, questions/inquiries, treatment/explanation requests, or unclear mixed intent
   if (NEGATION_PATTERN.test(norm)) return null;
   if (QUESTION_LEAD_PATTERN.test(norm) || QUESTION_ABOUT_EXAM_PATTERN.test(norm)) return null;
   if (NON_MEASUREMENT_INTENT_PATTERN.test(norm)) return null;
+  if (UNCLEAR_MIXED_INTENT_PATTERN.test(norm)) return null;
   if (/[?؟]\s*$/.test(raw)) return null;
 
   // Keep command detection scoped to concise utterances so long symptom stories aren't hijacked.

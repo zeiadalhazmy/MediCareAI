@@ -2935,3 +2935,99 @@ test('P24-R01 (FIX-01 & FIX-02): attached-conjunction emergency precedence and c
   // Welcome greeting still resolves cleanly to full exam offer
   assert.equal(detectOfferedExamScope(PRODUCT_IDENTITY.welcomeGreetingAr), 'full');
 });
+
+test('P25 (G0, G3 & G5): shared safety fixtures, reminder voice parser, priority gate, and privacy-safe notifications', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { detectOfferedExamScope, hasEmergencySymptoms, parseVoiceCommand } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js'
+  );
+  const {
+    buildSafeBrowserNotificationPayload,
+    canAnnounceProactiveReminders,
+    formatDueRemindersAnnouncementAr,
+    parseReminderVoiceCommand,
+  } = await import('../../src/MediCareAI.Api/wwwroot/js/reminderVoiceCommands.js');
+
+  const fixtures = JSON.parse(
+    readFileSync(new URL('../fixtures/safety_intent_fixtures.json', import.meta.url), 'utf8'),
+  );
+
+  // G0: Execute EVERY shared fixture case against frontend modules
+  for (const item of fixtures.emergencyExpressions) {
+    assert.equal(hasEmergencySymptoms(item.text), true, `Frontend missed emergency fixture: ${item.text}`);
+    assert.equal(parseVoiceCommand(item.text), null, `Emergency must preempt exam command: ${item.text}`);
+    assert.equal(parseReminderVoiceCommand(item.text), null, `Emergency must preempt reminder command: ${item.text}`);
+  }
+  for (const item of fixtures.negatedMeasurementScopes) {
+    assert.equal(
+      detectOfferedExamScope(item.reply),
+      item.expectedScope,
+      `Negated/scoped offer mismatch for '${item.reply}'`,
+    );
+  }
+  for (const item of fixtures.ambiguousAndNonActionableOffers) {
+    assert.equal(
+      detectOfferedExamScope(item.reply),
+      item.expectedScope,
+      `Ambiguous/non-actionable offer mismatch for '${item.reply}'`,
+    );
+  }
+  for (const item of fixtures.unclearMixedIntentCommands) {
+    assert.equal(
+      parseVoiceCommand(item.text),
+      null,
+      `Unclear mixed intent must NOT start exam: ${item.text}`,
+    );
+  }
+  for (const item of fixtures.validDirectExamCommands) {
+    const parsed = parseVoiceCommand(item.text);
+    assert.equal(parsed?.type, 'start_exam', `Expected start_exam for '${item.text}'`);
+    assert.equal(parsed?.scope, item.expectedScope, `Expected scope ${item.expectedScope} for '${item.text}'`);
+  }
+
+  // G3: Deterministic voice reminder intent parsing & ambiguity clarification
+  const fixedNow = Date.parse('2026-06-15T06:00:00Z');
+  const relCreate = parseReminderVoiceCommand('ذكرني بقياس الحرارة بعد ساعة', { nowMs: fixedNow, timeZoneId: 'Asia/Aden' });
+  assert.equal(relCreate?.type, 'create_reminder');
+  assert.equal(relCreate?.payload.category, 'examination');
+  assert.equal(relCreate?.payload.examScope, 'temperature');
+  assert.equal(relCreate?.payload.scheduledAtUtc, '2026-06-15T07:00:00.000Z');
+  assert.ok(relCreate?.confirmationPromptAr.includes('هل أؤكد'));
+
+  const dailyCreate = parseReminderVoiceCommand('ذكرني أتابع الصداع كل يوم الساعة 8 مساءً', { nowMs: fixedNow, timeZoneId: 'Asia/Aden' });
+  assert.equal(dailyCreate?.type, 'create_reminder');
+  assert.equal(dailyCreate?.payload.scheduleType, 'daily');
+  assert.equal(dailyCreate?.payload.localTime, '20:00');
+
+  const vagueTime = parseReminderVoiceCommand('ذكرني بقياس الحرارة لاحقًا', { nowMs: fixedNow });
+  assert.equal(vagueTime?.type, 'clarify_reminder', 'Vague time must ask clarification instead of committing');
+
+  const ambiguousMeridiem = parseReminderVoiceCommand('ذكرني بموعد العيادة غدًا الساعة 8', { nowMs: fixedNow });
+  assert.equal(ambiguousMeridiem?.type, 'clarify_reminder', 'Ambiguous 12h clock without AM/PM must ask clarification');
+
+  assert.equal(parseReminderVoiceCommand('ما هي تذكيراتي؟')?.type, 'list_reminders');
+  assert.equal(parseReminderVoiceCommand('أكملت التذكير')?.type, 'complete_reminder');
+  assert.deepEqual(parseReminderVoiceCommand('أجل التذكير 30 دقيقة'), { type: 'snooze_reminder', minutes: 30 });
+  assert.equal(parseReminderVoiceCommand('تجاهل التذكير')?.type, 'dismiss_reminder');
+  assert.equal(parseReminderVoiceCommand('ألغِ التذكير')?.type, 'cancel_reminder');
+
+  // G3: Priority gate suppresses routine reminders during emergency, active exam, mic suspension, conversation, mute
+  const baseAllowed = { proactiveEnabled: true, voiceActive: true };
+  assert.equal(canAnnounceProactiveReminders(baseAllowed), true);
+  assert.equal(canAnnounceProactiveReminders({ ...baseAllowed, proactiveEnabled: false }), false);
+  assert.equal(canAnnounceProactiveReminders({ ...baseAllowed, emergencyActive: true }), false);
+  assert.equal(canAnnounceProactiveReminders({ ...baseAllowed, activeExam: true }), false);
+  assert.equal(canAnnounceProactiveReminders({ ...baseAllowed, micExamSuspended: true }), false);
+  assert.equal(canAnnounceProactiveReminders({ ...baseAllowed, voiceThinking: true }), false);
+  assert.equal(canAnnounceProactiveReminders({ ...baseAllowed, voiceSpeaking: true }), false);
+  assert.equal(canAnnounceProactiveReminders({ ...baseAllowed, voiceMuted: true }), false);
+
+  const spoken = formatDueRemindersAnnouncementAr([{ title: 'قياس حرارة السطح' }]);
+  assert.ok(spoken.includes('قياس حرارة السطح'));
+
+  // G5: Notification preview hides sensitive details by default
+  const safeNotif = buildSafeBrowserNotificationPayload({ title: 'متابعة ألم الصداع الحاد' }, { sensitivePreview: false });
+  assert.equal(safeNotif.body.includes('الصداع'), false, 'Default browser notification must NOT leak sensitive reminder title');
+  const optInNotif = buildSafeBrowserNotificationPayload({ title: 'قياس الحرارة' }, { sensitivePreview: true });
+  assert.equal(optInNotif.body.includes('قياس الحرارة'), true);
+});

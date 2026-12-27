@@ -83,12 +83,25 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
     {
         var normalized = NormalizeUsername(username);
         var current = store.GetUserPreferences(normalized);
+        var preferredTz = current.PreferredTimeZoneId;
+        if (input.PreferredTimeZoneId is not null)
+        {
+            if (string.IsNullOrWhiteSpace(input.PreferredTimeZoneId))
+                preferredTz = null;
+            else if (ReminderScheduleRule.TryResolveTimeZone(input.PreferredTimeZoneId, out _, out var canonical))
+                preferredTz = canonical;
+        }
         var updated = new UserPreferencesRecord(
             normalized,
             input.AutoSaveVoiceSummaries ?? current.AutoSaveVoiceSummaries,
             input.ExternalAiConsentDefault ?? current.ExternalAiConsentDefault,
             input.VoicePrivacyPromptCompleted ?? current.VoicePrivacyPromptCompleted,
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            input.ProactiveRemindersEnabled ?? current.ProactiveRemindersEnabled,
+            input.BrowserNotificationsEnabled ?? current.BrowserNotificationsEnabled,
+            input.SensitiveNotificationPreview ?? current.SensitiveNotificationPreview,
+            input.ShareRemindersWithAiConsent ?? current.ShareRemindersWithAiConsent,
+            preferredTz);
         return store.SaveUserPreferences(updated);
     }
 
@@ -232,18 +245,52 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         if (selected.Count == 0)
             return [];
 
+        var checkIns = store.ListFollowUpCheckIns(normalizedUser, 20);
+        var latestCheckInByKey = new Dictionary<string, SymptomFollowUpCheckIn>(StringComparer.OrdinalIgnoreCase);
+        foreach (var ci in checkIns.OrderByDescending(c => c.RecordedAtUtc))
+        {
+            if (!latestCheckInByKey.ContainsKey(ci.SymptomKey))
+                latestCheckInByKey[ci.SymptomKey] = ci;
+        }
+
         return selected
             .Take(MaxHistoricalSnippets)
-            .Select(s => new HistoricalSummarySnippet(
-                s.Id,
-                s.StartedAtUtc,
-                s.Title,
-                s.Topic,
-                s.ConciseSummary,
-                s.ReportedSymptoms,
-                s.GuidanceProvided,
-                s.FollowUpRecommendations,
-                ResolveLinkedExams(normalizedUser, s.LinkedExamIds, forceHistorical: true)))
+            .Select(s =>
+            {
+                var summaryAnchor = s.EndedAtUtc ?? s.StartedAtUtc;
+                var updatedFollowUps = s.FollowUpRecommendations.ToList();
+                var summaryText = s.ConciseSummary;
+                foreach (var symptom in s.ReportedSymptoms)
+                {
+                    var key = AssistantPolicy.NormalizeArabic(symptom);
+                    if (key.Length > 64) key = key[..64];
+                    if (latestCheckInByKey.TryGetValue(key, out var ci) && ci.RecordedAtUtc >= summaryAnchor)
+                    {
+                        var statusAr = ci.Status switch
+                        {
+                            "improved" => "تحسّن",
+                            "persisted" => "ما زال مستمرًا",
+                            "changed" => "تغيّر",
+                            "worsened" => "ازداد",
+                            _ => ci.Status
+                        };
+                        var updateLine = $"تحديث متابعة أحدث ({ci.RecordedAtUtc:yyyy-MM-dd HH:mm} UTC): أفاد المستخدم أن «{ci.SymptomLabelAr}» {statusAr}" +
+                            (string.IsNullOrWhiteSpace(ci.Note) ? "." : $" ({ci.Note}).");
+                        updatedFollowUps.Insert(0, updateLine);
+                        summaryText = $"{summaryText} {updateLine}";
+                    }
+                }
+                return new HistoricalSummarySnippet(
+                    s.Id,
+                    s.StartedAtUtc,
+                    s.Title,
+                    s.Topic,
+                    summaryText,
+                    s.ReportedSymptoms,
+                    s.GuidanceProvided,
+                    updatedFollowUps,
+                    ResolveLinkedExams(normalizedUser, s.LinkedExamIds, forceHistorical: true));
+            })
             .ToArray();
     }
 

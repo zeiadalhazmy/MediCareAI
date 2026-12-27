@@ -97,9 +97,11 @@ builder.Services.AddSingleton<IRealtimeEventBus>(realtime);
 builder.Services.AddSingleton(store);
 builder.Services.AddSingleton(aiProvider);
 builder.Services.AddSingleton<ISpeechWorkerClient>(speechWorker);
+var healthRecordsUseCases = new HealthRecordsUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds));
 builder.Services.AddSingleton(new TelemetryUseCases(store, deviceOnlineWindow, TimeSpan.FromSeconds(staleReadingSeconds)));
 builder.Services.AddSingleton(new ConversationMemoryUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds)));
-builder.Services.AddSingleton(new HealthRecordsUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds)));
+builder.Services.AddSingleton(healthRecordsUseCases);
+builder.Services.AddSingleton(new RemindersAndFollowUpUseCases(store, healthRecordsUseCases, realtime));
 builder.Services.AddSingleton(new AssistantUseCases(
     store,
     aiProvider,
@@ -501,6 +503,101 @@ operatorGroup.MapDelete("/health-profile", (HttpContext context, HealthRecordsUs
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     records.DeleteHealthProfile(actor.Username);
     return Results.NoContent();
+});
+
+// P25: Owner-isolated Personal Reminders & Health Follow-Up APIs
+operatorGroup.MapGet("/reminders", (HttpContext context, string? status, bool? includeCompleted, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(reminders.ListReminders(actor.Username, status, includeCompleted ?? true));
+});
+
+operatorGroup.MapGet("/reminders/due", (HttpContext context, bool? unannouncedOnly, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(reminders.GetDueReminders(actor.Username, unannouncedOnly ?? false));
+});
+
+operatorGroup.MapPost("/reminders/due/claim", (HttpContext context, ClaimDueRemindersRequest? input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(reminders.ClaimDueReminders(actor.Username, input?.ReminderIds));
+});
+
+operatorGroup.MapPost("/reminders", (HttpContext context, CreateReminderRequest input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = reminders.CreateReminder(actor.Username, input);
+    if (!outcome.Success)
+    {
+        if (outcome.CapacityExceeded)
+            return Results.Json(new { error = "Maximum personal reminders limit reached." }, statusCode: StatusCodes.Status429TooManyRequests);
+        return Results.ValidationProblem(outcome.ValidationErrors!);
+    }
+    return outcome.Created
+        ? Results.Created($"/api/v1/reminders/{outcome.Reminder!.Id:D}", outcome.Reminder)
+        : Results.Ok(outcome.Reminder);
+});
+
+operatorGroup.MapPut("/reminders/{id:guid}", (HttpContext context, Guid id, UpdateReminderRequest input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = reminders.UpdateReminder(actor.Username, id, input);
+    if (outcome.NotFound) return Results.NotFound(new { error = "Reminder not found." });
+    if (!outcome.Success) return Results.ValidationProblem(outcome.ValidationErrors!);
+    return Results.Ok(outcome.Reminder);
+});
+
+operatorGroup.MapPost("/reminders/{id:guid}/complete", (HttpContext context, Guid id, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = reminders.CompleteReminder(actor.Username, id);
+    return outcome.NotFound ? Results.NotFound(new { error = "Reminder not found." }) : Results.Ok(outcome.Reminder);
+});
+
+operatorGroup.MapPost("/reminders/{id:guid}/snooze", (HttpContext context, Guid id, SnoozeReminderRequest? input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = reminders.SnoozeReminder(actor.Username, id, input?.Minutes ?? 15);
+    if (outcome.NotFound) return Results.NotFound(new { error = "Reminder not found." });
+    if (!outcome.Success) return Results.ValidationProblem(outcome.ValidationErrors!);
+    return Results.Ok(outcome.Reminder);
+});
+
+operatorGroup.MapPost("/reminders/{id:guid}/dismiss", (HttpContext context, Guid id, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = reminders.DismissReminder(actor.Username, id);
+    return outcome.NotFound ? Results.NotFound(new { error = "Reminder not found." }) : Results.Ok(outcome.Reminder);
+});
+
+operatorGroup.MapPost("/reminders/{id:guid}/enabled", (HttpContext context, Guid id, SetReminderEnabledRequest input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = reminders.SetEnabled(actor.Username, id, input.Enabled);
+    return outcome.NotFound ? Results.NotFound(new { error = "Reminder not found." }) : Results.Ok(outcome.Reminder);
+});
+
+operatorGroup.MapDelete("/reminders/{id:guid}", (HttpContext context, Guid id, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return reminders.DeleteReminder(actor.Username, id) ? Results.NoContent() : Results.NotFound(new { error = "Reminder not found." });
+});
+
+operatorGroup.MapGet("/health-followup", (HttpContext context, string? deviceId, RemindersAndFollowUpUseCases reminders) =>
+{
+    if (deviceId is not null && !DeviceIdRule.IsValid(deviceId))
+        return Results.BadRequest(new { error = "Invalid deviceId." });
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(reminders.GetPersonalFollowUp(actor.Username, deviceId));
+});
+
+operatorGroup.MapPost("/health-followup/check-in", (HttpContext context, SymptomFollowUpCheckInRequest input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = reminders.RecordSymptomCheckIn(actor.Username, input);
+    if (!outcome.Success) return Results.ValidationProblem(outcome.ValidationErrors!);
+    return Results.Created($"/api/v1/health-followup", outcome.CheckIn);
 });
 
 operatorGroup.MapPost("/assistant/chat", async (

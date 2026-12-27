@@ -44,6 +44,12 @@ export function createSimulationHubClient(
       hub.on('DeviceChanged', (device) => {
         if (!stopped) handlers.onDeviceChanged(device);
       });
+      hub.on('ReminderChanged', (reminder) => {
+        if (!stopped) handlers.onReminderChanged?.(reminder);
+      });
+      hub.on('ReminderDue', (reminder) => {
+        if (!stopped) handlers.onReminderDue?.(reminder);
+      });
 
       hub.onreconnecting((err) => {
         if (!stopped) {

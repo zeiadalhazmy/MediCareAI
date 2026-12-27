@@ -1154,7 +1154,7 @@ def main() -> int:
 
             view.on("request", track_session_starts)
             try:
-                for urgent_conj in ["ابدأ الفحص وضيق نفس", "ابدأ الفحص وألم صدر"]:
+                for urgent_conj in ["ابدأ الفحص وضيق نفس", "ابدأ الفحص وألم صدر", "ابدأ الفحص وصعوبة في التنفس"]:
                     exam_start_requests.clear()
                     utts_before_conj = view.evaluate("window.__fakeUtterances.length")
                     with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST") as conj_em_resp:
@@ -1211,6 +1211,7 @@ def main() -> int:
                     for offer_text, expected_scope in [
                         ("ذكرت أن نبضك سريع. هل ترغب في بدء قياس حرارة السطح الآن؟", "temperature"),
                         ("حرارة السطح غير متاحة. هل ترغب في قياس النبض؟", "pulse"),
+                        ("هل ترغب في قياس النبض وليس الحرارة؟", "pulse"),
                     ]:
                         hb_fix2 = product.request.post(
                             f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
@@ -1851,6 +1852,154 @@ def main() -> int:
                 view.locator("[data-action='delete-health-profile']").click()
             assert prof_del_resp.value.status == 204
 
+            # P25: Personal Reminders Dashboard, Notification Permission Denial, Voice Reminder Creation & Anti-Duplicate Claim
+            view.locator(".product-nav-home").click()
+            view.locator("#home-reminders-section").wait_for(state="visible", timeout=5000)
+            view.locator("#home-followup-section").wait_for(state="visible", timeout=5000)
+            view.locator("#open-reminder-form-btn").click()
+            view.locator("#reminder-form").wait_for(state="visible", timeout=5000)
+            view.locator("#reminder-title").fill("قياس الحرارة المسائي")
+            view.locator("#reminder-schedule").select_option("daily")
+            view.locator("#reminder-local-time").fill("20:30")
+            view.locator("#reminder-timezone").fill("Asia/Aden")
+            with view.expect_response(lambda r: "/api/v1/reminders" in r.url and r.request.method == "POST") as rem_create_resp:
+                view.locator("#reminder-form button[type='submit']").click()
+            assert rem_create_resp.value.status == 201
+            created_rem_id = rem_create_resp.value.json()["id"]
+            wait_until(view, lambda: "قياس الحرارة المسائي" in view.locator("#home-reminders-section").inner_text(), 5.0)
+
+            # Seed one due reminder via authenticated browser context -> verify due banner, snooze & complete
+            due_seed_resp = product.request.post(
+                f"{base_url}/api/v1/reminders",
+                data=json.dumps({
+                    "title": "تذكير مستحق للفحص",
+                    "category": "examination",
+                    "examScope": "temperature",
+                    "scheduleType": "once",
+                    "timeZoneId": "Asia/Aden",
+                    "scheduledAtUtc": "2020-01-01T00:00:00Z",
+                }, ensure_ascii=False),
+                headers={"Content-Type": "application/json"},
+            )
+            assert due_seed_resp.status == 201
+            due_seed_id = due_seed_resp.json()["id"]
+            view.reload(wait_until="networkidle")
+            view.locator(".product-nav-home").click()
+            view.locator("#home-due-reminders").wait_for(state="visible", timeout=8000)
+            assert "تذكير مستحق للفحص" in view.locator("#home-due-reminders").inner_text()
+            if shot_dir:
+                view.screenshot(path=str(shot_dir / "p25-dashboard-desktop.png"))
+
+            # Snooze due reminder from dashboard
+            with view.expect_response(lambda r: f"/api/v1/reminders/{due_seed_id}/snooze" in r.url and r.request.method == "POST") as snz_resp:
+                view.locator(f"#home-due-reminders [data-action='snooze-reminder'][data-reminder-id='{due_seed_id}']").click()
+            assert snz_resp.value.status == 200
+            assert snz_resp.value.json()["status"] == "snoozed"
+
+            # Complete & delete cleanup
+            with view.expect_response(lambda r: f"/api/v1/reminders/{due_seed_id}/complete" in r.url and r.request.method == "POST") as cmp_resp:
+                view.locator(f"#home-reminders-section [data-action='complete-reminder'][data-reminder-id='{due_seed_id}']").click()
+            assert cmp_resp.value.status == 200
+            with view.expect_response(lambda r: f"/api/v1/reminders/{created_rem_id}" in r.url and r.request.method == "DELETE") as del_rem_resp:
+                view.locator(f"#home-reminders-section [data-action='delete-reminder'][data-reminder-id='{created_rem_id}']").click()
+            assert del_rem_resp.value.status == 204
+
+            # Settings: verify privacy defaults OFF & browser notification permission denial degrades gracefully
+            view.locator(".product-nav-devices").click()
+            view.locator("#pref-proactive-reminders").wait_for(state="visible", timeout=5000)
+            assert not view.locator("#pref-proactive-reminders").is_checked(), "Proactive reminders must default OFF"
+            assert not view.locator("#pref-sensitive-preview").is_checked(), "Sensitive preview must default OFF"
+            assert not view.locator("#pref-share-reminders-ai").is_checked(), "Share reminders with AI must default OFF"
+            view.evaluate("""() => {
+              window.Notification = function() {};
+              window.Notification.permission = 'default';
+              window.Notification.requestPermission = () => {
+                window.Notification.permission = 'denied';
+                return Promise.resolve('denied');
+              };
+            }""")
+            with view.expect_response(lambda r: "/api/v1/preferences" in r.url and r.request.method == "PUT") as notif_deny_pref:
+                view.locator("#pref-browser-notifications").check()
+            assert notif_deny_pref.value.status == 200
+            assert notif_deny_pref.value.json()["browserNotificationsEnabled"] is False
+            wait_until(
+                view,
+                lambda: "تم رفض إذن إشعارات المتصفح" in view.locator("#slot-reminder-preferences").inner_text(),
+                5.0,
+                "Expected graceful Arabic notice when browser notification permission is denied",
+            )
+            if shot_dir:
+                view.screenshot(path=str(shot_dir / "p25-settings-reminders-desktop.png"))
+
+            # Enable proactive voice reminders -> verify single post-greeting announcement & zero duplicate across reload!
+            with view.expect_response(lambda r: "/api/v1/preferences" in r.url and r.request.method == "PUT") as pro_pref_resp:
+                view.locator("#pref-proactive-reminders").check()
+            assert pro_pref_resp.value.status == 200 and pro_pref_resp.value.json()["proactiveRemindersEnabled"] is True
+
+            pro_rem_resp = product.request.post(
+                f"{base_url}/api/v1/reminders",
+                data=json.dumps({
+                    "title": "تذكير صوتي استباقي للفحص",
+                    "category": "examination",
+                    "examScope": "temperature",
+                    "scheduleType": "once",
+                    "timeZoneId": "Asia/Aden",
+                    "scheduledAtUtc": "2020-01-01T00:00:00Z",
+                }, ensure_ascii=False),
+                headers={"Content-Type": "application/json"},
+            )
+            assert pro_rem_resp.status == 201
+            pro_rem_id = pro_rem_resp.json()["id"]
+
+            view.evaluate("sessionStorage.removeItem('medicare_voice_session_greeted')")
+            view.reload(wait_until="networkidle")
+            view.locator("#product-avatar").wait_for(state="visible", timeout=10000)
+            wait_until(view, lambda: view.evaluate("window.__fakeUtterances.length > 0"), 8.0)
+            utts_before_pro = view.evaluate("window.__fakeUtterances.length")
+            with view.expect_response(lambda r: "/api/v1/reminders/due/claim" in r.url and r.request.method == "POST") as claim1_resp:
+                finish_product_tts()
+            assert claim1_resp.value.status == 200
+            assert len(claim1_resp.value.json().get("claimed", [])) == 1
+            wait_until(view, lambda: view.evaluate(f"window.__fakeUtterances.length > {utts_before_pro}"), 6.0)
+            assert "تذكير صوتي استباقي للفحص" in view.evaluate("window.__fakeUtterances.at(-1).text")
+            finish_product_tts()
+
+            # Reload again -> greeting finishes -> claim MUST return [] and NEVER repeat the due reminder!
+            view.evaluate("sessionStorage.removeItem('medicare_voice_session_greeted')")
+            view.reload(wait_until="networkidle")
+            view.locator("#product-avatar").wait_for(state="visible", timeout=10000)
+            wait_until(view, lambda: view.evaluate("window.__fakeUtterances.length > 0"), 8.0)
+            with view.expect_response(lambda r: "/api/v1/reminders/due/claim" in r.url and r.request.method == "POST") as claim2_resp:
+                finish_product_tts()
+            assert claim2_resp.value.status == 200
+            assert len(claim2_resp.value.json().get("claimed", [])) == 0, "Proactive due reminder MUST NOT repeat after reload!"
+            wait_until(view, lambda: view.evaluate("window.__fakeRecognitions.length > 0"), 8.0)
+            all_utts_after_reload = view.evaluate("window.__fakeUtterances.map((u) => u.text)")
+            assert not any("تذكير صوتي استباقي للفحص" in t for t in all_utts_after_reload), (
+                f"Duplicate proactive announcement after reload: {all_utts_after_reload}"
+            )
+            product.request.delete(f"{base_url}/api/v1/reminders/{pro_rem_id}")
+
+            # Voice-based reminder creation + confirmation via deterministic authenticated API
+            utts_before_vrem = view.evaluate("window.__fakeUtterances.length")
+            view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+              results: [{0: {transcript: 'ذكرني بقياس الحرارة بعد ساعة'}, isFinal: true}]
+            })""")
+            wait_until(view, lambda: view.evaluate(f"window.__fakeUtterances.length > {utts_before_vrem}"), 5.0)
+            confirm_spoken = view.evaluate("window.__fakeUtterances.at(-1).text")
+            assert "هل أؤكد" in confirm_spoken, f"Expected voice confirmation prompt, got: {confirm_spoken}"
+            recs_before_vyes = view.evaluate("window.__fakeRecognitions.length")
+            finish_product_tts()
+            wait_until(view, lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_vyes}"), 8.0)
+            with view.expect_response(lambda r: "/api/v1/reminders" in r.url and r.request.method == "POST") as vrem_create:
+                view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+                  results: [{0: {transcript: 'نعم'}, isFinal: true}]
+                })""")
+            assert vrem_create.value.status == 201
+            vrem_id = vrem_create.value.json()["id"]
+            finish_product_tts()
+            product.request.delete(f"{base_url}/api/v1/reminders/{vrem_id}")
+
         # P13-09 / P15: Verify persistent preferences in Settings (grouped & collapsible diagnostics) & Results/Summaries UX
         view.locator(".product-nav-devices").click()
         view.locator("#auto-save-summaries-toggle").wait_for(state="visible", timeout=5000)
@@ -1898,6 +2047,7 @@ def main() -> int:
         assert "حساس ودورة قياس مشتركة" in home_mobile_text, "Shared Pulse+SpO2 sensor cycle must be clearly indicated"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p15-home-mobile.png"))
+            view.screenshot(path=str(shot_dir / "p25-dashboard-mobile.png"))
         view.locator(".product-nav-history").click()
         view.locator("#summary-search-input").wait_for(state="visible", timeout=5000)
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Summaries horizontal overflow"
