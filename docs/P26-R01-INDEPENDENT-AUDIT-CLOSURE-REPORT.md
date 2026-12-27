@@ -66,7 +66,10 @@
 ## 3. Verification & Remaining Limitations
 
 - **Automated Verification:** Architecture boundaries, Release build (`0 warnings`), `tests/MediCareAI.Tests`, `wwwroot.test.mjs` (`61/61`), `p26_reliability_capacity_smoke.py`, `p25`–`p16` smoke suites, R05 SQLite compatibility, P09-A HTTPS/WSS/MQTT TLS/RBAC, ESP32 C++ protocol/TLS tests, and Chromium Playwright E2E.
-- **CI URLs:** Recorded upon green CI verification below.
+- **CI URLs (Verified Code Commit `c2223a5a75691c0142a4a8cc5fec1cfe22a6f3de` — 3/3 GitHub Actions workflows green on Linux Ubuntu):**
+  - **Backend CI (`pull_request`):** [Run #52127012600](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52127012600) — **success** (17/17 steps incl. POSIX/Linux FIX-01 active-connection refusal, `wwwroot.test.mjs` `61/61`, `tests/MediCareAI.Tests`, ESP32 C++ protocol/TLS tests, R05 SQLite compat, P09-A HTTPS/WSS/MQTT TLS/RBAC, and Chromium Playwright E2E)
+  - **Backend CI (`push`):** [Run #52127006167](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52127006167) — **success**
+  - **P13 prototype UX (`pull_request`):** [Run #52127012829](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52127012829) — **success**
 - **Remaining Limitations:**
   - Reminder delivery acknowledgement guarantees at-least-once / best-effort recovery up to browser audio playback start (`AudioBufferSourceNode.start()` / `SpeechSynthesis.onstart`); hardware speaker muting or OS audio driver crashes after browser playback start cannot be observed by web apps.
   - Offline SQLite restoration requires stopping the local Yaraani server process during maintenance; online live-swap restoration is intentionally refused to guarantee data integrity.
