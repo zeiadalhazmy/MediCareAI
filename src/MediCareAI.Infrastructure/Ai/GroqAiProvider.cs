@@ -499,7 +499,7 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
                     ? $"- acceptedSpo2Percent: {snapshot.Spo2Percent.Value.ToString("0", CultureInfo.InvariantCulture)} % (experimental MAX30100; quality={snapshot.Spo2Percent.Provenance}; capturedUtc={snapshot.Spo2Percent.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
                     : "- spo2Percent: missing (required in scope, not yet measured)");
             if (snapshot.MissingFields.Count > 0)
-                sb.AppendLine($"- missingRequiredExamFields: {string.Join(", ", snapshot.MissingFields)}");
+                sb.AppendLine($"- missingExamFields: {string.Join(", ", snapshot.MissingFields)}");
             sb.AppendLine("- hardwareScope: MLX90614 surface IR temperature, MAX30100 experimental pulse/SpO2, binary IR presence ONLY (no blood pressure, ECG, or glucose sensors)");
         }
 
