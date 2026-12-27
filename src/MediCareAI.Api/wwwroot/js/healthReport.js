@@ -17,12 +17,14 @@ function formatScopeAr(scope) {
   return 'فحص شامل';
 }
 
-function formatCompletionAr(status) {
+function formatCompletionAr(status, scope) {
   switch (status) {
     case 'complete':
-      return 'مكتمل (جميع المؤشرات مؤكدة)';
+      return scope === 'full'
+        ? 'مكتمل (جميع المؤشرات المطلوبة مؤكدة)'
+        : 'مكتمل (المؤشرات المطلوبة ضمن نطاق الفحص مؤكدة)';
     case 'partial':
-      return 'جزئي (بعض المؤشرات غير متاحة)';
+      return 'جزئي (بعض المؤشرات المطلوبة غير متاحة)';
     case 'cancelled':
       return 'ملغى';
     case 'active':
@@ -30,6 +32,14 @@ function formatCompletionAr(status) {
     default:
       return 'دون قياسات مؤكدة';
   }
+}
+
+function unrequestedFieldsForExam(exam, report) {
+  if (Array.isArray(report?.unrequestedMetrics)) return report.unrequestedMetrics;
+  if (Array.isArray(exam?.unrequestedFields)) return exam.unrequestedFields;
+  if (exam?.examScope === 'temperature') return ['heartRateBpm', 'spo2Percent'];
+  if (exam?.examScope === 'pulse') return ['temperatureC'];
+  return [];
 }
 
 function formatDeltaAr(deltaObj, unit, decimals) {
@@ -47,9 +57,11 @@ export function renderHealthReportDocument(report) {
   const summary = report.linkedConversationSummary ?? null;
   const symptoms = Array.isArray(report.reportedSymptoms) ? report.reportedSymptoms : [];
   const missing = Array.isArray(report.missingMetrics) ? report.missingMetrics : [];
+  const unrequested = unrequestedFieldsForExam(exam, report);
 
   const metricRows = [
     {
+      field: 'temperatureC',
       label: 'حرارة السطح (MLX90614)',
       metric: exam.surfaceTemperatureC,
       unit: '°C',
@@ -58,6 +70,7 @@ export function renderHealthReportDocument(report) {
       note: 'حرارة سطحية تجريبية ولا تعادل حرارة الجسم الأساسية',
     },
     {
+      field: 'heartRateBpm',
       label: 'معدل نبض القلب (MAX30100)',
       metric: exam.heartRateBpm,
       unit: 'نبضة/د',
@@ -66,6 +79,7 @@ export function renderHealthReportDocument(report) {
       note: 'قياس بصري تجريبي عبر حساس الإصبع المشترك',
     },
     {
+      field: 'spo2Percent',
       label: 'تشبع الأكسجين (MAX30100)',
       metric: exam.spo2Percent,
       unit: '%',
@@ -84,7 +98,7 @@ export function renderHealthReportDocument(report) {
       <div class="health-report-meta">
         <div><span>تاريخ التقرير:</span> <strong>${escapeHtml(formatUtcTimestamp(report.generatedAtUtc))}</strong></div>
         <div><span>نوع الفحص:</span> <strong>${escapeHtml(formatScopeAr(exam.examScope))}</strong></div>
-        <div><span>حالة الفحص:</span> <strong>${escapeHtml(formatCompletionAr(exam.completionStatus))}</strong></div>
+        <div><span>حالة الفحص:</span> <strong>${escapeHtml(formatCompletionAr(exam.completionStatus, exam.examScope))}</strong></div>
         <div><span>توقيت الفحص:</span> <strong>${escapeHtml(formatUtcTimestamp(exam.endedAtUtc ?? exam.startedAtUtc))}</strong></div>
       </div>
     </header>
@@ -120,16 +134,21 @@ export function renderHealthReportDocument(report) {
         <tbody>
           ${metricRows
             .map((r) => {
-              const hasVal = r.metric && r.metric.value !== null && r.metric.value !== undefined;
-              const valText = hasVal ? formatMetricValue(Number(r.metric.value), r.unit, r.decimals) : 'غير متاح';
+              const isUnrequested = unrequested.includes(r.field);
+              const hasVal = !isUnrequested && r.metric && r.metric.value !== null && r.metric.value !== undefined;
+              const valText = isUnrequested
+                ? 'غير مطلوب في هذا الفحص'
+                : hasVal
+                  ? formatMetricValue(Number(r.metric.value), r.unit, r.decimals)
+                  : 'غير متاح';
               const capTime = hasVal ? formatUtcTimestamp(r.metric.capturedAtUtc) : '—';
-              const deltaText = formatDeltaAr(r.cmp, r.unit, r.decimals);
+              const deltaText = isUnrequested ? '—' : formatDeltaAr(r.cmp, r.unit, r.decimals);
               return `<tr>
                 <td><strong>${escapeHtml(r.label)}</strong></td>
-                <td dir="${r.unit === 'نبضة/د' ? 'rtl' : 'ltr'}">${escapeHtml(valText)}</td>
+                <td dir="${!isUnrequested && hasVal && r.unit !== 'نبضة/د' ? 'ltr' : 'rtl'}">${escapeHtml(valText)}</td>
                 <td>${escapeHtml(capTime)}</td>
                 <td dir="ltr">${escapeHtml(deltaText)}</td>
-                <td>${escapeHtml(r.note)}</td>
+                <td>${escapeHtml(isUnrequested ? 'خارج نطاق الفحص المطلوب في هذه الجلسة' : r.note)}</td>
               </tr>`;
             })
             .join('')}
@@ -137,7 +156,12 @@ export function renderHealthReportDocument(report) {
       </table>
       ${
         missing.length > 0
-          ? `<p class="health-report-missing"><strong>القياسات غير المتاحة في هذا الفحص:</strong> ${escapeHtml(missing.map(formatFieldName).join('، '))} — لا يُفترض أنها ضمن النطاق الطبيعي في غياب قياس مؤكد.</p>`
+          ? `<p class="health-report-missing"><strong>قياسات مطلوبة غير متاحة في هذا الفحص:</strong> ${escapeHtml(missing.map(formatFieldName).join('، '))} — لا يُفترض أنها ضمن النطاق الطبيعي في غياب قياس مؤكد.</p>`
+          : ''
+      }
+      ${
+        unrequested.length > 0
+          ? `<p class="health-report-note"><strong>مؤشرات لم تُطلب ضمن نطاق هذا الفحص:</strong> ${escapeHtml(unrequested.map(formatFieldName).join('، '))}.</p>`
           : ''
       }
       ${

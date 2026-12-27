@@ -64,9 +64,16 @@ public static class SessionContextEvaluator
 {
     public static SessionContextSummary Evaluate(ExamDetails details, DateTimeOffset nowUtc, TimeSpan staleThreshold)
     {
+        var scope = ExamScopeRule.Normalize(details.Session.ExamScope);
+        var includeTemp = ExamScopeRule.IncludesField(scope, "temperatureC");
+        var includeHr = ExamScopeRule.IncludesField(scope, "heartRateBpm");
+        var includeSpo2 = ExamScopeRule.IncludesField(scope, "spo2Percent");
+
         var latest = details.Readings.Count > 0 ? details.Readings[^1] : null;
         if (latest is null)
         {
+            var initialMissing = new List<string>(ExamScopeRule.RequiredFields(scope));
+            if (includeTemp) initialMissing.Add("objectDetected");
             return new SessionContextSummary(
                 details.Session.Status,
                 0,
@@ -74,26 +81,26 @@ public static class SessionContextEvaluator
                 null,
                 "none",
                 false,
-                ["temperatureC", "heartRateBpm", "spo2Percent", "objectDetected"],
+                initialMissing,
                 []);
         }
 
         var missing = new List<string>();
         var unreliable = new List<string>();
 
-        if (latest.TemperatureC is null) missing.Add("temperatureC");
-        if (latest.HeartRateBpm is null) missing.Add("heartRateBpm");
-        if (latest.Spo2Percent is null) missing.Add("spo2Percent");
-        if (latest.ObjectDetected is null) missing.Add("objectDetected");
+        if (includeTemp && latest.TemperatureC is null) missing.Add("temperatureC");
+        if (includeHr && latest.HeartRateBpm is null) missing.Add("heartRateBpm");
+        if (includeSpo2 && latest.Spo2Percent is null) missing.Add("spo2Percent");
+        if (includeTemp && latest.ObjectDetected is null) missing.Add("objectDetected");
 
         var noObject = latest.ObjectDetected == false;
         // HW-511 binary IR presence gates non-contact MLX90614 surface temperature ONLY.
         // MAX30100 finger pulse oximeter is physically independent and validated on its own signal bounds.
-        if (latest.TemperatureC is not null && (noObject || latest.TemperatureC < 25m || latest.TemperatureC > 45m))
+        if (includeTemp && latest.TemperatureC is not null && (noObject || latest.TemperatureC < 25m || latest.TemperatureC > 45m))
             unreliable.Add("temperatureC");
-        if (latest.HeartRateBpm is not null && (latest.HeartRateBpm < 30 || latest.HeartRateBpm > 220))
+        if (includeHr && latest.HeartRateBpm is not null && (latest.HeartRateBpm < 30 || latest.HeartRateBpm > 220))
             unreliable.Add("heartRateBpm");
-        if (latest.Spo2Percent is not null && (latest.Spo2Percent < 50m || latest.Spo2Percent > 100m))
+        if (includeSpo2 && latest.Spo2Percent is not null && (latest.Spo2Percent < 50m || latest.Spo2Percent > 100m))
             unreliable.Add("spo2Percent");
 
         var isCompleted = string.Equals(details.Session.Status, "completed", StringComparison.OrdinalIgnoreCase);
@@ -121,6 +128,13 @@ public static class ExamResultSnapshotEvaluator
     public static ExamResultSnapshot Build(ExamDetails details, DateTimeOffset nowUtc, TimeSpan staleThreshold)
     {
         var session = details.Session;
+        var scope = ExamScopeRule.Normalize(session.ExamScope);
+        var requiredFields = ExamScopeRule.RequiredFields(scope);
+        var unrequestedFields = ExamScopeRule.UnrequestedFields(scope);
+        var includeTemp = ExamScopeRule.IncludesField(scope, "temperatureC");
+        var includeHr = ExamScopeRule.IncludesField(scope, "heartRateBpm");
+        var includeSpo2 = ExamScopeRule.IncludesField(scope, "spo2Percent");
+
         CapturedMetric? singleTemp = null, confirmedTemp = null;
         CapturedMetric? singleHr = null, confirmedHr = null;
         CapturedMetric? singleSpo2 = null, confirmedSpo2 = null;
@@ -148,64 +162,75 @@ public static class ExamResultSnapshotEvaluator
             if (r.ObjectDetected is not null)
                 latestObject = r.ObjectDetected;
 
-            // Surface temperature requires MLX90614 plausibility AND binary IR presence (HW-511).
-            if (r.TemperatureC is >= 25m and <= 45m && r.ObjectDetected == true)
+            // Only evaluate and accept measurements that belong to the requested examination scope.
+            // Out-of-scope sensor fields are never promoted into accepted or confirmed examination results.
+            if (includeTemp)
             {
-                var rounded = Math.Round(r.TemperatureC.Value, 1, MidpointRounding.AwayFromZero);
-                var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading");
-                singleTemp = metric;
-                if (prevTemp is not null && Math.Abs(r.TemperatureC.Value - prevTemp.Value) <= 1.5m)
-                    confirmedTemp = metric with { Provenance = "confirmed_stable" };
-                prevTemp = r.TemperatureC.Value;
-            }
-            else
-            {
-                prevTemp = null;
-            }
-
-            // MAX30100 optical pulse is physically independent of the separate HW-511 IR sensor.
-            if (r.HeartRateBpm is >= 30 and <= 220)
-            {
-                var metric = new CapturedMetric(r.HeartRateBpm.Value, r.Id, r.ReceivedAtUtc, "single_reading");
-                singleHr = metric;
-                if (prevHr is not null && Math.Abs(r.HeartRateBpm.Value - prevHr.Value) <= 15)
-                    confirmedHr = metric with { Provenance = "confirmed_stable" };
-                prevHr = r.HeartRateBpm.Value;
-            }
-            else
-            {
-                prevHr = null;
+                // Surface temperature requires MLX90614 plausibility AND binary IR presence (HW-511).
+                if (r.TemperatureC is >= 25m and <= 45m && r.ObjectDetected == true)
+                {
+                    var rounded = Math.Round(r.TemperatureC.Value, 1, MidpointRounding.AwayFromZero);
+                    var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading");
+                    singleTemp = metric;
+                    if (prevTemp is not null && Math.Abs(r.TemperatureC.Value - prevTemp.Value) <= 1.5m)
+                        confirmedTemp = metric with { Provenance = "confirmed_stable" };
+                    prevTemp = r.TemperatureC.Value;
+                }
+                else
+                {
+                    prevTemp = null;
+                }
             }
 
-            // MAX30100 optical SpO2 estimate is physically independent of HW-511 IR sensor.
-            if (r.Spo2Percent is >= 50m and <= 100m)
+            if (includeHr)
             {
-                var rounded = Math.Round(r.Spo2Percent.Value, 0, MidpointRounding.AwayFromZero);
-                var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading");
-                singleSpo2 = metric;
-                if (prevSpo2 is not null && Math.Abs(r.Spo2Percent.Value - prevSpo2.Value) <= 4m)
-                    confirmedSpo2 = metric with { Provenance = "confirmed_stable" };
-                prevSpo2 = r.Spo2Percent.Value;
+                // MAX30100 optical pulse is physically independent of the separate HW-511 IR sensor.
+                if (r.HeartRateBpm is >= 30 and <= 220)
+                {
+                    var metric = new CapturedMetric(r.HeartRateBpm.Value, r.Id, r.ReceivedAtUtc, "single_reading");
+                    singleHr = metric;
+                    if (prevHr is not null && Math.Abs(r.HeartRateBpm.Value - prevHr.Value) <= 15)
+                        confirmedHr = metric with { Provenance = "confirmed_stable" };
+                    prevHr = r.HeartRateBpm.Value;
+                }
+                else
+                {
+                    prevHr = null;
+                }
             }
-            else
+
+            if (includeSpo2)
             {
-                prevSpo2 = null;
+                // MAX30100 optical SpO2 estimate is physically independent of HW-511 IR sensor.
+                if (r.Spo2Percent is >= 50m and <= 100m)
+                {
+                    var rounded = Math.Round(r.Spo2Percent.Value, 0, MidpointRounding.AwayFromZero);
+                    var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading");
+                    singleSpo2 = metric;
+                    if (prevSpo2 is not null && Math.Abs(r.Spo2Percent.Value - prevSpo2.Value) <= 4m)
+                        confirmedSpo2 = metric with { Provenance = "confirmed_stable" };
+                    prevSpo2 = r.Spo2Percent.Value;
+                }
+                else
+                {
+                    prevSpo2 = null;
+                }
             }
         }
 
-        var temp = confirmedTemp ?? singleTemp;
-        var hr = confirmedHr ?? singleHr;
-        var spo2 = confirmedSpo2 ?? singleSpo2;
+        var temp = includeTemp ? (confirmedTemp ?? singleTemp) : null;
+        var hr = includeHr ? (confirmedHr ?? singleHr) : null;
+        var spo2 = includeSpo2 ? (confirmedSpo2 ?? singleSpo2) : null;
 
-        var missing = new List<string>(3);
-        if (temp is null) missing.Add("temperatureC");
-        if (hr is null) missing.Add("heartRateBpm");
-        if (spo2 is null) missing.Add("spo2Percent");
+        var missing = new List<string>(requiredFields.Count);
+        if (includeTemp && temp is null) missing.Add("temperatureC");
+        if (includeHr && hr is null) missing.Add("heartRateBpm");
+        if (includeSpo2 && spo2 is null) missing.Add("spo2Percent");
 
-        var confirmedFields = new List<string>(3);
-        if (confirmedTemp is not null) confirmedFields.Add("temperatureC");
-        if (confirmedHr is not null) confirmedFields.Add("heartRateBpm");
-        if (confirmedSpo2 is not null) confirmedFields.Add("spo2Percent");
+        var confirmedFields = new List<string>(requiredFields.Count);
+        if (includeTemp && confirmedTemp is not null) confirmedFields.Add("temperatureC");
+        if (includeHr && confirmedHr is not null) confirmedFields.Add("heartRateBpm");
+        if (includeSpo2 && confirmedSpo2 is not null) confirmedFields.Add("spo2Percent");
 
         var isActive = string.Equals(session.Status, "active", StringComparison.OrdinalIgnoreCase);
         var isLiveCurrent = isActive && latestReadingAt is not null && (nowUtc - latestReadingAt.Value) <= staleThreshold;
@@ -216,7 +241,7 @@ public static class ExamResultSnapshotEvaluator
             : hasAny
                 ? "partial"
                 : "empty";
-        var stabilityStatus = confirmedFields.Count == 3
+        var stabilityStatus = confirmedFields.Count == requiredFields.Count
             ? "confirmed_stable"
             : hasConfirmedStable
                 ? "partial_stable"
@@ -242,7 +267,10 @@ public static class ExamResultSnapshotEvaluator
             completionStatus,
             hasConfirmedStable,
             stabilityStatus,
-            confirmedFields);
+            confirmedFields,
+            scope,
+            requiredFields,
+            unrequestedFields);
     }
 }
 
@@ -251,6 +279,13 @@ public static class ExamScopeRule
     public const string Full = "full";
     public const string Temperature = "temperature";
     public const string Pulse = "pulse";
+
+    private static readonly string[] FullRequired = ["temperatureC", "heartRateBpm", "spo2Percent"];
+    private static readonly string[] TempRequired = ["temperatureC"];
+    private static readonly string[] PulseRequired = ["heartRateBpm", "spo2Percent"];
+    private static readonly string[] TempUnrequested = ["heartRateBpm", "spo2Percent"];
+    private static readonly string[] PulseUnrequested = ["temperatureC"];
+    private static readonly string[] NoneUnrequested = [];
 
     public static string Normalize(string? scope)
     {
@@ -262,6 +297,30 @@ public static class ExamScopeRule
             _ => Full
         };
     }
+
+    public static IReadOnlyList<string> RequiredFields(string? scope) => Normalize(scope) switch
+    {
+        Temperature => TempRequired,
+        Pulse => PulseRequired,
+        _ => FullRequired
+    };
+
+    public static IReadOnlyList<string> UnrequestedFields(string? scope) => Normalize(scope) switch
+    {
+        Temperature => TempUnrequested,
+        Pulse => PulseUnrequested,
+        _ => NoneUnrequested
+    };
+
+    public static bool IncludesField(string? scope, string field) => Normalize(scope) switch
+    {
+        Temperature => string.Equals(field, "temperatureC", StringComparison.Ordinal),
+        Pulse => string.Equals(field, "heartRateBpm", StringComparison.Ordinal) ||
+                 string.Equals(field, "spo2Percent", StringComparison.Ordinal),
+        _ => string.Equals(field, "temperatureC", StringComparison.Ordinal) ||
+             string.Equals(field, "heartRateBpm", StringComparison.Ordinal) ||
+             string.Equals(field, "spo2Percent", StringComparison.Ordinal)
+    };
 
     public static bool IsValidFilter(string? scope)
     {

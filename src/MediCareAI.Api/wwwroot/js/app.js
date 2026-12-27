@@ -744,12 +744,14 @@ export function mountApp(root, deps = {}) {
             {
               sessionId: rec.sessionId,
               deviceId: rec.deviceId,
+              examScope: rec.examScope,
               sessionStatus: rec.sessionStatus,
               startedAtUtc: rec.startedAtUtc,
               endedAtUtc: rec.endedAtUtc,
               surfaceTemperatureC: rec.surfaceTemperatureC,
               heartRateBpm: rec.heartRateBpm,
               spo2Percent: rec.spo2Percent,
+              unrequestedFields: rec.unrequestedFields,
             },
             deviceId,
           );
@@ -4758,9 +4760,23 @@ export function mountApp(root, deps = {}) {
     const badge = formatExamCompletionBadge(rec.completionStatus);
     const cmp = detail.previousComparison;
     const missingNames = (rec.missingFields ?? []).map(formatFieldName);
+    const unrequested = Array.isArray(rec.unrequestedFields)
+      ? rec.unrequestedFields
+      : rec.examScope === 'temperature'
+        ? ['heartRateBpm', 'spo2Percent']
+        : rec.examScope === 'pulse'
+          ? ['temperatureC']
+          : [];
+    const unrequestedNames = unrequested.map(formatFieldName);
 
-    const fmtVal = (metric, unit, decimals) =>
-      metric && metric.value != null ? formatMetricValue(Number(metric.value), unit, decimals) : 'غير متاح';
+    const fmtVal = (field, metric, unit, decimals) => {
+      if (unrequested.includes(field)) return 'غير مطلوب';
+      return metric && metric.value != null ? formatMetricValue(Number(metric.value), unit, decimals) : 'غير متاح';
+    };
+    const fmtSub = (field, metric) => {
+      if (unrequested.includes(field)) return 'خارج نطاق الفحص';
+      return metric ? formatUtcTimestamp(metric.capturedAtUtc) : 'غير متاح';
+    };
 
     return `<article class="personal-exam-detail" id="personal-exam-detail-card">
       <div class="summary-detail-head">
@@ -4774,26 +4790,31 @@ export function mountApp(root, deps = {}) {
       <div class="personal-exam-metrics">
         <div class="product-home-metric">
           <span>حرارة السطح</span>
-          <strong dir="ltr">${escapeHtml(fmtVal(rec.surfaceTemperatureC, '°C', 1))}</strong>
-          <small>${rec.surfaceTemperatureC ? escapeHtml(formatUtcTimestamp(rec.surfaceTemperatureC.capturedAtUtc)) : 'غير متاح'}</small>
+          <strong dir="${unrequested.includes('temperatureC') ? 'rtl' : 'ltr'}">${escapeHtml(fmtVal('temperatureC', rec.surfaceTemperatureC, '°C', 1))}</strong>
+          <small>${escapeHtml(fmtSub('temperatureC', rec.surfaceTemperatureC))}</small>
         </div>
         <div class="product-home-metric">
           <span>نبض القلب</span>
-          <strong dir="rtl">${escapeHtml(fmtVal(rec.heartRateBpm, 'نبضة/د', 0))}</strong>
-          <small>${rec.heartRateBpm ? escapeHtml(formatUtcTimestamp(rec.heartRateBpm.capturedAtUtc)) : 'غير متاح'}</small>
+          <strong dir="rtl">${escapeHtml(fmtVal('heartRateBpm', rec.heartRateBpm, 'نبضة/د', 0))}</strong>
+          <small>${escapeHtml(fmtSub('heartRateBpm', rec.heartRateBpm))}</small>
         </div>
         <div class="product-home-metric">
           <span>تشبع الأكسجين</span>
-          <strong dir="ltr">${escapeHtml(fmtVal(rec.spo2Percent, '%', 0))}</strong>
-          <small>${rec.spo2Percent ? escapeHtml(formatUtcTimestamp(rec.spo2Percent.capturedAtUtc)) : 'غير متاح'}</small>
+          <strong dir="${unrequested.includes('spo2Percent') ? 'rtl' : 'ltr'}">${escapeHtml(fmtVal('spo2Percent', rec.spo2Percent, '%', 0))}</strong>
+          <small>${escapeHtml(fmtSub('spo2Percent', rec.spo2Percent))}</small>
         </div>
       </div>
 
       ${
         missingNames.length > 0
           ? `<div class="alert alert-warn" role="status">
-              <strong>قياسات غير متاحة:</strong> ${escapeHtml(missingNames.join('، '))} — لا يُفترض غياب القياس صفرًا أو قيمة طبيعية.
+              <strong>قياسات مطلوبة غير متاحة:</strong> ${escapeHtml(missingNames.join('، '))} — لا يُفترض غياب القياس صفرًا أو قيمة طبيعية.
             </div>`
+          : ''
+      }
+      ${
+        unrequestedNames.length > 0
+          ? `<p class="muted-text">مؤشرات لم تُطلب ضمن نطاق هذا الفحص: ${escapeHtml(unrequestedNames.join('، '))}.</p>`
           : ''
       }
 
@@ -5072,7 +5093,7 @@ export function mountApp(root, deps = {}) {
 
         <label class="voice-toggle">
           <input type="checkbox" id="profile-share-ai" ${p?.shareWithAiConsent ? 'checked' : ''} />
-          <span>موافقة صريحة: السماح بتضمين الملاحظات الصحية المجهّلة فقط (دون الاسم أو تاريخ الميلاد) لتحسين التوعية مع المساعد الذكي (مُعطّل افتراضيًا).</span>
+          <span>موافقة صريحة: السماح بإرسال العمر والملاحظات الصحية الاختيارية (الحالات المزمنة، الحساسيات، الأدوية) إلى مزود الذكاء الاصطناعي الخارجي لتحسين التوعية. يتم استبعاد اسم المستخدم والاسم المفضّل وتاريخ الميلاد تلقائيًا، ويُرجى تجنّب كتابة بيانات تعريفية شخصية داخل النصوص الحرة (مُعطّل افتراضيًا).</span>
         </label>
 
         <div class="health-profile-actions">

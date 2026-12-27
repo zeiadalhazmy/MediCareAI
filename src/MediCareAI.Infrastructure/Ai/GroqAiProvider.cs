@@ -460,6 +460,17 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
         }
         else if (snapshot is not null)
         {
+            var scope = ExamScopeRule.Normalize(snapshot.ExamScope);
+            var reqFields = snapshot.RequiredFields ?? ExamScopeRule.RequiredFields(scope);
+            var unreqFields = snapshot.UnrequestedFields ?? ExamScopeRule.UnrequestedFields(scope);
+            var includeTemp = ExamScopeRule.IncludesField(scope, "temperatureC");
+            var includeHr = ExamScopeRule.IncludesField(scope, "heartRateBpm");
+            var includeSpo2 = ExamScopeRule.IncludesField(scope, "spo2Percent");
+
+            sb.AppendLine($"- examScope: {scope}");
+            sb.AppendLine($"- requiredExamFields: {string.Join(", ", reqFields)}");
+            if (unreqFields.Count > 0)
+                sb.AppendLine($"- unrequestedOutOfScopeFields: {string.Join(", ", unreqFields)} (do NOT treat these as missing or failed)");
             sb.AppendLine($"- acceptedMeasurementsAvailable: {(snapshot.HasAnyAcceptedMeasurement ? "true" : "false")}");
             sb.AppendLine($"- confirmedStableAvailable: {(snapshot.HasConfirmedStableMeasurement ? "true" : "false")}");
             sb.AppendLine($"- stabilityStatus: {snapshot.StabilityStatus}");
@@ -472,17 +483,23 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
                 var endedMins = Math.Max(0, (int)Math.Round((nowUtc - snapshot.EndedAtUtc.Value).TotalMinutes));
                 sb.AppendLine($"- examCompletedMinutesAgo: {endedMins}");
             }
-            sb.AppendLine(snapshot.SurfaceTemperatureC is not null
-                ? $"- acceptedSurfaceTemperatureC: {snapshot.SurfaceTemperatureC.Value.ToString("0.0", CultureInfo.InvariantCulture)} °C (surface only — NOT core body temp; quality={snapshot.SurfaceTemperatureC.Provenance}; capturedUtc={snapshot.SurfaceTemperatureC.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
-                : "- surfaceTemperatureC: missing (not yet measured)");
-            sb.AppendLine(snapshot.HeartRateBpm is not null
-                ? $"- acceptedHeartRateBpm: {snapshot.HeartRateBpm.Value.ToString("0", CultureInfo.InvariantCulture)} bpm (experimental MAX30100; quality={snapshot.HeartRateBpm.Provenance}; capturedUtc={snapshot.HeartRateBpm.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
-                : "- heartRateBpm: missing (not yet measured)");
-            sb.AppendLine(snapshot.Spo2Percent is not null
-                ? $"- acceptedSpo2Percent: {snapshot.Spo2Percent.Value.ToString("0", CultureInfo.InvariantCulture)} % (experimental MAX30100; quality={snapshot.Spo2Percent.Provenance}; capturedUtc={snapshot.Spo2Percent.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
-                : "- spo2Percent: missing (not yet measured)");
+            sb.AppendLine(!includeTemp
+                ? "- surfaceTemperatureC: not_requested (out of scope for this exam)"
+                : snapshot.SurfaceTemperatureC is not null
+                    ? $"- acceptedSurfaceTemperatureC: {snapshot.SurfaceTemperatureC.Value.ToString("0.0", CultureInfo.InvariantCulture)} °C (surface only — NOT core body temp; quality={snapshot.SurfaceTemperatureC.Provenance}; capturedUtc={snapshot.SurfaceTemperatureC.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
+                    : "- surfaceTemperatureC: missing (required in scope, not yet measured)");
+            sb.AppendLine(!includeHr
+                ? "- heartRateBpm: not_requested (out of scope for this exam)"
+                : snapshot.HeartRateBpm is not null
+                    ? $"- acceptedHeartRateBpm: {snapshot.HeartRateBpm.Value.ToString("0", CultureInfo.InvariantCulture)} bpm (experimental MAX30100; quality={snapshot.HeartRateBpm.Provenance}; capturedUtc={snapshot.HeartRateBpm.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
+                    : "- heartRateBpm: missing (required in scope, not yet measured)");
+            sb.AppendLine(!includeSpo2
+                ? "- spo2Percent: not_requested (out of scope for this exam)"
+                : snapshot.Spo2Percent is not null
+                    ? $"- acceptedSpo2Percent: {snapshot.Spo2Percent.Value.ToString("0", CultureInfo.InvariantCulture)} % (experimental MAX30100; quality={snapshot.Spo2Percent.Provenance}; capturedUtc={snapshot.Spo2Percent.CapturedAtUtc.ToString("O", CultureInfo.InvariantCulture)})"
+                    : "- spo2Percent: missing (required in scope, not yet measured)");
             if (snapshot.MissingFields.Count > 0)
-                sb.AppendLine($"- missingExamFields: {string.Join(", ", snapshot.MissingFields)}");
+                sb.AppendLine($"- missingRequiredExamFields: {string.Join(", ", snapshot.MissingFields)}");
             sb.AppendLine("- hardwareScope: MLX90614 surface IR temperature, MAX30100 experimental pulse/SpO2, binary IR presence ONLY (no blood pressure, ECG, or glucose sensors)");
         }
 
@@ -531,7 +548,7 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
         if (context.OptionalHealthProfile is { } prof)
         {
             sb.AppendLine();
-            sb.AppendLine("Optional User-Consented General Health Notes (anonymized, no PII; CONTEXT ONLY — never prescribe or diagnose):");
+            sb.AppendLine("Optional User-Consented Health Profile Notes (structured identifiers such as username, name, and birth date excluded; user-authored free text; CONTEXT ONLY — never prescribe or diagnose):");
             if (prof.AgeYears.HasValue)
                 sb.AppendLine($"- ageYears: {prof.AgeYears.Value}");
             if (!string.IsNullOrWhiteSpace(prof.ChronicConditions))

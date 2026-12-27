@@ -262,7 +262,8 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             summarySection,
             detail.PreviousComparison,
             detail.Record.MissingFields,
-            EducationalReportDisclaimerAr);
+            EducationalReportDisclaimerAr,
+            detail.Record.UnrequestedFields);
     }
 
     public UserHealthProfile? GetHealthProfile(string ownerUsername)
@@ -307,8 +308,9 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
     }
 
     /// <summary>
-    /// Returns anonymized optional health context ONLY when the user explicitly enabled
-    /// ShareWithAiConsent; NEVER includes username, preferredName, or birthDate.
+    /// Returns optional user-consented health profile context ONLY when ShareWithAiConsent is explicitly enabled.
+    /// Excludes structured identifiers (username, preferredName, birthDate), though free-text notes remain
+    /// user-authored and are NOT claimed to be fully anonymized.
     /// </summary>
     public OptionalHealthProfileAiContext? GetOptionalAiProfileContext(string ownerUsername)
     {
@@ -332,6 +334,9 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
 
     private ExamComparison? FindPreviousComparison(string owner, HealthExamRecordSummary current, DateTimeOffset nowUtc)
     {
+        if (!current.HasConfirmedStableMeasurement)
+            return null;
+
         var anchorTime = current.EndedAtUtc ?? current.StartedAtUtc;
         var earlierCompleted = store.Sessions(null, owner, includeUnownedLegacy: false)
             .Where(s => s.Id != current.SessionId &&
@@ -350,9 +355,10 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             if (!prevSnap.HasConfirmedStableMeasurement)
                 continue;
             var prevRec = ProjectSummary(prevDetails.Session, prevSnap, 0);
-            var tempDelta = ComputeDelta(current.SurfaceTemperatureC?.Value, prevRec.SurfaceTemperatureC?.Value, 1);
-            var hrDelta = ComputeDelta(current.HeartRateBpm?.Value, prevRec.HeartRateBpm?.Value, 0);
-            var spo2Delta = ComputeDelta(current.Spo2Percent?.Value, prevRec.Spo2Percent?.Value, 0);
+            var tempDelta = ComputeDelta(current.SurfaceTemperatureC, prevRec.SurfaceTemperatureC, 1, "°C");
+            var hrDelta = ComputeDelta(current.HeartRateBpm, prevRec.HeartRateBpm, 0, "نبضة/د");
+            var spo2Delta = ComputeDelta(current.Spo2Percent, prevRec.Spo2Percent, 0, "%");
+            // Skip historical exams that share zero confirmed comparable metrics with the current exam.
             if (tempDelta is null && hrDelta is null && spo2Delta is null)
                 continue;
             return new ExamComparison(prevRec.SessionId, prevSession.EndedAtUtc!.Value, tempDelta, hrDelta, spo2Delta);
@@ -360,49 +366,78 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         return null;
     }
 
-    private static ExamMetricDelta? ComputeDelta(decimal? current, decimal? previous, int decimals)
+    private static ExamMetricDelta? ComputeDelta(CapturedMetric? current, CapturedMetric? previous, int decimals, string unit)
     {
-        if (current is null && previous is null) return null;
-        decimal? delta = current is not null && previous is not null
-            ? Math.Round(current.Value - previous.Value, decimals, MidpointRounding.AwayFromZero)
-            : null;
-        return new ExamMetricDelta(current, previous, delta);
+        // Only compare shared, confirmed measurements; never fabricate deltas or substitute missing values with 0.
+        if (current is null || previous is null) return null;
+        var delta = Math.Round(current.Value - previous.Value, decimals, MidpointRounding.AwayFromZero);
+        return new ExamMetricDelta(
+            current.Value,
+            previous.Value,
+            delta,
+            current.CapturedAtUtc,
+            previous.CapturedAtUtc,
+            unit);
     }
 
     private static HealthExamRecordSummary ProjectSummary(ExamSession session, ExamResultSnapshot snapshot, int linkedSummaryCount)
     {
-        // Authoritative confirmed-only values: never promote unconfirmed single_reading to confirmed,
-        // and never substitute 0 for missing metrics!
-        var confirmedTemp = IsConfirmed(snapshot.SurfaceTemperatureC) ? snapshot.SurfaceTemperatureC : null;
-        var confirmedHr = IsConfirmed(snapshot.HeartRateBpm) ? snapshot.HeartRateBpm : null;
-        var confirmedSpo2 = IsConfirmed(snapshot.Spo2Percent) ? snapshot.Spo2Percent : null;
+        // Authoritative scope-aware, confirmed-only values:
+        // - Never accept out-of-scope measurements into exam results.
+        // - Never promote unconfirmed single_reading to confirmed.
+        // - Never substitute 0 for missing metrics.
+        // - Compute completion strictly against the requested scope's required fields.
+        var scope = ExamScopeRule.Normalize(session.ExamScope);
+        var requiredFields = ExamScopeRule.RequiredFields(scope);
+        var unrequestedFields = ExamScopeRule.UnrequestedFields(scope);
+        var includeTemp = ExamScopeRule.IncludesField(scope, "temperatureC");
+        var includeHr = ExamScopeRule.IncludesField(scope, "heartRateBpm");
+        var includeSpo2 = ExamScopeRule.IncludesField(scope, "spo2Percent");
 
-        var missingConfirmed = new List<string>(3);
-        if (confirmedTemp is null) missingConfirmed.Add("temperatureC");
-        if (confirmedHr is null) missingConfirmed.Add("heartRateBpm");
-        if (confirmedSpo2 is null) missingConfirmed.Add("spo2Percent");
+        var confirmedTemp = includeTemp && IsConfirmed(snapshot.SurfaceTemperatureC) ? snapshot.SurfaceTemperatureC : null;
+        var confirmedHr = includeHr && IsConfirmed(snapshot.HeartRateBpm) ? snapshot.HeartRateBpm : null;
+        var confirmedSpo2 = includeSpo2 && IsConfirmed(snapshot.Spo2Percent) ? snapshot.Spo2Percent : null;
 
-        var confirmedFields = snapshot.ConfirmedFields ?? [];
+        var missingConfirmed = new List<string>(requiredFields.Count);
+        var confirmedFields = new List<string>(requiredFields.Count);
+
+        if (includeTemp)
+        {
+            if (confirmedTemp is not null) confirmedFields.Add("temperatureC");
+            else missingConfirmed.Add("temperatureC");
+        }
+        if (includeHr)
+        {
+            if (confirmedHr is not null) confirmedFields.Add("heartRateBpm");
+            else missingConfirmed.Add("heartRateBpm");
+        }
+        if (includeSpo2)
+        {
+            if (confirmedSpo2 is not null) confirmedFields.Add("spo2Percent");
+            else missingConfirmed.Add("spo2Percent");
+        }
+
+        var hasConfirmed = confirmedFields.Count > 0;
         var completionStatus = string.Equals(session.Status, "cancelled", StringComparison.OrdinalIgnoreCase)
             ? "cancelled"
             : string.Equals(session.Status, "active", StringComparison.OrdinalIgnoreCase)
                 ? "active"
-                : confirmedFields.Count == 3
+                : confirmedFields.Count == requiredFields.Count
                     ? "complete"
-                    : confirmedFields.Count > 0
+                    : hasConfirmed
                         ? "partial"
                         : "empty";
 
         return new HealthExamRecordSummary(
             session.Id,
             session.DeviceId,
-            ExamScopeRule.Normalize(session.ExamScope),
+            scope,
             session.Status,
             session.StartedAtUtc,
             session.EndedAtUtc,
             completionStatus,
             snapshot.StabilityStatus,
-            snapshot.HasConfirmedStableMeasurement,
+            hasConfirmed,
             confirmedTemp,
             confirmedHr,
             confirmedSpo2,
@@ -410,7 +445,8 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             confirmedFields,
             snapshot.TotalReadings,
             session.Source,
-            linkedSummaryCount);
+            linkedSummaryCount,
+            unrequestedFields);
     }
 
     private static bool IsConfirmed(CapturedMetric? metric) =>

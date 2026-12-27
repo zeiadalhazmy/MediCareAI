@@ -293,8 +293,15 @@ def main() -> int:
                 assert hb_focus_online["start"] == 4 and hb_focus_online["end"] == 4
                 hb_input.fill("")
 
-        # Verify Admin #new-device-id keeps focus, caret, and text during live SignalR ReadingReceived
+        # Verify Admin #new-device-id keeps focus, caret, and text during live owner-scoped SignalR ReadingReceived
         if device_key:
+            adm_sess_resp = context.request.post(
+                f"{base_url}/api/v1/simulation/sessions",
+                headers={"Origin": base_url, "Content-Type": "application/json"},
+                data=json.dumps({"deviceId": args.device_id, "scope": "full"}),
+            )
+            assert adm_sess_resp.status == 201, f"Admin focus-test session start failed: {adm_sess_resp.status}"
+            adm_focus_sid = adm_sess_resp.json()["id"]
             page.locator("[data-action='history-view'][data-view='device']").click()
             dev_input = page.locator("#new-device-id")
             dev_input.click()
@@ -310,6 +317,7 @@ def main() -> int:
                 headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
                 data=json.dumps({
                     "deviceId": args.device_id,
+                    "sessionId": adm_focus_sid,
                     "temperatureC": 36.6,
                     "heartRateBpm": 72,
                     "spo2Percent": 99,
@@ -335,6 +343,11 @@ def main() -> int:
             assert dev_check["value"] == "draft-dev-99", f"Device input text mutated: {dev_check}"
             assert dev_check["start"] == 5 and dev_check["end"] == 5, f"Device caret moved: {dev_check}"
             dev_input.fill("")
+            fin_adm = context.request.post(
+                f"{base_url}/api/v1/simulation/sessions/{adm_focus_sid}/finish",
+                headers={"Origin": base_url},
+            )
+            assert fin_adm.status == 200
 
         # 3. Late device registration key isolation across Logout -> User switch (R03-FIX-01)
         page.evaluate("""

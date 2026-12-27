@@ -74,10 +74,14 @@ public sealed class FakeAiProvider : IAiProvider
         else
         {
             var snapshot = context.Snapshot;
+            var scope = ExamScopeRule.Normalize(context.Session.ExamScope);
+            var includeTemp = ExamScopeRule.IncludesField(scope, "temperatureC");
+            var includeHr = ExamScopeRule.IncludesField(scope, "heartRateBpm");
+            var includeSpo2 = ExamScopeRule.IncludesField(scope, "spo2Percent");
             var measurements = new List<string>();
-            var tempVal = latest.TemperatureC ?? snapshot?.SurfaceTemperatureC?.Value;
-            var hrVal = latest.HeartRateBpm ?? (snapshot?.HeartRateBpm is not null ? (int)snapshot.HeartRateBpm.Value : (int?)null);
-            var spo2Val = latest.Spo2Percent ?? snapshot?.Spo2Percent?.Value;
+            var tempVal = includeTemp ? (snapshot?.SurfaceTemperatureC?.Value ?? latest.TemperatureC) : null;
+            var hrVal = includeHr ? (snapshot?.HeartRateBpm is not null ? (int)snapshot.HeartRateBpm.Value : latest.HeartRateBpm) : null;
+            var spo2Val = includeSpo2 ? (snapshot?.Spo2Percent?.Value ?? latest.Spo2Percent) : null;
 
             if (tempVal is not null)
                 measurements.Add($"حرارة السطح {tempVal.Value.ToString("0.0", CultureInfo.InvariantCulture)}°C");
@@ -85,7 +89,7 @@ public sealed class FakeAiProvider : IAiProvider
                 measurements.Add($"معدل النبض {hrVal.Value} نبضة/دقيقة");
             if (spo2Val is not null)
                 measurements.Add($"تقدير تشبع الأكسجين {spo2Val.Value.ToString("0.#", CultureInfo.InvariantCulture)}%");
-            if (latest.ObjectDetected is not null)
+            if (includeTemp && latest.ObjectDetected is not null)
                 measurements.Add(latest.ObjectDetected.Value ? "اكتشاف جسم: نعم" : "اكتشاف جسم: لا");
 
             sb.Append("آخر قراءة تجريبية مسجلة: ");

@@ -167,13 +167,14 @@ public sealed class RealtimeEventBus : IRealtimeEventBus
     {
         if (reading.SessionId.HasValue)
         {
-            // Session-bound readings are strictly isolated to the session owner (or legacy admin-key if unattributed).
+            // Session-bound readings are strictly isolated to the session owner (or legacy X-Admin-Key if pre-P23 unowned).
             Enqueue("ReadingReceived", reading, sessionOwnerUsername, allowLegacyAdminKey: string.IsNullOrWhiteSpace(sessionOwnerUsername));
         }
         else
         {
-            // Unattached hardware diagnostic reading (not bound to any user's personal exam session).
-            Enqueue("ReadingReceived", reading, targetOwnerUsername: null, allowLegacyAdminKey: false);
+            // P23-R01: Unattached physiological measurements (SessionId == null) have no verified user owner.
+            // NEVER broadcast to ordinary web users or web cookie admins; route ONLY to explicit local X-Admin-Key maintenance connections.
+            Enqueue("ReadingReceived", reading, targetOwnerUsername: null, allowLegacyAdminKey: true);
         }
     }
 
@@ -206,8 +207,7 @@ public sealed class RealtimeBroadcaster(
                 try
                 {
                     auth.PurgeExpiredSessions();
-                    var isOwnerScoped = evt.Method is "SessionChanged" ||
-                        (evt.Method == "ReadingReceived" && (evt.TargetOwnerUsername is not null || evt.AllowLegacyAdminKey));
+                    var isOwnerScoped = evt.Method is "SessionChanged" or "ReadingReceived";
                     if (isOwnerScoped)
                     {
                         var targetConnections = registry.GetAuthorizedConnectionIds(evt.TargetOwnerUsername, evt.AllowLegacyAdminKey);
@@ -218,6 +218,7 @@ public sealed class RealtimeBroadcaster(
                     }
                     else
                     {
+                        // Non-sensitive hardware connectivity metadata (DeviceChanged) only.
                         var excluded = registry.GetAbortedConnectionIds();
                         var clients = excluded.Count == 0 ? hub.Clients.All : hub.Clients.AllExcept(excluded);
                         await clients.SendAsync(evt.Method, evt.Payload, stoppingToken);

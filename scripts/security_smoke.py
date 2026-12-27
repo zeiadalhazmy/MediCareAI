@@ -551,31 +551,31 @@ def main():
         u_evt = recv_signalr_event(ws_user, "ReadingReceived")
         assert u_evt["deviceId"] == dev_id and u_evt["heartRateBpm"] == 81
 
-        # Unattached hardware diagnostic reading reaches both active authenticated connections.
+        # P23-R01 privacy closure: unattached physiological reading (sessionId=None) MUST NOT reach
+        # ws_user or ws_admin as ReadingReceived (nor appear in REST /latest or /history for web accounts);
+        # only non-sensitive DeviceChanged connectivity metadata is broadcast.
         mqtt_publish(
             mqtt_client,
             dev_id,
             {"deviceId": dev_id, "temperatureC": 36.9, "heartRateBpm": 77, "spo2Percent": 99, "objectDetected": True},
             accepted=True,
         )
-        a_diag = recv_signalr_event(ws_admin, "ReadingReceived")
-        assert a_diag["deviceId"] == dev_id and a_diag["heartRateBpm"] == 77 and a_diag.get("sessionId") is None
-        u_diag = recv_signalr_event(ws_user, "ReadingReceived")
-        assert u_diag["deviceId"] == dev_id and u_diag["heartRateBpm"] == 77 and u_diag.get("sessionId") is None
+        a_conn = recv_signalr_event(ws_admin, "DeviceChanged")
+        assert a_conn["deviceId"] == dev_id and a_conn["connectionStatus"] == "online"
+        u_conn = recv_signalr_event(ws_user, "DeviceChanged")
+        assert u_conn["deviceId"] == dev_id and u_conn["connectionStatus"] == "online"
+        https_req(f"{API}/simulation/readings/{dev_id}/latest", headers={"Cookie": admin_cookie}, expected=404)
+        _, a_hist, _ = https_req(f"{API}/simulation/readings/{dev_id}/history?limit=10", headers={"Cookie": admin_cookie}, expected=200)
+        assert len(a_hist) == 0, f"Unattached physiological reading leaked to web admin /history: {a_hist}"
 
         # 8. Logout while WSS is open: invalidates user cookie & aborts ws_user immediately,
-        # while the other valid user's open WSS (ws_admin) continues receiving authorized events!
+        # while the other valid user's open WSS (ws_admin) continues receiving authorized DeviceChanged events!
         https_req(f"{API}/auth/logout", headers=user_headers, method="POST", expected=204)
 
-        mqtt_publish(
-            mqtt_client,
-            dev_id,
-            {"deviceId": dev_id, "temperatureC": 37.2, "heartRateBpm": 84, "spo2Percent": 98, "objectDetected": True},
-            accepted=True,
-        )
-        assert_ws_closed_without_event(ws_user, "ReadingReceived")
-        a_evt_after = recv_signalr_event(ws_admin, "ReadingReceived")
-        assert a_evt_after["deviceId"] == dev_id and a_evt_after["heartRateBpm"] == 84
+        https_req(f"{API}/simulation/devices/{dev_id}/heartbeat", headers=dev_headers, method="POST", expected=200)
+        assert_ws_closed_without_event(ws_user, "DeviceChanged")
+        a_evt_after = recv_signalr_event(ws_admin, "DeviceChanged")
+        assert a_evt_after["deviceId"] == dev_id and a_evt_after["connectionStatus"] == "online"
 
         https_req(f"{API}/auth/me", headers={"Cookie": user_cookie}, expected=401)
         https_req(f"{API}/devices", headers={"Cookie": user_cookie}, expected=401)

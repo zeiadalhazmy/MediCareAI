@@ -2771,28 +2771,72 @@ test('P23 (Track C & E): SVG health charts preserve null gaps on separate scales
   assert.ok(cmpHtml.includes('غير متاح') && cmpHtml.includes('غير قابل للمقارنة'));
   assert.ok(cmpHtml.includes('+0.4 °C'));
 
-  // Arabic RTL report renders identity, disclaimer, missing fields, and escapes XSS cleanly
+  // Arabic RTL report renders identity, disclaimer, distinguishes unrequested vs missing metrics, and escapes XSS cleanly
   const reportHtml = renderHealthReportDocument({
     productNameAr: 'يرعاني',
     productSloganAr: 'نرعاك بين أهلك',
     generatedAtUtc: '2026-12-27T09:00:00Z',
     exam: {
       examScope: 'temperature',
-      completionStatus: 'partial',
+      completionStatus: 'complete',
       startedAtUtc: '2026-12-27T08:50:00Z',
       endedAtUtc: '2026-12-27T08:52:00Z',
       surfaceTemperatureC: { value: 36.8, capturedAtUtc: '2026-12-27T08:51:00Z', provenance: 'confirmed_stable' },
       heartRateBpm: null,
       spo2Percent: null,
+      unrequestedFields: ['heartRateBpm', 'spo2Percent'],
     },
     userProfile: { displayName: '<script>xss</script>أحمد', ageYears: 45 },
     reportedSymptoms: ['صداع'],
     linkedConversationSummary: null,
     previousComparison: null,
-    missingMetrics: ['heartRateBpm', 'spo2Percent'],
+    missingMetrics: [],
+    unrequestedMetrics: ['heartRateBpm', 'spo2Percent'],
     educationalDisclaimerAr: 'نموذج جامعي تعليمي لا يُعد تشخيصًا طبيًا.',
   });
   assert.ok(reportHtml.includes('dir="rtl"') && reportHtml.includes('يرعاني') && reportHtml.includes('نرعاك بين أهلك'));
-  assert.ok(reportHtml.includes('36.8 °C') && reportHtml.includes('القياسات غير المتاحة'));
+  assert.ok(reportHtml.includes('36.8 °C') && reportHtml.includes('غير مطلوب في هذا الفحص'));
+  assert.equal(reportHtml.includes('قياسات مطلوبة غير متاحة'), false, 'Complete temperature-only exam must not show missing-required warning');
   assert.equal(reportHtml.includes('<script>'), false, 'Report must escape user profile strings against XSS');
+});
+
+test('P23-R01: validateConfirmedCompletedSnapshot enforces exam scope and rejects out-of-scope measurements', async () => {
+  const { validateConfirmedCompletedSnapshot } = await import('../../src/MediCareAI.Api/wwwroot/js/examNarration.js');
+
+  const tempOnlyWithOutOfScope = validateConfirmedCompletedSnapshot(
+    {
+      sessionId: 'sess-temp-1',
+      deviceId: 'esp32-1',
+      examScope: 'temperature',
+      sessionStatus: 'completed',
+      startedAtUtc: '2026-12-27T08:00:00Z',
+      endedAtUtc: '2026-12-27T08:02:00Z',
+      surfaceTemperatureC: { value: 36.9, provenance: 'confirmed_stable' },
+      heartRateBpm: { value: 88, provenance: 'confirmed_stable' },
+      spo2Percent: { value: 98, provenance: 'confirmed_stable' },
+    },
+    'esp32-1',
+  );
+  assert.equal(tempOnlyWithOutOfScope.valid, true);
+  assert.equal(tempOnlyWithOutOfScope.record.values.temperatureC, 36.9);
+  assert.equal(tempOnlyWithOutOfScope.record.values.heartRateBpm, null, 'Out-of-scope HR must be excluded');
+  assert.equal(tempOnlyWithOutOfScope.record.values.spo2Percent, null, 'Out-of-scope SpO2 must be excluded');
+  assert.deepEqual(tempOnlyWithOutOfScope.record.missingFields, []);
+  assert.deepEqual(tempOnlyWithOutOfScope.record.unrequestedFields, ['heartRateBpm', 'spo2Percent']);
+
+  const pulseOnlyWithOnlyOutOfScopeTemp = validateConfirmedCompletedSnapshot(
+    {
+      sessionId: 'sess-pulse-empty',
+      deviceId: 'esp32-1',
+      examScope: 'pulse',
+      sessionStatus: 'completed',
+      startedAtUtc: '2026-12-27T08:10:00Z',
+      endedAtUtc: '2026-12-27T08:12:00Z',
+      surfaceTemperatureC: { value: 36.8, provenance: 'confirmed_stable' },
+      heartRateBpm: null,
+      spo2Percent: null,
+    },
+    'esp32-1',
+  );
+  assert.equal(pulseOnlyWithOnlyOutOfScopeTemp.valid, false, 'Out-of-scope temp alone must NOT make pulse exam confirmed');
 });

@@ -389,6 +389,80 @@ def main() -> int:
 
                 st, p1_done, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{p1_sid}/finish", {}, cookie=p1_cookie, origin=base_url)
                 assert st == 200 and p1_done["status"] == "completed"
+
+                # P23-R01 (Item 3): Unattached physiological reading (sessionId=None) on shared ESP32 MUST NOT
+                # broadcast ReadingReceived to patient1, patient2, or web cookie admin, and MUST NOT appear in
+                # REST /latest or /history for web accounts — while non-sensitive DeviceChanged connectivity and
+                # explicit local X-Admin-Key maintenance remain preserved!
+                _ = drain_signalr_events(ws_p1, 0.25)
+                _ = drain_signalr_events(ws_p2, 0.25)
+                _ = drain_signalr_events(ws_admin, 0.25)
+
+                st_neg_ak, neg_ak, _ = http_json("POST", f"{base_url}/hubs/simulation/negotiate?negotiateVersion=1", {}, headers=admin_key_hdr)
+                assert st_neg_ak == 200
+                ws_ak = ws_connect(
+                    f"{base_url.replace('http://', 'ws://', 1)}/hubs/simulation?id={urllib.parse.quote(neg_ak['connectionToken'], safe='')}",
+                    additional_headers=admin_key_hdr,
+                    open_timeout=10,
+                )
+                ws_ak.send(json.dumps({"protocol": "json", "version": 1}) + RS)
+                ws_ak.recv(timeout=5)
+                try:
+                    st, unatt_r, _ = http_json(
+                        "POST",
+                        f"{base_url}/api/v1/simulation/readings",
+                        {
+                            "deviceId": "esp32-shared-p23",
+                            "measurementId": "p23-r01-unattached-1",
+                            "temperatureC": 37.3,
+                            "heartRateBpm": 86,
+                            "spo2Percent": 97,
+                            "objectDetected": True,
+                        },
+                        headers=dev_hdr,
+                    )
+                    assert st == 200 and unatt_r["sessionId"] is None
+                    unatt_id = unatt_r["id"]
+
+                    p1_unatt = drain_signalr_events(ws_p1, 0.6)
+                    p2_unatt = drain_signalr_events(ws_p2, 0.6)
+                    adm_unatt = drain_signalr_events(ws_admin, 0.6)
+                    ak_unatt = drain_signalr_events(ws_ak, 0.8)
+
+                    for who, evts in [("patient1", p1_unatt), ("patient2", p2_unatt), ("admin_p23", adm_unatt)]:
+                        assert not any(e.get("target") == "ReadingReceived" for e in evts), (
+                            f"P23-R01 privacy violation: unattached physiological reading leaked over SignalR to {who}: {evts}"
+                        )
+                        assert any(e.get("target") == "DeviceChanged" for e in evts), (
+                            f"Expected non-sensitive DeviceChanged connectivity event for {who}: {evts}"
+                        )
+                    assert any(
+                        e.get("target") == "ReadingReceived" and e["arguments"][0]["id"] == unatt_id
+                        for e in ak_unatt
+                    ), f"Expected explicit local X-Admin-Key connection to receive unattached reading: {ak_unatt}"
+                finally:
+                    ws_ak.close()
+
+                # Verify REST /latest and /history block unattached readings for ALL web accounts,
+                # while explicit local X-Admin-Key still sees unattached reading (and NEVER patient1's owned reading!)
+                for ck, uname in [(p1_cookie, "patient1"), (p2_cookie, "patient2"), (admin_cookie, "admin_p23")]:
+                    st, hist_u, _ = http_json("GET", f"{base_url}/api/v1/simulation/readings/esp32-shared-p23/history?limit=20", cookie=ck)
+                    assert st == 200 and not any(r.get("id") == unatt_id for r in hist_u), (
+                        f"P23-R01 privacy violation: unattached reading leaked in /history to {uname}: {hist_u}"
+                    )
+                    st_lat, lat_u, _ = http_json("GET", f"{base_url}/api/v1/simulation/readings/esp32-shared-p23/latest", cookie=ck)
+                    if uname == "patient1":
+                        assert st_lat == 200 and lat_u["sessionId"] == p1_sid and lat_u["id"] != unatt_id
+                    else:
+                        assert st_lat == 404, f"P23-R01 privacy violation: {uname} got HTTP {st_lat} on /latest: {lat_u}"
+
+                st_ak_lat, ak_lat, _ = http_json("GET", f"{base_url}/api/v1/simulation/readings/esp32-shared-p23/latest", headers=admin_key_hdr)
+                assert st_ak_lat == 200 and ak_lat["id"] == unatt_id
+                st_ak_hist, ak_hist, _ = http_json("GET", f"{base_url}/api/v1/simulation/readings/esp32-shared-p23/history?limit=20", headers=admin_key_hdr)
+                assert st_ak_hist == 200 and any(r.get("id") == unatt_id for r in ak_hist)
+                assert not any(r.get("sessionId") == p1_sid for r in ak_hist), (
+                    f"X-Admin-Key must STILL never see patient1's owned session readings: {ak_hist}"
+                )
             finally:
                 ws_p1.close()
                 ws_p2.close()
@@ -518,10 +592,84 @@ def main() -> int:
             prompt_opt_in = json.dumps(MockGroqHandler.requests_log[-1], ensure_ascii=False)
             assert "ضغط دم خفيف" in prompt_opt_in and "حساسية البنسلين" in prompt_opt_in
             assert "أبو أحمد" not in prompt_opt_in and "1972-04-15" not in prompt_opt_in and "patient1" not in prompt_opt_in
-            print("[PASS] 3. Personal Health Profile CRUD, isolation, default-OFF Groq protection, and PII scrubbing verified")
+            assert "anonymized, no PII" not in prompt_opt_in, "Prompt must not claim full anonymization of user free text"
+            print("[PASS] 3. Personal Health Profile CRUD, isolation, default-OFF Groq protection, and structured-ID exclusion verified")
 
-            # 4. Track B + C: Add a partial temperature-only exam + a cancelled exam + 8 empty completed exams (>6!)
-            #    so we verify BOTH >6-session latest-confirmed accuracy AND analytics gap preservation!
+            # 4. P23-R01 (Items 1 & 2) + Track B + C:
+            #    - Add a pulse-only exam (complete with HR+SpO2; send out-of-scope temp 37.9 which MUST be rejected!)
+            #    - Add a partial pulse-only exam (HR only -> partial, missing spo2Percent ONLY, unrequested temperatureC)
+            #    - Add a temperature-only exam (complete with temp 37.1; send out-of-scope HR 92/SpO2 96 which MUST be rejected!)
+            #      AND verify its previousComparison SKIPS the pulse-only exams (zero shared metrics) to compare against p1_sid (36.7 C)!
+            #    - Add a cancelled exam + 8 empty completed exams (>6 cap!)
+            st, pulse_sess, _ = http_json(
+                "POST",
+                f"{base_url}/api/v1/simulation/sessions",
+                {"deviceId": "esp32-shared-p23", "scope": "pulse"},
+                cookie=p1_cookie,
+                origin=base_url,
+            )
+            assert st == 201 and pulse_sess["examScope"] == "pulse"
+            pulse_sid = pulse_sess["id"]
+            for idx in range(2):
+                st, _, _ = http_json(
+                    "POST",
+                    f"{base_url}/api/v1/simulation/readings",
+                    {
+                        "deviceId": "esp32-shared-p23",
+                        "sessionId": pulse_sid,
+                        "measurementId": f"p1-pulse-{idx}",
+                        "temperatureC": 37.9,  # OUT OF SCOPE for pulse exam -> MUST NEVER be accepted!
+                        "heartRateBpm": 80,
+                        "spo2Percent": 99,
+                        "objectDetected": True,
+                    },
+                    headers=dev_hdr,
+                )
+                assert st == 200
+            st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{pulse_sid}/finish", {}, cookie=p1_cookie, origin=base_url)
+            assert st == 200
+
+            st, pulse_snap, _ = http_json("GET", f"{base_url}/api/v1/simulation/sessions/{pulse_sid}/snapshot", cookie=p1_cookie)
+            assert st == 200
+            assert pulse_snap["examScope"] == "pulse"
+            assert pulse_snap["completionStatus"] == "complete" and pulse_snap["stabilityStatus"] == "confirmed_stable"
+            assert pulse_snap["surfaceTemperatureC"] is None, f"Out-of-scope temperature accepted in pulse snapshot: {pulse_snap}"
+            assert pulse_snap["heartRateBpm"]["value"] == 80 and pulse_snap["spo2Percent"]["value"] == 99
+            assert pulse_snap["missingFields"] == [] and pulse_snap["unrequestedFields"] == ["temperatureC"]
+
+            # Partial pulse-only exam (HR only, missing SpO2)
+            st, partial_pulse_sess, _ = http_json(
+                "POST",
+                f"{base_url}/api/v1/simulation/sessions",
+                {"deviceId": "esp32-shared-p23", "scope": "pulse"},
+                cookie=p1_cookie,
+                origin=base_url,
+            )
+            assert st == 201
+            partial_pulse_sid = partial_pulse_sess["id"]
+            for idx in range(2):
+                st, _, _ = http_json(
+                    "POST",
+                    f"{base_url}/api/v1/simulation/readings",
+                    {"deviceId": "esp32-shared-p23", "sessionId": partial_pulse_sid, "measurementId": f"p1-ppulse-{idx}", "heartRateBpm": 76},
+                    headers=dev_hdr,
+                )
+                assert st == 200
+            st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{partial_pulse_sid}/finish", {}, cookie=p1_cookie, origin=base_url)
+            assert st == 200
+            st, pp_det, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams/{partial_pulse_sid}", cookie=p1_cookie)
+            assert st == 200
+            assert pp_det["record"]["completionStatus"] == "partial"
+            assert pp_det["record"]["missingFields"] == ["spo2Percent"]
+            assert pp_det["record"]["unrequestedFields"] == ["temperatureC"]
+            # Compares against pulse_sid on HR ONLY (spo2Percent delta MUST be null, never artificial!)
+            assert pp_det["previousComparison"]["previousSessionId"] == pulse_sid
+            assert pp_det["previousComparison"]["heartRateBpm"]["delta"] == -4
+            assert pp_det["previousComparison"]["heartRateBpm"]["unit"] == "نبضة/د"
+            assert pp_det["previousComparison"]["spo2Percent"] is None
+            assert pp_det["previousComparison"]["surfaceTemperatureC"] is None
+
+            # Temperature-only exam (with out-of-scope HR=92 & SpO2=96 sent by sensor -> MUST be rejected!)
             st, temp_sess, _ = http_json(
                 "POST",
                 f"{base_url}/api/v1/simulation/sessions",
@@ -535,12 +683,43 @@ def main() -> int:
                 st, _, _ = http_json(
                     "POST",
                     f"{base_url}/api/v1/simulation/readings",
-                    {"deviceId": "esp32-shared-p23", "sessionId": temp_sid, "measurementId": f"p1-temp-{idx}", "temperatureC": 37.1, "objectDetected": True},
+                    {
+                        "deviceId": "esp32-shared-p23",
+                        "sessionId": temp_sid,
+                        "measurementId": f"p1-temp-{idx}",
+                        "temperatureC": 37.1,
+                        "heartRateBpm": 92,  # OUT OF SCOPE -> MUST NEVER be accepted!
+                        "spo2Percent": 96,   # OUT OF SCOPE -> MUST NEVER be accepted!
+                        "objectDetected": True,
+                    },
                     headers=dev_hdr,
                 )
                 assert st == 200
             st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{temp_sid}/finish", {}, cookie=p1_cookie, origin=base_url)
             assert st == 200
+
+            # Verify temperature-only exam snapshot & AI context mark temp complete and HR/SpO2 as unrequested (NOT missing / NOT accepted!)
+            st, temp_snap, _ = http_json("GET", f"{base_url}/api/v1/simulation/sessions/{temp_sid}/snapshot", cookie=p1_cookie)
+            assert st == 200
+            assert temp_snap["examScope"] == "temperature"
+            assert temp_snap["completionStatus"] == "complete" and temp_snap["stabilityStatus"] == "confirmed_stable"
+            assert temp_snap["surfaceTemperatureC"]["value"] == 37.1
+            assert temp_snap["heartRateBpm"] is None and temp_snap["spo2Percent"] is None
+            assert temp_snap["missingFields"] == [] and set(temp_snap["unrequestedFields"]) == {"heartRateBpm", "spo2Percent"}
+
+            st, _, _ = http_json(
+                "POST",
+                f"{base_url}/api/v1/assistant/chat",
+                {"sessionId": temp_sid, "message": "كيف كانت قراءة الحرارة؟", "externalAiConsent": True},
+                cookie=p1_cookie,
+                origin=base_url,
+            )
+            assert st == 200
+            temp_ai_prompt = json.dumps(MockGroqHandler.requests_log[-1], ensure_ascii=False)
+            assert "examScope: temperature" in temp_ai_prompt
+            assert "measurementCompleteness: complete" in temp_ai_prompt
+            assert "heartRateBpm: not_requested" in temp_ai_prompt and "spo2Percent: not_requested" in temp_ai_prompt
+            assert "acceptedHeartRateBpm" not in temp_ai_prompt and "acceptedSpo2Percent" not in temp_ai_prompt
 
             # Cancelled session
             st, cancel_sess, _ = http_json(
@@ -567,46 +746,80 @@ def main() -> int:
                 st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{es['id']}/finish", {}, cookie=p1_cookie, origin=base_url)
                 assert st == 200
 
-            # Authoritative latest-confirmed MUST find temp_sid (37.1 C) across ALL 10 completed sessions!
+            # Authoritative latest-confirmed MUST find temp_sid (37.1 C, complete!) across ALL 12 completed sessions!
             st, latest_p1, _ = http_json("GET", f"{base_url}/api/v1/health-records/latest-confirmed?deviceId=esp32-shared-p23", cookie=p1_cookie)
             assert st == 200
             assert latest_p1["status"] == "found" and latest_p1["verifiedComplete"] is True
             assert latest_p1["totalCompletedInspected"] == 9, f"Expected 9 inspected (8 empty + temp_sid): {latest_p1}"
             assert latest_p1["record"]["sessionId"] == temp_sid
+            assert latest_p1["record"]["completionStatus"] == "complete"
             assert latest_p1["record"]["surfaceTemperatureC"]["value"] == 37.1
             assert latest_p1["record"]["heartRateBpm"] is None and latest_p1["record"]["spo2Percent"] is None
+            assert latest_p1["record"]["missingFields"] == []
+            assert set(latest_p1["record"]["unrequestedFields"]) == {"heartRateBpm", "spo2Percent"}
 
-            # Verify Personal Exam History filtering & pagination & missing-value honesty (never 0!)
+            # Verify Personal Exam History filtering & pagination & scope-accurate completionStatus!
             st, page1, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams?page=1&pageSize=3", cookie=p1_cookie)
-            assert st == 200 and page1["totalCount"] == 11 and len(page1["items"]) == 3 and page1["hasMore"] is True
-            st, filtered_temp, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams?examType=temperature&status=partial", cookie=p1_cookie)
+            assert st == 200 and page1["totalCount"] == 13 and len(page1["items"]) == 3 and page1["hasMore"] is True
+            st, filtered_temp, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams?examType=temperature&status=completed", cookie=p1_cookie)
             assert st == 200 and filtered_temp["totalCount"] == 1 and filtered_temp["items"][0]["sessionId"] == temp_sid
+            assert filtered_temp["items"][0]["completionStatus"] == "complete"
             assert filtered_temp["items"][0]["heartRateBpm"] is None and filtered_temp["items"][0]["spo2Percent"] is None
+            st, filtered_partial, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams?examType=pulse&status=partial", cookie=p1_cookie)
+            assert st == 200 and filtered_partial["totalCount"] == 1 and filtered_partial["items"][0]["sessionId"] == partial_pulse_sid
             st, filtered_cancelled, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams?status=cancelled", cookie=p1_cookie)
             assert st == 200 and filtered_cancelled["totalCount"] == 1 and filtered_cancelled["items"][0]["sessionStatus"] == "cancelled"
-            print("[PASS] 4. Authoritative latest-confirmed (>6 sessions), pagination, filters, and null-honesty verified")
+            print("[PASS] 4. Scoped exam semantics, out-of-scope rejection, >6-session latest-confirmed, and filters verified")
 
-            # 5. Track C: Health Analytics separate series & explicit NULL gaps
+            # 5. Track C: Health Analytics separate series & explicit NULL gaps (zero out-of-scope contamination!)
             st, analytics, _ = http_json("GET", f"{base_url}/api/v1/health-records/analytics?range=30d", cookie=p1_cookie)
-            assert st == 200 and analytics["confirmedExamCount"] == 2
-            assert len(analytics["temperatureSeries"]) == 2
-            assert [p["value"] for p in analytics["temperatureSeries"]] == [36.7, 37.1]
-            assert [p["value"] for p in analytics["heartRateSeries"]] == [75, None], (
-                f"Temperature-only exam must produce explicit null gap in heartRateSeries: {analytics['heartRateSeries']}"
+            assert st == 200 and analytics["confirmedExamCount"] == 4
+            assert [p["value"] for p in analytics["temperatureSeries"]] == [36.7, None, None, 37.1], (
+                f"Pulse exams must produce explicit null gap in temperatureSeries (no out-of-scope 37.9): {analytics['temperatureSeries']}"
             )
-            assert [p["value"] for p in analytics["spo2Series"]] == [98, None], (
-                f"Temperature-only exam must produce explicit null gap in spo2Series: {analytics['spo2Series']}"
+            assert [p["value"] for p in analytics["heartRateSeries"]] == [75, 80, 76, None], (
+                f"Temperature-only exam must produce explicit null gap in heartRateSeries (no out-of-scope 92): {analytics['heartRateSeries']}"
+            )
+            assert [p["value"] for p in analytics["spo2Series"]] == [98, 99, None, None], (
+                f"Partial pulse & temp-only exams must produce explicit null gaps in spo2Series: {analytics['spo2Series']}"
             )
             assert analytics["temperatureStats"]["delta"] == 0.4
             print("[PASS] 5. Health Analytics separate series, delta stats, and explicit null gaps verified")
 
-            # 6. Track E: Health Report opt-in profile & comparison & missing metrics & disclaimer
+            # 6. P23-R01 (Item 2) + Track E: Historical comparison skips pulse-only exams (0 shared metrics) to compare temp_sid vs p1_sid!
             st, rep_min, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams/{temp_sid}/report?includeProfile=false&includeSummary=false", cookie=p1_cookie)
             assert st == 200 and rep_min["userProfile"] is None and rep_min["linkedConversationSummary"] is None
-            assert rep_min["previousComparison"]["previousSessionId"] == p1_sid
+            assert rep_min["previousComparison"]["previousSessionId"] == p1_sid, (
+                f"Expected comparison to skip incomparable pulse-only exams and match p1_sid ({p1_sid}): {rep_min['previousComparison']}"
+            )
             assert rep_min["previousComparison"]["surfaceTemperatureC"]["delta"] == 0.4
-            assert set(rep_min["missingMetrics"]) == {"heartRateBpm", "spo2Percent"}
+            assert rep_min["previousComparison"]["surfaceTemperatureC"]["unit"] == "°C"
+            assert rep_min["previousComparison"]["surfaceTemperatureC"]["previousCapturedAtUtc"] is not None
+            assert rep_min["previousComparison"]["heartRateBpm"] is None
+            assert rep_min["previousComparison"]["spo2Percent"] is None
+            assert rep_min["missingMetrics"] == []
+            assert set(rep_min["unrequestedMetrics"]) == {"heartRateBpm", "spo2Percent"}
             assert "يرعاني" in rep_min["productNameAr"] and "لا يُعد هذا التقرير تشخيصًا طبيًا" in rep_min["educationalDisclaimerAr"]
+
+            # Also verify a brand-new user (patient2) with a single temperature-only exam gets previousComparison=None (no artificial delta!)
+            st, p2_s1, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions", {"deviceId": "esp32-shared-p23", "scope": "pulse"}, cookie=p2_cookie, origin=base_url)
+            assert st == 201
+            for idx in range(2):
+                st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/readings", {"deviceId": "esp32-shared-p23", "sessionId": p2_s1["id"], "measurementId": f"p2-p-{idx}", "heartRateBpm": 72, "spo2Percent": 98}, headers=dev_hdr)
+                assert st == 200
+            st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{p2_s1['id']}/finish", {}, cookie=p2_cookie, origin=base_url)
+            assert st == 200
+            st, p2_s2, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions", {"deviceId": "esp32-shared-p23", "scope": "temperature"}, cookie=p2_cookie, origin=base_url)
+            assert st == 201
+            for idx in range(2):
+                st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/readings", {"deviceId": "esp32-shared-p23", "sessionId": p2_s2["id"], "measurementId": f"p2-t-{idx}", "temperatureC": 36.6, "objectDetected": True}, headers=dev_hdr)
+                assert st == 200
+            st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{p2_s2['id']}/finish", {}, cookie=p2_cookie, origin=base_url)
+            assert st == 200
+            st, p2_det2, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams/{p2_s2['id']}", cookie=p2_cookie)
+            assert st == 200 and p2_det2["previousComparison"] is None, (
+                f"Expected null comparison when earlier exam has zero shared confirmed metrics: {p2_det2['previousComparison']}"
+            )
 
             st, rep_full, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams/{temp_sid}/report?includeProfile=true&includeSummary=true", cookie=p1_cookie)
             assert st == 200 and rep_full["userProfile"]["displayName"] == "أبو أحمد"
@@ -616,7 +829,7 @@ def main() -> int:
             assert st == 204
             st, prof_after_del, _ = http_json("GET", f"{base_url}/api/v1/health-profile", cookie=p1_cookie)
             assert st == 200 and prof_after_del["exists"] is False
-            print("[PASS] 6. Health Report opt-in sections, comparison, missing metrics, disclaimer, and profile deletion verified")
+            print("[PASS] 6. Historical comparison skip-incomparable, opt-in report sections, unrequested vs missing metrics, and profile deletion verified")
 
             # 7. Track F: Text chat channel stays strictly separate from voice channel
             st, text_msgs, _ = http_json("GET", f"{base_url}/api/v1/assistant/sessions/{p1_sid}/messages?channel=text", cookie=p1_cookie)

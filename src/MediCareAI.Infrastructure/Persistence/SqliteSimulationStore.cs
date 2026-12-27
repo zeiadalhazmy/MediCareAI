@@ -341,7 +341,8 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 trim.ExecuteNonQuery();
             }
             var effectiveLastSeen = MaxUtc(existingLastSeen, reading.ReceivedAtUtc);
-            if (existingLastSeen is null || effectiveLastSeen > existingLastSeen.Value)
+            var lastSeenAdvanced = existingLastSeen is null || effectiveLastSeen > existingLastSeen.Value;
+            if (lastSeenAdvanced)
             {
                 using var touch = Command(connection, "UPDATE devices SET last_seen_utc=$seen WHERE id=$id AND active=1;",
                     ("$seen", effectiveLastSeen.ToString("O")), ("$id", reading.DeviceId));
@@ -349,6 +350,12 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 touch.ExecuteNonQuery();
             }
             tx.Commit();
+            if (reading.SessionId is null && lastSeenAdvanced)
+            {
+                // Preserve non-sensitive device connectivity visibility without broadcasting unattached physiological readings.
+                var status = DeviceConnectionRule.Evaluate(true, effectiveLastSeen, effectiveLastSeen, _deviceOnlineWindow);
+                _events?.PublishDevice(new DeviceInfo(reading.DeviceId, true, effectiveLastSeen, status));
+            }
             _events?.PublishReading(reading, sessionOwner);
             return new IngestAttempt(IngestResult.Accepted, reading);
         }
@@ -387,6 +394,13 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 }
                 if (!OwnershipRule.CanAccessOwnedRecord(sessOwner, normalized, includeUnownedLegacy))
                     continue;
+            }
+            else if (!includeUnownedLegacy)
+            {
+                // P23-R01: Unattached physiological measurements (SessionId == null) have no verified user owner.
+                // Never return them to ordinary web users or web cookie admins; only explicit local X-Admin-Key
+                // maintenance (includeUnownedLegacy == true) may inspect unattached diagnostic readings.
+                continue;
             }
             result.Add(reading);
         }

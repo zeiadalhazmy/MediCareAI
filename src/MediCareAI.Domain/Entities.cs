@@ -107,7 +107,10 @@ public sealed record ExamResultSnapshot(
     string CompletionStatus = "empty",
     bool HasConfirmedStableMeasurement = false,
     string StabilityStatus = "empty",
-    IReadOnlyList<string>? ConfirmedFields = null);
+    IReadOnlyList<string>? ConfirmedFields = null,
+    string ExamScope = "full",
+    IReadOnlyList<string>? RequiredFields = null,
+    IReadOnlyList<string>? UnrequestedFields = null);
 
 public sealed record ExamDetails(
     ExamSession Session,
@@ -198,7 +201,8 @@ public sealed record HealthExamRecordSummary(
     IReadOnlyList<string> ConfirmedFields,
     int ReadingCount,
     string Source,
-    int LinkedSummaryCount = 0);
+    int LinkedSummaryCount = 0,
+    IReadOnlyList<string>? UnrequestedFields = null);
 
 public sealed record LatestConfirmedExamResult(
     string Status,
@@ -217,7 +221,10 @@ public sealed record HealthExamPage(
 public sealed record ExamMetricDelta(
     decimal? Current,
     decimal? Previous,
-    decimal? Delta);
+    decimal? Delta,
+    DateTimeOffset? CurrentCapturedAtUtc = null,
+    DateTimeOffset? PreviousCapturedAtUtc = null,
+    string? Unit = null);
 
 public sealed record ExamComparison(
     Guid PreviousSessionId,
@@ -291,4 +298,5 @@ public sealed record HealthReportPayload(
     HealthReportSummarySection? LinkedConversationSummary,
     ExamComparison? PreviousComparison,
     IReadOnlyList<string> MissingMetrics,
-    string EducationalDisclaimerAr);
+    string EducationalDisclaimerAr,
+    IReadOnlyList<string>? UnrequestedMetrics = null);

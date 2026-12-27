@@ -285,7 +285,8 @@ export function validateConfirmedCompletedSnapshot(snapshot, expectedDeviceId, e
     return { valid: false, record: null };
   }
 
-  const projected = extractAuthoritativeScopedMetrics(snapshot, 'full');
+  const scope = snapshot.examScope ?? expectedSession?.examScope ?? 'full';
+  const projected = extractAuthoritativeScopedMetrics(snapshot, scope);
   if (!projected.hasConfirmedResults) {
     return { valid: false, record: null };
   }
@@ -295,12 +296,21 @@ export function validateConfirmedCompletedSnapshot(snapshot, expectedDeviceId, e
     record: {
       sessionId,
       deviceId,
+      examScope: projected.scope,
       sessionStatus: 'completed',
       startedAtUtc: snapshot.startedAtUtc ?? expectedSession?.startedAtUtc ?? null,
       endedAtUtc,
       endedAtMs,
       values: projected.values,
       confirmedFields: projected.confirmedFields,
+      missingFields: projected.missingRequired,
+      unrequestedFields: Array.isArray(snapshot.unrequestedFields)
+        ? snapshot.unrequestedFields
+        : projected.scope === 'temperature'
+          ? ['heartRateBpm', 'spo2Percent']
+          : projected.scope === 'pulse'
+            ? ['temperatureC']
+            : [],
       snapshot,
     },
   };
