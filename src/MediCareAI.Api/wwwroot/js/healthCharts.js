@@ -235,6 +235,20 @@ export function renderExamComparisonCard(examA, examB) {
       a: examA.spo2Percent?.value ?? null,
       b: examB.spo2Percent?.value ?? null,
     },
+    {
+      label: 'الوزن',
+      unit: 'kg',
+      decimals: 2,
+      a: examA.weightKg?.value ?? null,
+      b: examB.weightKg?.value ?? null,
+    },
+    {
+      label: 'مؤشر كتلة الجسم',
+      unit: 'kg/m²',
+      decimals: 1,
+      a: examA.bmi?.value ?? null,
+      b: examB.bmi?.value ?? null,
+    },
   ];
 
   return `<div class="health-compare-table-wrap">

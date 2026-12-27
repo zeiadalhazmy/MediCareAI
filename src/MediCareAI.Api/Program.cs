@@ -331,9 +331,26 @@ api.MapGet("/simulation/devices/{deviceId}/session", (HttpContext context, strin
     return sync is null ? Results.Unauthorized() : Results.Ok(sync);
 });
 
-api.MapPost("/simulation/devices/{deviceId}/heartbeat", (HttpContext context, string deviceId, TelemetryUseCases telemetry) =>
+api.MapPost("/simulation/devices/{deviceId}/heartbeat", async (HttpContext context, string deviceId, TelemetryUseCases telemetry) =>
 {
-    var sync = telemetry.RecordHeartbeat(deviceId, Header(context, "X-Device-Key"));
+    DeviceHeartbeatMetadata? metadata = null;
+    if (context.Request.ContentLength is > 0 and <= 2048 ||
+        (context.Request.ContentLength is null &&
+         context.Request.ContentType?.Contains("application/json", StringComparison.OrdinalIgnoreCase) == true))
+    {
+        try
+        {
+            metadata = await System.Text.Json.JsonSerializer.DeserializeAsync<DeviceHeartbeatMetadata>(
+                context.Request.Body,
+                new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web),
+                context.RequestAborted);
+        }
+        catch (System.Text.Json.JsonException)
+        {
+            return Results.BadRequest(new { error = "Invalid heartbeat metadata JSON." });
+        }
+    }
+    var sync = telemetry.RecordHeartbeat(deviceId, Header(context, "X-Device-Key"), metadata);
     return sync is null ? Results.Unauthorized() : Results.Ok(sync);
 });
 
@@ -465,7 +482,7 @@ operatorGroup.MapGet("/health-records/exams", (
     if (deviceId is not null && !DeviceIdRule.IsValid(deviceId))
         return Results.BadRequest(new { error = "Invalid deviceId." });
     if (!ExamScopeRule.IsValidFilter(examType))
-        return Results.BadRequest(new { error = "examType must be 'all', 'full', 'temperature', or 'pulse'." });
+        return Results.BadRequest(new { error = "examType must be 'all', 'full', 'temperature', 'pulse', or 'weight'." });
     if (page is < 1 || pageSize is < 1 or > 50)
         return Results.BadRequest(new { error = "page must be >= 1 and pageSize must be 1–50." });
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
@@ -501,7 +518,7 @@ operatorGroup.MapGet("/health-records/analytics", (
     if (deviceId is not null && !DeviceIdRule.IsValid(deviceId))
         return Results.BadRequest(new { error = "Invalid deviceId." });
     if (!ExamScopeRule.IsValidFilter(examType))
-        return Results.BadRequest(new { error = "examType must be 'all', 'full', 'temperature', or 'pulse'." });
+        return Results.BadRequest(new { error = "examType must be 'all', 'full', 'temperature', 'pulse', or 'weight'." });
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     return Results.Ok(records.GetAnalytics(actor.Username, range, deviceId, examType));
 });

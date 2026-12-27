@@ -107,13 +107,18 @@ export function formatTextForSpeech(rawText, lang = null) {
       .replace(/(\d+(?:\.\d+)?)\s*%/g, '$1 percent')
       .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, '$1 beats per minute')
       .replace(/(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, 'beats per minute')
-      .replace(/نبضة\s*\/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])/g, 'beats per minute');
+      .replace(/نبضة\s*\/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])/g, 'beats per minute')
+      .replace(/(?<![A-Za-z0-9])BMI(?![A-Za-z0-9])/gi, 'body mass index')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kg\/m(?:\^?2|²)(?![A-Za-z0-9])/gi, '$1 kilograms per square meter')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kg(?![A-Za-z0-9])/gi, '$1 kilograms')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])/gi, '$1 kilocalories');
   } else {
     text = text
       .replace(/(?<![A-Za-z0-9])SpO2(?![A-Za-z0-9])/gi, 'تشبع الأكسجين')
       .replace(/(?<![A-Za-z0-9])O2(?![A-Za-z0-9])/gi, 'الأكسجين')
       .replace(/(?<![A-Za-z0-9])HR(?![A-Za-z0-9])/gi, 'معدل النبض')
       .replace(/(?<![A-Za-z0-9])ECG(?![A-Za-z0-9])/gi, 'تخطيط القلب')
+      .replace(/(?<![A-Za-z0-9])BMI(?![A-Za-z0-9])/gi, 'مؤشر كتلة الجسم')
       .replace(/(?<![A-Za-z0-9])MLX90614(?![A-Za-z0-9])/gi, 'حساس الحرارة')
       .replace(/(?<![A-Za-z0-9])MAX30100(?![A-Za-z0-9])/gi, 'حساس النبض والأكسجين')
       .replace(/(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)/g, 'من $1 إلى $2')
@@ -124,6 +129,9 @@ export function formatTextForSpeech(rawText, lang = null) {
       .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, '$1 نبضة في الدقيقة')
       .replace(/(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, 'نبضة في الدقيقة')
       .replace(/نبضة\s*\/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])/g, 'نبضة في الدقيقة')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kg\/m(?:\^?2|²)(?![A-Za-z0-9])/gi, '$1 كيلوغرام لكل متر مربع')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:kg|كجم|كغ)(?![A-Za-z0-9])/gi, '$1 كيلوغرام')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])/gi, '$1 سعرة حرارية')
       .replace(/(?<![A-Za-z0-9])(\d+)\.(\d+)(?![A-Za-z0-9])/g, (_m, whole, frac) => formatArabicDecimalForSpeech(whole, frac));
   }
 

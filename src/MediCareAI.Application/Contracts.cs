@@ -132,13 +132,15 @@ public sealed record UserHealthProfileUpdateRequest(
     string? ChronicConditions = null,
     string? Allergies = null,
     string? CurrentMedications = null,
-    bool? ShareWithAiConsent = null);
+    bool? ShareWithAiConsent = null,
+    decimal? HeightCm = null);
 
 public sealed record OptionalHealthProfileAiContext(
     int? AgeYears,
     string? ChronicConditions,
     string? Allergies,
-    string? CurrentMedications);
+    string? CurrentMedications,
+    decimal? HeightCm = null);
 
 public sealed record AiPromptContext(
     ExamSession? Session,
@@ -253,7 +255,7 @@ public interface ISimulationStore
     bool Authenticate(string id, byte[] hash);
     bool Exists(string id);
     bool Revoke(string id);
-    DeviceActiveSessionSync? RecordHeartbeat(string deviceId, byte[] hash, DateTimeOffset seenAtUtc, TimeSpan onlineWindow);
+    DeviceActiveSessionSync? RecordHeartbeat(string deviceId, byte[] hash, DateTimeOffset seenAtUtc, TimeSpan onlineWindow, DeviceHeartbeatMetadata? metadata = null);
     DeviceActiveSessionSync? GetDeviceActiveSession(string deviceId, byte[] hash, DateTimeOffset nowUtc, TimeSpan onlineWindow);
     IngestAttempt TryIngest(Reading reading, byte[] hash, bool valid);
     IReadOnlyList<Reading> Readings(string id, int limit);

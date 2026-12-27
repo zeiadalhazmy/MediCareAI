@@ -12,6 +12,7 @@ const icons = {
   pulse: '<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78Z"/>',
   oxygen: '<path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/><path d="M9.5 14.5a2.5 2.5 0 0 0 5 0"/>',
   presence: '<circle cx="12" cy="12" r="2.2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>',
+  scale: '<rect x="3" y="4" width="18" height="16" rx="3"/><path d="M8 10a4 4 0 0 1 8 0"/><path d="M12 10l2-2"/><path d="M7 16h10"/>',
   about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 7h.01"/>',
   bell: '<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>',
   followup: '<path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/>',
@@ -229,6 +230,7 @@ export function productHome({
   username = '',
   hasActiveDevice = true,
   deviceOnline = false,
+  scaleConnected = null,
   activeExam = false,
   summariesCount = 0,
   latestConfirmed = null,
@@ -263,12 +265,28 @@ export function productHome({
       `<div class="product-home-metric"><span>تشبع الأكسجين</span><strong dir="ltr">${escapeHtml(formatMetricValue(latestConfirmed.spo2Percent, '%', 0))}</strong></div>`,
     );
   }
+  if (latestConfirmed?.weightKg != null) {
+    latestMetrics.push(
+      `<div class="product-home-metric"><span>الوزن</span><strong dir="ltr">${escapeHtml(formatMetricValue(latestConfirmed.weightKg, 'kg', 2))}</strong></div>`,
+    );
+  }
+  if (latestConfirmed?.bmi != null) {
+    latestMetrics.push(
+      `<div class="product-home-metric"><span>مؤشر كتلة الجسم</span><strong dir="ltr">${escapeHtml(formatMetricValue(latestConfirmed.bmi, 'kg/m²', 1))}</strong></div>`,
+    );
+  }
 
   const deviceStatusLabel = !hasActiveDevice
     ? 'لا يوجد جهاز مفعّل'
     : deviceOnline
       ? 'جهاز الفحص متصل'
       : 'جهاز الفحص غير متصل';
+
+  const scaleStatusBadge = !deviceOnline
+    ? ''
+    : scaleConnected === true
+      ? '<em class="product-service-tag">الميزان متصل وجاهز</em>'
+      : '<em class="product-service-tag">قف على الميزان لإيقاظه عند البدء</em>';
 
   const offlineHintTag =
     !deviceOnline && !activeExam
@@ -388,6 +406,14 @@ export function productHome({
     const d = Number(prevComp.spo2Percent.delta);
     deltaChips.push(`<span>الأكسجين: <strong dir="ltr">${d >= 0 ? '+' : ''}${Math.round(d)}%</strong></span>`);
   }
+  if (prevComp?.weightKg?.delta != null) {
+    const d = Number(prevComp.weightKg.delta);
+    deltaChips.push(`<span>الوزن: <strong dir="ltr">${d >= 0 ? '+' : ''}${d.toFixed(2)} kg</strong></span>`);
+  }
+  if (prevComp?.bmi?.delta != null) {
+    const d = Number(prevComp.bmi.delta);
+    deltaChips.push(`<span>مؤشر كتلة الجسم: <strong dir="ltr">${d >= 0 ? '+' : ''}${d.toFixed(1)}</strong></span>`);
+  }
 
   const followUpBodyHtml =
     recentSymptoms.length === 0 && deltaChips.length === 0
@@ -436,6 +462,7 @@ export function productHome({
         <p class="product-home-lead">تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو تابع فحوصاتك وتذكيراتك الشخصية بهدوء ووضوح.</p>
         <div class="product-home-stats" aria-label="ملخص الحالة الحالية">
           <span class="product-home-stat"><i class="product-home-stat-dot ${deviceOnline ? 'online' : ''}"></i>${deviceStatusLabel}</span>
+          ${deviceOnline ? `<span class="product-home-stat"><i class="product-home-stat-dot ${scaleConnected === true ? 'online' : ''}"></i>${scaleConnected === true ? 'الميزان متصل' : 'الميزان في وضع الاستعداد'}</span>` : ''}
           <span class="product-home-stat">${activeExam ? 'توجد جلسة فحص نشطة' : deviceOnline ? 'جاهز لبدء فحص جديد' : 'الفحص متوقف حتى اتصال الجهاز'}</span>
           <span class="product-home-stat">التذكيرات النشطة: ${activeReminders.length}${dueReminders.length > 0 ? ` (${dueReminders.length} مستحق)` : ''}</span>
           <span class="product-home-stat">الملخصات: ${Number(summariesCount) || 0}</span>
@@ -484,6 +511,13 @@ export function productHome({
         <strong>قياس تشبع الأكسجين</strong>
         <small>يُقاس مع نبض القلب في دورة واحدة عبر حساس الإصبع المشترك</small>
         <em class="product-service-tag">حساس ودورة قياس مشتركة (النبض + الأكسجين)</em>
+        ${offlineHintTag}
+      </button>
+      <button type="button" class="product-service ${!deviceOnline && !activeExam ? 'is-device-offline' : ''}" data-action="start-scoped-exam" data-exam-scope="weight">
+        <span>${icon('scale')}</span>
+        <strong>قياس الوزن</strong>
+        <small>قياس الوزن بالكيلوغرام عبر الميزان الذكي وحساب مؤشر كتلة الجسم عند تسجيل الطول</small>
+        ${scaleStatusBadge}
         ${offlineHintTag}
       </button>
       <button type="button" class="product-service" data-action="mobile-tab" data-tab="chat">

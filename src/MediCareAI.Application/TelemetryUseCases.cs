@@ -47,12 +47,12 @@ public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOn
 
     public bool RevokeDevice(string deviceId) => store.Revoke(deviceId);
 
-    public DeviceActiveSessionSync? RecordHeartbeat(string? deviceId, string? deviceKey)
+    public DeviceActiveSessionSync? RecordHeartbeat(string? deviceId, string? deviceKey, DeviceHeartbeatMetadata? metadata = null)
     {
         if (!DeviceIdRule.IsValid(deviceId) || string.IsNullOrEmpty(deviceKey))
             return null;
 
-        return store.RecordHeartbeat(deviceId!, KeyHash(deviceKey), DateTimeOffset.UtcNow, _deviceOnlineWindow);
+        return store.RecordHeartbeat(deviceId!, KeyHash(deviceKey), DateTimeOffset.UtcNow, _deviceOnlineWindow, metadata);
     }
 
     public DeviceActiveSessionSync? GetDeviceActiveSession(string? deviceId, string? deviceKey)
@@ -79,7 +79,11 @@ public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOn
             input.ObjectDetected,
             "simulation",
             input.SessionId,
-            input.MeasurementId);
+            input.MeasurementId,
+            input.WeightKg,
+            input.WeightStable,
+            input.WeightSource,
+            input.BodyComposition);
 
         var attempt = store.TryIngest(reading, KeyHash(deviceKey), errors.Count == 0);
         return attempt.Status switch
@@ -135,7 +139,11 @@ public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOn
         if (details is null) return null;
         if (ownerUsername is not null && !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, ownerUsername, allowLegacyUnowned))
             return null;
-        var snapshot = ExamResultSnapshotEvaluator.Build(details, DateTimeOffset.UtcNow, _staleReadingThreshold);
+        var profileOwner = details.Session.OwnerUsername ?? ownerUsername;
+        var profileHeightCm = string.IsNullOrWhiteSpace(profileOwner)
+            ? null
+            : store.GetHealthProfile(profileOwner)?.HeightCm;
+        var snapshot = ExamResultSnapshotEvaluator.Build(details, DateTimeOffset.UtcNow, _staleReadingThreshold, profileHeightCm);
         return details with { Snapshot = snapshot };
     }
 

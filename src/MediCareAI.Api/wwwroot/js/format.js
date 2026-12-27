@@ -103,6 +103,10 @@ export function formatFieldName(field) {
       return 'تشبع الأكسجين';
     case 'objectDetected':
       return 'كشف الأجسام';
+    case 'weightKg':
+      return 'الوزن (كجم)';
+    case 'bmi':
+      return 'مؤشر كتلة الجسم';
     default:
       return String(field ?? '');
   }

@@ -37,7 +37,9 @@ import { createBrowserVoiceAdapter, mapSttError, selectPreferredVoice } from '..
 import { detectSpokenLang, formatTextForSpeech, splitSpeechChunks } from '../../src/MediCareAI.Api/wwwroot/js/speechFormat.js';
 import { createGuidedExamController } from '../../src/MediCareAI.Api/wwwroot/js/guidedExam.js';
 import { createExamGuidanceController } from '../../src/MediCareAI.Api/wwwroot/js/examGuidance.js';
-import { createConfirmationGuard, parseVoiceCommand } from '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js';
+import { createConfirmationGuard, detectOfferedExamScope, hasEmergencySymptoms, parseVoiceCommand } from '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js';
+import { buildAuthoritativeResultNarration } from '../../src/MediCareAI.Api/wwwroot/js/examNarration.js';
+import { renderHealthReportDocument } from '../../src/MediCareAI.Api/wwwroot/js/healthReport.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const WWWROOT = path.resolve(__dirname, '../../src/MediCareAI.Api/wwwroot');
@@ -2467,10 +2469,10 @@ test('P22: product experience 2.0 unifies 5-tab navigation, real Home service hu
   // Home with NO confirmed results must show honest empty state (NEVER fake numbers or unsupported sensors!)
   const emptyHome = productHome({ username: 'أحمد', deviceOnline: true, activeExam: false, summariesCount: 2, latestConfirmed: null });
   assert.ok(emptyHome.includes('لا توجد نتائج فحص مؤكدة بعد'));
-  for (const svc of ['فحص شامل', 'قياس الحرارة', 'قياس نبض القلب', 'قياس تشبع الأكسجين', 'الدردشة الصحية', 'السجل والملخصات']) {
+  for (const svc of ['فحص شامل', 'قياس الحرارة', 'قياس نبض القلب', 'قياس تشبع الأكسجين', 'قياس الوزن', 'الدردشة الصحية', 'السجل والملخصات']) {
     assert.ok(emptyHome.includes(svc), `Home missing real service card: ${svc}`);
   }
-  assert.equal(/ضغط الدم|الوزن|المسافة بالسنتيمتر/.test(emptyHome), false, 'Home must NOT advertise unsupported hardware features');
+  assert.equal(/ضغط الدم|المسافة بالسنتيمتر|تخطيط القلب|السكر/.test(emptyHome), false, 'Home must NOT advertise unsupported hardware features');
 
   // Home with confirmed results renders actual values & date with correct RTL direction on Arabic pulse unit
   const populatedHome = productHome({
@@ -3271,4 +3273,111 @@ test('P26-R01 (FIX-02): reminder delivery acknowledges ONLY after actual audio p
     assert.equal(tracker.getActive()?.reservationToken, 'tok-ok-2');
     assert.deepEqual(releasedTokens, []);
   }
+});
+
+test('P27-B01: Arabic weight voice intents, guided weight exam mic isolation, kg-only narration, and reports', () => {
+  // 1. Voice intent recognition for Yemeni & MSA weight requests, negations, consultation & emergency override
+  assert.deepEqual(parseVoiceCommand('اشتي أقيس وزني'), { type: 'start_exam', scope: 'weight', direct: true });
+  assert.deepEqual(parseVoiceCommand('أريد أقيس وزني'), { type: 'start_exam', scope: 'weight', direct: true });
+  assert.deepEqual(parseVoiceCommand('قياس الوزن'), { type: 'start_exam', scope: 'weight', direct: true });
+  assert.deepEqual(parseVoiceCommand('measure my weight'), { type: 'start_exam', scope: 'weight', direct: true });
+  assert.equal(parseVoiceCommand('ما أريدش أقيس وزني'), null);
+  assert.equal(parseVoiceCommand('أريد أنقص وزني'), null);
+  assert.equal(parseVoiceCommand('عندي ألم شديد في الصدر اشتي أقيس وزني'), null);
+  assert.equal(hasEmergencySymptoms('عندي ألم شديد في الصدر اشتي أقيس وزني'), true);
+  assert.equal(detectOfferedExamScope('هل ترغب في قياس وزنك الآن؟'), 'weight');
+  assert.equal(detectOfferedExamScope('هل ترغب في قياس الوزن أم الحرارة؟'), null);
+
+  // 2. Guided weight examination: mic suspension, rejects unstable/zero frames, accepts stable 59.45 kg
+  const ctrl = createGuidedExamController({ cooldownMs: 25000, stepTimeoutMs: 45000 });
+  const device = { deviceId: 'esp32-scale-01', active: true, connectionStatus: 'online', scaleConnected: true };
+  const session = { id: 'sess-w-1', deviceId: 'esp32-scale-01', status: 'active', examScope: 'weight' };
+  ctrl.setScope('weight');
+
+  const cueStart = ctrl.evaluate({ device, session, latestReading: null, nowMs: 1000 });
+  assert.equal(cueStart?.key, 'weight');
+  assert.match(cueStart.text, /تفضل بالوقوف على الميزان وانتظر حتى تستقر القراءة/);
+  assert.equal(ctrl.progress().isAcquiringMeasurement, true, 'Mic MUST be suspended during weight measurement');
+
+  // Unstable live frame (0xA0) and zero-weight frame must NOT complete the step
+  const liveUnstable = {
+    id: 'r-live-1',
+    deviceId: 'esp32-scale-01',
+    sessionId: 'sess-w-1',
+    receivedAtUtc: new Date(2000).toISOString(),
+    weightKg: 59.1,
+    weightStable: false,
+  };
+  assert.equal(ctrl.evaluate({ device, session, latestReading: liveUnstable, nowMs: 2500 }), null);
+  assert.equal(ctrl.progress().results.weightKg, undefined);
+
+  const zeroFrame = {
+    id: 'r-zero-1',
+    deviceId: 'esp32-scale-01',
+    sessionId: 'sess-w-1',
+    receivedAtUtc: new Date(3000).toISOString(),
+    weightKg: 0,
+    weightStable: true,
+  };
+  assert.equal(ctrl.evaluate({ device, session, latestReading: zeroFrame, nowMs: 3500 }), null);
+
+  // Physically verified stable frame 59.45 kg completes the weight exam cleanly
+  const stableFrame = {
+    id: 'r-stable-1',
+    deviceId: 'esp32-scale-01',
+    sessionId: 'sess-w-1',
+    receivedAtUtc: new Date(4000).toISOString(),
+    weightKg: 59.45,
+    weightStable: true,
+    weightSource: 'ble_scale_if_fff0',
+  };
+  const cueDone = ctrl.evaluate({ device, session, latestReading: stableFrame, nowMs: 4500 });
+  assert.equal(cueDone?.key, 'complete');
+  assert.equal(ctrl.progress().results.weightKg, 59.45);
+
+  // 3. Authoritative narration: kg ONLY (zero pounds/lb!), BMI only when calculated, non-clinical framing
+  const snapWeight = {
+    sessionId: 'sess-w-1',
+    deviceId: 'esp32-scale-01',
+    sessionStatus: 'completed',
+    examScope: 'weight',
+    endedAtUtc: new Date(5000).toISOString(),
+    weightKg: { value: 59.45, provenance: 'confirmed_stable', unit: 'kg', capturedAtUtc: new Date(4000).toISOString() },
+    bmi: { value: 20.6, provenance: 'server_calculated', unit: 'kg/m²', capturedAtUtc: new Date(4000).toISOString() },
+    heightCmUsedForBmi: 170.0,
+    bodyComposition: null,
+  };
+  const narration = buildAuthoritativeResultNarration(snapWeight, { scope: 'weight' });
+  assert.equal(narration.hasConfirmedResults, true);
+  assert.match(narration.spokenText, /59 فاصلة 45 كيلوغرام/);
+  assert.match(narration.spokenText, /مؤشر كتلة الجسم المحسوب 20 فاصلة 6/);
+  assert.doesNotMatch(narration.spokenText, /\blb\b|باوند|رطل/i, 'Pounds must NEVER be pronounced');
+
+  // Speech formatter: kg & BMI spoken cleanly in Arabic
+  const formatted = formatTextForSpeech('الوزن 18.15 kg ومؤشر BMI هو 20.6 kg/m²', 'ar-SA');
+  assert.match(formatted, /18 فاصلة 15 كيلوغرام/);
+  assert.match(formatted, /مؤشر كتلة الجسم/);
+
+  // 4. Health report & comparison card: kg ONLY, hides body composition when unavailable, shows only when verified
+  const reportHtmlNoBc = renderHealthReportDocument({
+    productNameAr: 'يرعاني',
+    productSloganAr: 'نرعاك بين أهلك',
+    generatedAtUtc: new Date(6000).toISOString(),
+    exam: {
+      examScope: 'weight',
+      completionStatus: 'complete',
+      startedAtUtc: new Date(1000).toISOString(),
+      endedAtUtc: new Date(5000).toISOString(),
+      weightKg: snapWeight.weightKg,
+      bmi: snapWeight.bmi,
+      heightCmUsedForBmi: 170.0,
+      bodyComposition: null,
+    },
+    missingMetrics: [],
+    unrequestedMetrics: ['temperatureC', 'heartRateBpm', 'spo2Percent'],
+  });
+  assert.match(reportHtmlNoBc, /59\.45 kg/);
+  assert.match(reportHtmlNoBc, /20\.6 kg\/m²/);
+  assert.doesNotMatch(reportHtmlNoBc, /تقديرات تركيب الجسم المتوفرة/, 'Must hide body composition table when unavailable');
+  assert.doesNotMatch(reportHtmlNoBc, /\blb\b|باوند|رطل/i, 'Must NEVER display pounds in reports');
 });

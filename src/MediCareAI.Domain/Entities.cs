@@ -61,11 +61,20 @@ public static class DeviceConnectionStatus
     public const string NeverSeen = "never_seen";
 }
 
+public sealed record DeviceHeartbeatMetadata(
+    bool? ScaleConnected = null,
+    string? ScaleProtocol = null,
+    bool? ScaleSupportsWeight = null,
+    bool? ScaleSupportsBodyComp = null);
+
 public sealed record DeviceInfo(
     string DeviceId,
     bool Active,
     DateTimeOffset? LastSeenUtc = null,
-    string ConnectionStatus = DeviceConnectionStatus.NeverSeen);
+    string ConnectionStatus = DeviceConnectionStatus.NeverSeen,
+    bool? ScaleConnected = null,
+    string? ScaleProtocol = null,
+    IReadOnlyList<string>? ScaleCapabilities = null);
 
 public sealed record DeviceActiveSessionSync(
     string DeviceId,
@@ -74,7 +83,35 @@ public sealed record DeviceActiveSessionSync(
     string ConnectionStatus,
     DateTimeOffset ServerTimeUtc,
     ExamSession? ActiveSession,
-    ExamSession? LastEndedSession = null);
+    ExamSession? LastEndedSession = null,
+    bool? ScaleConnected = null,
+    string? ScaleProtocol = null,
+    IReadOnlyList<string>? ScaleCapabilities = null);
+
+public sealed record BodyCompositionMetrics(
+    decimal? BodyFatPercent = null,
+    decimal? BodyFatMassKg = null,
+    decimal? MusclePercent = null,
+    decimal? MuscleMassKg = null,
+    decimal? BodyWaterPercent = null,
+    decimal? BodyWaterMassKg = null,
+    decimal? BoneMassKg = null,
+    decimal? FatFreeMassKg = null,
+    decimal? VisceralFatIndicator = null,
+    int? BasalMetabolicRateKcal = null,
+    int? MetabolicAgeYears = null,
+    decimal? ImpedanceOhm = null,
+    string? Source = null,
+    string Provenance = "scale_estimate")
+{
+    public bool HasAnyMetric =>
+        BodyFatPercent.HasValue || BodyFatMassKg.HasValue ||
+        MusclePercent.HasValue || MuscleMassKg.HasValue ||
+        BodyWaterPercent.HasValue || BodyWaterMassKg.HasValue ||
+        BoneMassKg.HasValue || FatFreeMassKg.HasValue ||
+        VisceralFatIndicator.HasValue || BasalMetabolicRateKcal.HasValue ||
+        MetabolicAgeYears.HasValue || ImpedanceOhm.HasValue;
+}
 
 public sealed record ReadingInput(
     string? DeviceId,
@@ -83,7 +120,11 @@ public sealed record ReadingInput(
     decimal? Spo2Percent,
     bool? ObjectDetected,
     Guid? SessionId = null,
-    string? MeasurementId = null);
+    string? MeasurementId = null,
+    decimal? WeightKg = null,
+    bool? WeightStable = null,
+    string? WeightSource = null,
+    BodyCompositionMetrics? BodyComposition = null);
 
 public sealed record Reading(
     Guid Id,
@@ -95,7 +136,11 @@ public sealed record Reading(
     bool? ObjectDetected,
     string Source,
     Guid? SessionId = null,
-    string? MeasurementId = null);
+    string? MeasurementId = null,
+    decimal? WeightKg = null,
+    bool? WeightStable = null,
+    string? WeightSource = null,
+    BodyCompositionMetrics? BodyComposition = null);
 
 public sealed record ExamSession(
     Guid Id,
@@ -111,7 +156,10 @@ public sealed record CapturedMetric(
     decimal Value,
     Guid ReadingId,
     DateTimeOffset CapturedAtUtc,
-    string Provenance);
+    string Provenance,
+    string? Unit = null,
+    string? Source = null,
+    string? MeasurementKind = null);
 
 public sealed record ExamResultSnapshot(
     Guid SessionId,
@@ -134,7 +182,11 @@ public sealed record ExamResultSnapshot(
     IReadOnlyList<string>? ConfirmedFields = null,
     string ExamScope = "full",
     IReadOnlyList<string>? RequiredFields = null,
-    IReadOnlyList<string>? UnrequestedFields = null);
+    IReadOnlyList<string>? UnrequestedFields = null,
+    CapturedMetric? WeightKg = null,
+    CapturedMetric? Bmi = null,
+    BodyCompositionMetrics? BodyComposition = null,
+    decimal? HeightCmUsedForBmi = null);
 
 public sealed record ExamDetails(
     ExamSession Session,
@@ -211,7 +263,8 @@ public sealed record UserHealthProfile(
     string? Allergies,
     string? CurrentMedications,
     bool ShareWithAiConsent,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    decimal? HeightCm = null);
 
 public sealed record HealthExamRecordSummary(
     Guid SessionId,
@@ -231,7 +284,11 @@ public sealed record HealthExamRecordSummary(
     int ReadingCount,
     string Source,
     int LinkedSummaryCount = 0,
-    IReadOnlyList<string>? UnrequestedFields = null);
+    IReadOnlyList<string>? UnrequestedFields = null,
+    CapturedMetric? WeightKg = null,
+    CapturedMetric? Bmi = null,
+    BodyCompositionMetrics? BodyComposition = null,
+    decimal? HeightCmUsedForBmi = null);
 
 public sealed record LatestConfirmedExamResult(
     string Status,
@@ -260,7 +317,9 @@ public sealed record ExamComparison(
     DateTimeOffset PreviousEndedAtUtc,
     ExamMetricDelta? SurfaceTemperatureC,
     ExamMetricDelta? HeartRateBpm,
-    ExamMetricDelta? Spo2Percent);
+    ExamMetricDelta? Spo2Percent,
+    ExamMetricDelta? WeightKg = null,
+    ExamMetricDelta? Bmi = null);
 
 public sealed record HealthExamRecordDetail(
     HealthExamRecordSummary Record,
@@ -297,7 +356,11 @@ public sealed record HealthAnalyticsResponse(
     AnalyticsMetricSummary TemperatureStats,
     AnalyticsMetricSummary HeartRateStats,
     AnalyticsMetricSummary Spo2Stats,
-    DateTimeOffset GeneratedAtUtc);
+    DateTimeOffset GeneratedAtUtc,
+    IReadOnlyList<AnalyticsPoint>? WeightSeries = null,
+    AnalyticsMetricSummary? WeightStats = null,
+    IReadOnlyList<AnalyticsPoint>? BmiSeries = null,
+    AnalyticsMetricSummary? BmiStats = null);
 
 public sealed record HealthReportUserInfo(
     string DisplayName,
@@ -305,7 +368,8 @@ public sealed record HealthReportUserInfo(
     string? BirthDate,
     string? ChronicConditions,
     string? Allergies,
-    string? CurrentMedications);
+    string? CurrentMedications,
+    decimal? HeightCm = null);
 
 public sealed record HealthReportSummarySection(
     Guid SummaryId,

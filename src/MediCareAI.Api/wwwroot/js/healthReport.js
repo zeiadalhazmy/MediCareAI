@@ -14,6 +14,7 @@ import { PRODUCT_IDENTITY } from './identity.js';
 function formatScopeAr(scope) {
   if (scope === 'temperature') return 'قياس حرارة السطح';
   if (scope === 'pulse') return 'قياس النبض وتشبع الأكسجين';
+  if (scope === 'weight') return 'قياس الوزن';
   return 'فحص شامل';
 }
 
@@ -39,6 +40,7 @@ function unrequestedFieldsForExam(exam, report) {
   if (Array.isArray(exam?.unrequestedFields)) return exam.unrequestedFields;
   if (exam?.examScope === 'temperature') return ['heartRateBpm', 'spo2Percent'];
   if (exam?.examScope === 'pulse') return ['temperatureC'];
+  if (exam?.examScope === 'weight') return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
   return [];
 }
 
@@ -59,35 +61,81 @@ export function renderHealthReportDocument(report) {
   const missing = Array.isArray(report.missingMetrics) ? report.missingMetrics : [];
   const unrequested = unrequestedFieldsForExam(exam, report);
 
-  const metricRows = [
-    {
-      field: 'temperatureC',
-      label: 'حرارة السطح (MLX90614)',
-      metric: exam.surfaceTemperatureC,
-      unit: '°C',
-      decimals: 1,
-      cmp: cmp?.surfaceTemperatureC ?? null,
-      note: 'حرارة سطحية تجريبية ولا تعادل حرارة الجسم الأساسية',
-    },
-    {
-      field: 'heartRateBpm',
-      label: 'معدل نبض القلب (MAX30100)',
-      metric: exam.heartRateBpm,
-      unit: 'نبضة/د',
-      decimals: 0,
-      cmp: cmp?.heartRateBpm ?? null,
-      note: 'قياس بصري تجريبي عبر حساس الإصبع المشترك',
-    },
-    {
-      field: 'spo2Percent',
-      label: 'تشبع الأكسجين (MAX30100)',
-      metric: exam.spo2Percent,
-      unit: '%',
-      decimals: 0,
-      cmp: cmp?.spo2Percent ?? null,
-      note: 'تقدير بصري تجريبي عبر حساس الإصبع المشترك',
-    },
-  ];
+  const metricRows =
+    exam.examScope === 'weight'
+      ? [
+          {
+            field: 'weightKg',
+            label: 'الوزن (ميزان بلوتوث — قياس مباشر)',
+            metric: exam.weightKg,
+            unit: 'kg',
+            decimals: 2,
+            cmp: cmp?.weightKg ?? null,
+            note: 'قياس مباشر بالكيلوغرام من الميزان المتصل',
+          },
+          ...(exam.bmi != null
+            ? [
+                {
+                  field: 'bmi',
+                  label: 'مؤشر كتلة الجسم (محسوب بالخادم)',
+                  metric: exam.bmi,
+                  unit: 'kg/m²',
+                  decimals: 1,
+                  cmp: cmp?.bmi ?? null,
+                  note:
+                    exam.heightCmUsedForBmi != null
+                      ? `محسوب من الوزن المؤكد والطول المسجل (${Number(exam.heightCmUsedForBmi).toFixed(1)} سم) — للتوعية الأولية فقط`
+                      : 'محسوب من الوزن المؤكد والطول المسجل — للتوعية الأولية فقط',
+                },
+              ]
+            : []),
+        ]
+      : [
+          {
+            field: 'temperatureC',
+            label: 'حرارة السطح (MLX90614)',
+            metric: exam.surfaceTemperatureC,
+            unit: '°C',
+            decimals: 1,
+            cmp: cmp?.surfaceTemperatureC ?? null,
+            note: 'حرارة سطحية تجريبية ولا تعادل حرارة الجسم الأساسية',
+          },
+          {
+            field: 'heartRateBpm',
+            label: 'معدل نبض القلب (MAX30100)',
+            metric: exam.heartRateBpm,
+            unit: 'نبضة/د',
+            decimals: 0,
+            cmp: cmp?.heartRateBpm ?? null,
+            note: 'قياس بصري تجريبي عبر حساس الإصبع المشترك',
+          },
+          {
+            field: 'spo2Percent',
+            label: 'تشبع الأكسجين (MAX30100)',
+            metric: exam.spo2Percent,
+            unit: '%',
+            decimals: 0,
+            cmp: cmp?.spo2Percent ?? null,
+            note: 'تقدير بصري تجريبي عبر حساس الإصبع المشترك',
+          },
+        ];
+
+  const bc = exam.bodyComposition && typeof exam.bodyComposition === 'object' ? exam.bodyComposition : null;
+  const bodyCompRows = bc
+    ? [
+        ['نسبة دهون الجسم (تقدير الميزان)', bc.bodyFatPercent, '%', 1],
+        ['كتلة الدهون (تقدير الميزان)', bc.bodyFatMassKg, 'kg', 2],
+        ['نسبة العضلات (تقدير الميزان)', bc.musclePercent, '%', 1],
+        ['كتلة العضلات (تقدير الميزان)', bc.muscleMassKg, 'kg', 2],
+        ['نسبة ماء الجسم (تقدير الميزان)', bc.bodyWaterPercent, '%', 1],
+        ['كتلة ماء الجسم (تقدير الميزان)', bc.bodyWaterMassKg, 'kg', 2],
+        ['كتلة العظام (تقدير الميزان)', bc.boneMassKg, 'kg', 2],
+        ['الكتلة الخالية من الدهون (تقدير الميزان)', bc.fatFreeMassKg, 'kg', 2],
+        ['مؤشر الدهون الحشوية (تقدير الميزان)', bc.visceralFatIndicator, '', 1],
+        ['معدل الأيض الأساسي (تقدير الميزان)', bc.basalMetabolicRateKcal, 'kcal', 0],
+        ['العمر الأيضي (تقدير الميزان)', bc.metabolicAgeYears, 'سنة', 0],
+      ].filter(([, val]) => val !== null && val !== undefined && Number.isFinite(Number(val)))
+    : [];
 
   return `<article id="printable-health-report" class="health-report-doc" dir="rtl" lang="ar">
     <header class="health-report-header">
@@ -110,6 +158,7 @@ export function renderHealthReportDocument(report) {
             <div class="health-report-kv-grid">
               <div><span>الاسم:</span> <strong>${escapeHtml(profile.displayName)}</strong></div>
               ${profile.ageYears != null ? `<div><span>العمر:</span> <strong>${escapeHtml(String(profile.ageYears))} سنة</strong></div>` : ''}
+              ${profile.heightCm != null ? `<div><span>الطول المسجل:</span> <strong dir="ltr">${escapeHtml(Number(profile.heightCm).toFixed(1))} cm</strong></div>` : ''}
               ${profile.birthDate ? `<div><span>تاريخ الميلاد:</span> <strong dir="ltr">${escapeHtml(profile.birthDate)}</strong></div>` : ''}
               ${profile.chronicConditions ? `<div><span>حالات مزمنة مذكورة:</span> <strong>${escapeHtml(profile.chronicConditions)}</strong></div>` : ''}
               ${profile.allergies ? `<div><span>حساسيات مذكورة:</span> <strong>${escapeHtml(profile.allergies)}</strong></div>` : ''}
@@ -154,6 +203,29 @@ export function renderHealthReportDocument(report) {
             .join('')}
         </tbody>
       </table>
+      ${
+        bodyCompRows.length > 0
+          ? `<div class="health-report-section">
+              <h4>تقديرات تركيب الجسم المتوفرة من الميزان (غير سريرية)</h4>
+              <table class="data-table health-report-table">
+                <thead>
+                  <tr><th>المؤشر التقديري</th><th>القيمة</th><th>المصدر</th></tr>
+                </thead>
+                <tbody>
+                  ${bodyCompRows
+                    .map(
+                      ([lbl, val, unit, dec]) => `<tr>
+                        <td>${escapeHtml(lbl)}</td>
+                        <td dir="${unit === 'سنة' ? 'rtl' : 'ltr'}">${escapeHtml(unit ? formatMetricValue(Number(val), unit, dec) : Number(val).toFixed(dec))}</td>
+                        <td>تقدير ميزان (غير تشخيصي)</td>
+                      </tr>`,
+                    )
+                    .join('')}
+                </tbody>
+              </table>
+            </div>`
+          : ''
+      }
       ${
         missing.length > 0
           ? `<p class="health-report-missing"><strong>قياسات مطلوبة غير متاحة في هذا الفحص:</strong> ${escapeHtml(missing.map(formatFieldName).join('، '))} — لا يُفترض أنها ضمن النطاق الطبيعي في غياب قياس مؤكد.</p>`

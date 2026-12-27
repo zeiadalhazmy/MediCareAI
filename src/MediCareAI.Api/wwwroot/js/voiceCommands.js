@@ -67,10 +67,10 @@ const QUESTION_LEAD_PATTERN =
 const QUESTION_ABOUT_EXAM_PATTERN =
   /(?:^|\s)(?:هل\s+(?:ابدا|افحص|احتاج|يوجد|يمكنني\s+ان\s+اعرف|الفحص)|كيف\s+(?:ابدا|افحص|الفحص|يتم|يعمل)|ايش\s+(?:الفحص|هو\s+الفحص)|ما\s+(?:هو\s+الفحص|فائده\s+الفحص)|ليش\s+الفحص|لماذا\s+الفحص|كم\s+يستغرق)(?=\s|$)/;
 
-// Non-measurement health consultation intents (treatment, explanation, lowering fever, symptom cause)
+// Non-measurement health consultation intents (treatment, explanation, lowering fever, losing weight, symptom cause)
 // MUST NEVER be mistaken for a sensor measurement command.
 const NON_MEASUREMENT_INTENT_PATTERN =
-  /(?:^|\s)(?:علاج|اعالج|تعالج|دواء|ادويه|وصفه|مسكن|خافض|اخفض|خفض|تخفيض|انزل|تنزيل|تهدئه|تخفيف|سبب|اسباب|لماذا|ليش|كيف\s+(?:اخفض|انزل|اعالج|اتعامل)|ما\s+سبب|ايش\s+سبب|وش\s+سبب|treat|treatment|cure|lower|reduce|medicine|medication|why\s+do\s+i\s+have|cause\s+of)(?=\s|$)/;
+  /(?:^|\s)(?:علاج|اعالج|تعالج|دواء|ادويه|وصفه|مسكن|خافض|اخفض|خفض|تخفيض|انزل|تنزيل|تهدئه|تخفيف|انقص|انقاص|تنقيص|تخسيس|رجيم|دايت|حميه|زياده\s+الوزن|سبب|اسباب|لماذا|ليش|كيف\s+(?:اخفض|انزل|اعالج|اتعامل|انقص|ازيد)|ما\s+سبب|ايش\s+سبب|وش\s+سبب|treat|treatment|cure|lower|reduce|lose\s+weight|diet|medicine|medication|why\s+do\s+i\s+have|cause\s+of)(?=\s|$)/;
 
 // Unclear mixed-intent statements (hesitation, competing conversation/advice requests, or conditional doubt)
 // MUST NEVER unsafely trigger exam initiation.
@@ -108,11 +108,13 @@ const FULL_EXAM_PATTERNS = [
 // Targeted single-metric measurement requests REQUIRE an explicit measurement action verb
 // (never bare "أريد + حرارة" which would falsely match "أريد علاج السخونة" or "أريد أخفض الحرارة").
 const EXPLICIT_MEASURE_VERB =
-  /(?:^|\s)(?:قيس|اقيس|نقيس|قس|قياس|افحص|فحص|اخذ\s+قياس|عمل\s+قياس|اعمل\s+قياس|سوي\s+قياس|ابدا\s+قياس|measure|check\s+(?:my|the)|test\s+(?:my|the))(?=\s|$)/;
+  /(?:^|\s)(?:قيس|اقيس|نقيس|قس|قياس|افحص|فحص|اوزن|وزن\s+نفسي|اخذ\s+قياس|عمل\s+قياس|اعمل\s+قياس|سوي\s+قياس|ابدا\s+قياس|measure|weigh|check\s+(?:my|the)|test\s+(?:my|the))(?=\s|$)/;
 const TEMP_METRIC_NOUN =
   /(?:^|\s)(?:الحراره|حراره|حرارتي|حراره\s+السطح|درجه\s+الحراره|السخونه|سخونتي|temperature|temp)(?=\s|$)/;
 const PULSE_METRIC_NOUN =
   /(?:^|\s)(?:النبض|نبض|نبضي|نبض\s+القلب|دقات\s+القلب|ضربات\s+القلب|الاكسجين|اكسجين|تشبع\s+الاكسجين|النبض\s+والاكسجين|pulse|heart\s*rate|spo2|oxygen)(?=\s|$)/;
+const WEIGHT_METRIC_NOUN =
+  /(?:^|\s)(?:الوزن|وزن|وزني|كتله\s+الجسم|تركيب\s+الجسم|الميزان|weight|body\s+composition|bmi|scale)(?=\s|$)/;
 
 // Robot self-utterance phrases that must NEVER be re-parsed as user commands if echoed
 const ROBOT_SELF_PHRASES = [
@@ -126,7 +128,7 @@ const ROBOT_SELF_PHRASES = [
 ];
 
 const EXAM_OFFER_CUE_PATTERN =
-  /(?:هل\s+(?:ترغب|تود|تحب|تريد)\s+(?:في\s+|ان\s+)?(?:اجراء\s+فحص|بدء\s+(?:جلسه\s+)?فحص|بدء\s+قياس|قياس\s+|نقيس\s+|نفحص|عمل\s+فحص|اخذ\s+(?:بعض\s+)?القياسات)|هل\s+(?:نبدا|نقيس|نعمل)\s+(?:الفحص|جلسه\s+فحص|قياس\s+|حراره|الحراره|النبض|نبض|الاكسجين)|تود\s+البدء\s+ب(?:فحص|قياس)|would\s+you\s+like\s+to\s+(?:start|begin|run|measure|check)\s+(?:an?\s+|your\s+)?(?:exam|examination|checkup|temperature|pulse|oxygen))/;
+  /(?:هل\s+(?:ترغب|تود|تحب|تريد)\s+(?:في\s+|ان\s+)?(?:اجراء\s+فحص|بدء\s+(?:جلسه\s+)?فحص|بدء\s+قياس|قياس\s+|نقيس\s+|نفحص|عمل\s+فحص|اخذ\s+(?:بعض\s+)?القياسات)|هل\s+(?:نبدا|نقيس|نعمل)\s+(?:الفحص|جلسه\s+فحص|قياس\s+|حراره|الحراره|النبض|نبض|الاكسجين|الوزن|وزنك)|تود\s+البدء\s+ب(?:فحص|قياس)|would\s+you\s+like\s+to\s+(?:start|begin|run|measure|check|weigh)\s+(?:an?\s+|your\s+)?(?:exam|examination|checkup|temperature|pulse|oxygen|weight))/;
 
 // Meta-reference or negation leading into a quoted/example offer phrase MUST NOT arm an exam offer.
 const NEGATED_OR_META_OFFER_PREFIX =
@@ -175,21 +177,24 @@ export function detectOfferedExamScope(replyText) {
     // (e.g. "هل ترغب في قياس النبض وليس الحرارة؟" -> keeps only "هل ترغب في قياس النبض").
     const rawOfferClause = normSentence.slice(match.index);
     const offerClause = rawOfferClause
-      .split(/(?:^|\s)(?:علما\s+ان|مع\s+العلم|دون|بدون|وليس|وليست|ليس|بدلا\s+من|لا\s+قياس|لا\s+الحراره|لا\s+النبض|غير\s+الحراره|غير\s+النبض|مو|مش|rather\s+than|not\s+the|without)(?=\s|$)/)[0]
+      .split(/(?:^|\s)(?:علما\s+ان|مع\s+العلم|دون|بدون|وليس|وليست|ليس|بدلا\s+من|لا\s+قياس|لا\s+الحراره|لا\s+النبض|لا\s+الوزن|غير\s+الحراره|غير\s+النبض|غير\s+الوزن|مو|مش|rather\s+than|not\s+the|without)(?=\s|$)/)[0]
       .trim();
     const offersTemp = /(?:^|\s)(?:و|ب|ل)?(?:الحراره|حراره|حرارتك|temperature|temp)(?=\s|$)/.test(offerClause);
     const offersPulse = /(?:^|\s)(?:و|ب|ل)?(?:النبض|نبض|نبضك|الاكسجين|اكسجين|تشبع\s+الاكسجين|pulse|heart\s*rate|oxygen|spo2)(?=\s|$)/.test(offerClause);
+    const offersWeight = /(?:^|\s)(?:و|ب|ل)?(?:الوزن|وزن|وزنك|تركيب\s+الجسم|weight|scale)(?=\s|$)/.test(offerClause);
     const offersExplicitFull = /(?:فحص\s+(?:شامل|كامل)|القياسات\s+الاوليه|full\s+(?:exam|examination|checkup)|complete\s+(?:exam|examination))/.test(offerClause);
     const offersGenericExam = /(?:اجراء\s+فحص|بدء\s+(?:جلسه\s+)?فحص|جلسه\s+فحص|فحص\s+صحي|الفحص|عمل\s+فحص|exam|examination|checkup)/.test(offerClause);
 
-    // Ambiguous disjunction between distinct exam scopes (e.g. "الحرارة أم النبض", "الحرارة أو فحص شامل")
+    // Ambiguous disjunction between distinct exam scopes (e.g. "الحرارة أم النبض", "الوزن أو الحرارة")
     // MUST require explicit clarification and NEVER silently expand to 'full'.
     const hasDisjunction = OFFER_DISJUNCTION_PATTERN.test(offerClause);
-    if (hasDisjunction && ((offersTemp && offersPulse) || (offersExplicitFull && (offersTemp || offersPulse)))) {
+    const distinctScopesCount = (offersTemp ? 1 : 0) + (offersPulse ? 1 : 0) + (offersWeight ? 1 : 0);
+    if (hasDisjunction && (distinctScopesCount >= 2 || (offersExplicitFull && distinctScopesCount >= 1))) {
       return null;
     }
 
-    // Preserve exact targeted scope even when phrased as "جلسة فحص حرارة السطح" or "جلسة فحص النبض".
+    // Preserve exact targeted scope even when phrased as "جلسة فحص الوزن" or "جلسة فحص حرارة السطح".
+    if (offersWeight && !offersTemp && !offersPulse && !offersExplicitFull) return 'weight';
     if (offersTemp && offersPulse) return 'full';
     if (offersTemp && !offersExplicitFull) return 'temperature';
     if (offersPulse && !offersExplicitFull) return 'pulse';
@@ -256,7 +261,11 @@ export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
     const hasMeasureVerb = EXPLICIT_MEASURE_VERB.test(norm);
     const asksTemp = TEMP_METRIC_NOUN.test(norm);
     const asksPulse = PULSE_METRIC_NOUN.test(norm);
-    if (hasMeasureVerb && (asksTemp || asksPulse)) {
+    const asksWeight = WEIGHT_METRIC_NOUN.test(norm);
+    if (hasMeasureVerb && (asksTemp || asksPulse || asksWeight)) {
+      if (asksWeight && !asksTemp && !asksPulse) {
+        return { type: 'start_exam', scope: 'weight', direct: true };
+      }
       if (asksTemp && asksPulse) {
         return { type: 'start_exam', scope: 'full', direct: true };
       }

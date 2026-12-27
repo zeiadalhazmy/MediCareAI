@@ -32,6 +32,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             .ToArray();
 
         var summaryCounts = BuildLinkedSummaryCounts(owner);
+        var profileHeightCm = store.GetHealthProfile(owner)?.HeightCm;
         int inspected = 0;
 
         foreach (var session in ownedSessions)
@@ -41,7 +42,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, owner, allowLegacyUnowned: false))
                 continue;
 
-            var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+            var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
             if (!snapshot.HasConfirmedStableMeasurement)
                 continue;
 
@@ -75,6 +76,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         var ownedSessions = store.Sessions(deviceId, owner, includeUnownedLegacy: false, limit: SessionCapacityPolicy.DefaultHistoryScanLimit);
         var summaries = store.ListConversationSummaries(owner, null, 100);
         var summariesByExam = BuildSummariesByExam(summaries);
+        var profileHeightCm = store.GetHealthProfile(owner)?.HeightCm;
 
         // Pre-filter purely on session metadata before hydrating per-session readings (avoids N+1 on paginated reads).
         var prefiltered = ownedSessions
@@ -98,7 +100,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
                 var details = store.SessionDetails(session.Id);
                 if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, owner, allowLegacyUnowned: false))
                     continue;
-                var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+                var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
                 var linked = summariesByExam.GetValueOrDefault(session.Id);
                 fastItems.Add(ProjectSummary(details.Session, snapshot, linked?.Count ?? 0));
             }
@@ -112,7 +114,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, owner, allowLegacyUnowned: false))
                 continue;
 
-            var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+            var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
             var linked = summariesByExam.GetValueOrDefault(session.Id);
             var item = ProjectSummary(details.Session, snapshot, linked?.Count ?? 0);
 
@@ -143,14 +145,15 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             return null;
 
         var nowUtc = DateTimeOffset.UtcNow;
-        var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+        var profileHeightCm = store.GetHealthProfile(owner)?.HeightCm;
+        var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
         var linkedSummaries = store.ListConversationSummaries(owner, null, 100)
             .Where(s => s.LinkedExamIds.Contains(sessionId))
             .OrderByDescending(s => s.UpdatedAtUtc)
             .ToArray();
 
         var record = ProjectSummary(details.Session, snapshot, linkedSummaries.Length);
-        var comparison = FindPreviousComparison(owner, record, nowUtc);
+        var comparison = FindPreviousComparison(owner, record, nowUtc, profileHeightCm);
         return new HealthExamRecordDetail(record, snapshot, details.Readings, comparison, linkedSummaries);
     }
 
@@ -165,11 +168,12 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, owner, allowLegacyUnowned: false))
             return null;
         var nowUtc = DateTimeOffset.UtcNow;
-        var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+        var profileHeightCm = store.GetHealthProfile(owner)?.HeightCm;
+        var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
         if (!snapshot.HasConfirmedStableMeasurement)
             return null;
         var record = ProjectSummary(details.Session, snapshot, 0);
-        return FindPreviousComparison(owner, record, nowUtc);
+        return FindPreviousComparison(owner, record, nowUtc, profileHeightCm);
     }
 
     public HealthAnalyticsResponse GetAnalytics(
@@ -199,6 +203,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             .ToArray();
 
         var summaryCounts = BuildLinkedSummaryCounts(owner);
+        var profileHeightCm = store.GetHealthProfile(owner)?.HeightCm;
         var confirmedRecords = new List<HealthExamRecordSummary>();
 
         foreach (var session in ownedCompleted)
@@ -206,7 +211,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             var details = store.SessionDetails(session.Id);
             if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, owner, allowLegacyUnowned: false))
                 continue;
-            var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+            var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
             if (!snapshot.HasConfirmedStableMeasurement)
                 continue;
             confirmedRecords.Add(ProjectSummary(details.Session, snapshot, summaryCounts.GetValueOrDefault(session.Id, 0)));
@@ -216,6 +221,8 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         var tempSeries = new List<AnalyticsPoint>(confirmedRecords.Count);
         var hrSeries = new List<AnalyticsPoint>(confirmedRecords.Count);
         var spo2Series = new List<AnalyticsPoint>(confirmedRecords.Count);
+        var weightSeries = new List<AnalyticsPoint>(confirmedRecords.Count);
+        var bmiSeries = new List<AnalyticsPoint>(confirmedRecords.Count);
 
         foreach (var rec in confirmedRecords)
         {
@@ -223,6 +230,8 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             tempSeries.Add(new AnalyticsPoint(rec.SessionId, ts, rec.SurfaceTemperatureC?.Value, rec.Source));
             hrSeries.Add(new AnalyticsPoint(rec.SessionId, ts, rec.HeartRateBpm?.Value, rec.Source));
             spo2Series.Add(new AnalyticsPoint(rec.SessionId, ts, rec.Spo2Percent?.Value, rec.Source));
+            weightSeries.Add(new AnalyticsPoint(rec.SessionId, ts, rec.WeightKg?.Value, rec.WeightKg?.Source ?? rec.Source));
+            bmiSeries.Add(new AnalyticsPoint(rec.SessionId, ts, rec.Bmi?.Value, rec.Bmi?.Source ?? "server_calculated"));
         }
 
         var latestConfirmed = confirmedRecords.Count > 0 ? confirmedRecords[^1] : null;
@@ -239,7 +248,11 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             BuildStats(tempSeries, "°C", decimals: 1),
             BuildStats(hrSeries, "نبضة/د", decimals: 0),
             BuildStats(spo2Series, "%", decimals: 0),
-            nowUtc);
+            nowUtc,
+            weightSeries,
+            BuildStats(weightSeries, "kg", decimals: 2),
+            bmiSeries,
+            BuildStats(bmiSeries, "kg/m²", decimals: 1));
     }
 
     public HealthReportPayload? BuildExamReport(
@@ -264,7 +277,8 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
                     profile.BirthDate,
                     profile.ChronicConditions,
                     profile.Allergies,
-                    profile.CurrentMedications);
+                    profile.CurrentMedications,
+                    profile.HeightCm);
             }
         }
 
@@ -319,7 +333,8 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             input.BirthDate,
             input.ChronicConditions,
             input.Allergies,
-            input.CurrentMedications);
+            input.CurrentMedications,
+            input.HeightCm);
         if (errors.Count > 0)
             return new SaveHealthProfileOutcome(false, null, errors);
 
@@ -333,7 +348,8 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             NormalizeOptionalText(input.Allergies),
             NormalizeOptionalText(input.CurrentMedications),
             input.ShareWithAiConsent ?? existing?.ShareWithAiConsent ?? false,
-            DateTimeOffset.UtcNow);
+            DateTimeOffset.UtcNow,
+            input.HeightCm.HasValue ? Math.Round(input.HeightCm.Value, 1, MidpointRounding.AwayFromZero) : null);
 
         var saved = store.SaveHealthProfile(profile);
         return new SaveHealthProfileOutcome(true, saved);
@@ -357,6 +373,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         if (profile is null || !profile.ShareWithAiConsent)
             return null;
         if (profile.AgeYears is null &&
+            profile.HeightCm is null &&
             string.IsNullOrWhiteSpace(profile.ChronicConditions) &&
             string.IsNullOrWhiteSpace(profile.Allergies) &&
             string.IsNullOrWhiteSpace(profile.CurrentMedications))
@@ -367,10 +384,11 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             profile.AgeYears,
             profile.ChronicConditions,
             profile.Allergies,
-            profile.CurrentMedications);
+            profile.CurrentMedications,
+            profile.HeightCm);
     }
 
-    private ExamComparison? FindPreviousComparison(string owner, HealthExamRecordSummary current, DateTimeOffset nowUtc)
+    private ExamComparison? FindPreviousComparison(string owner, HealthExamRecordSummary current, DateTimeOffset nowUtc, decimal? profileHeightCm = null)
     {
         if (!current.HasConfirmedStableMeasurement)
             return null;
@@ -389,17 +407,19 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             var prevDetails = store.SessionDetails(prevSession.Id);
             if (prevDetails is null || !OwnershipRule.CanAccessOwnedRecord(prevDetails.Session.OwnerUsername, owner, allowLegacyUnowned: false))
                 continue;
-            var prevSnap = ExamResultSnapshotEvaluator.Build(prevDetails, nowUtc, staleThreshold);
+            var prevSnap = ExamResultSnapshotEvaluator.Build(prevDetails, nowUtc, staleThreshold, profileHeightCm);
             if (!prevSnap.HasConfirmedStableMeasurement)
                 continue;
             var prevRec = ProjectSummary(prevDetails.Session, prevSnap, 0);
             var tempDelta = ComputeDelta(current.SurfaceTemperatureC, prevRec.SurfaceTemperatureC, 1, "°C");
             var hrDelta = ComputeDelta(current.HeartRateBpm, prevRec.HeartRateBpm, 0, "نبضة/د");
             var spo2Delta = ComputeDelta(current.Spo2Percent, prevRec.Spo2Percent, 0, "%");
+            var weightDelta = ComputeDelta(current.WeightKg, prevRec.WeightKg, 2, "kg");
+            var bmiDelta = ComputeDelta(current.Bmi, prevRec.Bmi, 1, "kg/m²");
             // Skip historical exams that share zero confirmed comparable metrics with the current exam.
-            if (tempDelta is null && hrDelta is null && spo2Delta is null)
+            if (tempDelta is null && hrDelta is null && spo2Delta is null && weightDelta is null && bmiDelta is null)
                 continue;
-            return new ExamComparison(prevRec.SessionId, prevSession.EndedAtUtc!.Value, tempDelta, hrDelta, spo2Delta);
+            return new ExamComparison(prevRec.SessionId, prevSession.EndedAtUtc!.Value, tempDelta, hrDelta, spo2Delta, weightDelta, bmiDelta);
         }
         return null;
     }
@@ -431,10 +451,14 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         var includeTemp = ExamScopeRule.IncludesField(scope, "temperatureC");
         var includeHr = ExamScopeRule.IncludesField(scope, "heartRateBpm");
         var includeSpo2 = ExamScopeRule.IncludesField(scope, "spo2Percent");
+        var includeWeight = ExamScopeRule.IncludesField(scope, "weightKg");
 
         var confirmedTemp = includeTemp && IsConfirmed(snapshot.SurfaceTemperatureC) ? snapshot.SurfaceTemperatureC : null;
         var confirmedHr = includeHr && IsConfirmed(snapshot.HeartRateBpm) ? snapshot.HeartRateBpm : null;
         var confirmedSpo2 = includeSpo2 && IsConfirmed(snapshot.Spo2Percent) ? snapshot.Spo2Percent : null;
+        var confirmedWeight = includeWeight && IsConfirmed(snapshot.WeightKg) ? snapshot.WeightKg : null;
+        var calculatedBmi = includeWeight && confirmedWeight is not null ? snapshot.Bmi : null;
+        var confirmedBodyComp = includeWeight && confirmedWeight is not null ? snapshot.BodyComposition : null;
 
         var missingConfirmed = new List<string>(requiredFields.Count);
         var confirmedFields = new List<string>(requiredFields.Count);
@@ -453,6 +477,11 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         {
             if (confirmedSpo2 is not null) confirmedFields.Add("spo2Percent");
             else missingConfirmed.Add("spo2Percent");
+        }
+        if (includeWeight)
+        {
+            if (confirmedWeight is not null) confirmedFields.Add("weightKg");
+            else missingConfirmed.Add("weightKg");
         }
 
         var hasConfirmed = confirmedFields.Count > 0;
@@ -484,7 +513,11 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             snapshot.TotalReadings,
             session.Source,
             linkedSummaryCount,
-            unrequestedFields);
+            unrequestedFields,
+            confirmedWeight,
+            calculatedBmi,
+            confirmedBodyComp,
+            snapshot.HeightCmUsedForBmi);
     }
 
     private static bool IsConfirmed(CapturedMetric? metric) =>
@@ -518,6 +551,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         // Match Arabic scope / status terms naturally
         if ((q.Contains("حرارة") || q.Contains("الحرارة")) && (item.ExamScope == "temperature" || item.SurfaceTemperatureC is not null)) return true;
         if ((q.Contains("نبض") || q.Contains("أكسجين") || q.Contains("اكسجين")) && (item.ExamScope == "pulse" || item.HeartRateBpm is not null || item.Spo2Percent is not null)) return true;
+        if ((q.Contains("وزن") || q.Contains("الوزن") || q.Contains("كتلة") || q.Contains("bmi")) && (item.ExamScope == "weight" || item.WeightKg is not null)) return true;
         if (q.Contains("شامل") && item.ExamScope == "full") return true;
         if ((q.Contains("مكتمل") || q.Contains("مكتملة")) && item.CompletionStatus == "complete") return true;
         if ((q.Contains("جزئ")) && item.CompletionStatus == "partial") return true;

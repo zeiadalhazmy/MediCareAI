@@ -16,6 +16,8 @@
 #include "Mqtt5Packet.h"
 #include "TlsVerify.h"
 #include "Indicators.h"
+#include "BleScaleProtocol.h"
+#include "BleScaleAdapter.h"
 #include "DeviceSecrets.h"
 
 namespace Lan {
@@ -32,6 +34,11 @@ struct Sample {
   bool hasHeartRate;
   bool hasSpO2;
   bool objectDetected;
+  float weightKg;
+  bool hasWeight;
+  bool weightStable;
+  BleScale::ProtocolKind scaleProtocol;
+  BleScale::BodyCompositionReading bodyComp;
 };
 
 static QueueHandle_t samples = nullptr;
@@ -235,6 +242,7 @@ inline void logTlsDiagnostics(const char* stage, uint16_t port, LanTlsClient& cl
 
 struct HeartbeatResult {
   String activeSession;
+  String activeExamScope;
   String lastEndedSession;
   String lastEndedStatus;
 };
@@ -251,7 +259,16 @@ inline bool heartbeat(HeartbeatResult& out) {
   const String url = origin() + "/api/v1/simulation/devices/" + DEVICE_ID + "/heartbeat";
   if (!http.begin(secure, url)) return false;
   http.addHeader("X-Device-Key", DEVICE_KEY);
-  const int status = http.POST("");
+  http.addHeader("Content-Type", "application/json");
+  const auto scaleSnap = BleScaleAdapter::snapshot();
+  JsonDocument hbReq;
+  hbReq["scaleConnected"] = scaleSnap.connected;
+  hbReq["scaleProtocol"] = BleScale::protocolName(scaleSnap.protocol);
+  hbReq["scaleSupportsWeight"] = scaleSnap.supportsWeight;
+  hbReq["scaleSupportsBodyComp"] = scaleSnap.supportsBodyComp;
+  String hbBody;
+  serializeJson(hbReq, hbBody);
+  const int status = http.POST(hbBody);
   if (status != 200) {
     Serial.printf("LAN heartbeat HTTP=%d (%s)\n",
                   status, HTTPClient::errorToString(status).c_str());
@@ -270,6 +287,7 @@ inline bool heartbeat(HeartbeatResult& out) {
     if (doc["activeSession"]["status"].as<String>() != "active" ||
         doc["activeSession"]["deviceId"].as<String>() != DEVICE_ID) return false;
     out.activeSession = doc["activeSession"]["id"].as<String>();
+    out.activeExamScope = doc["activeSession"]["examScope"].as<String>();
     if (out.activeSession.length() != 36) return false;
   }
   if (!doc["lastEndedSession"].isNull()) {
@@ -395,6 +413,24 @@ inline String makePayload(const Sample& s, const String& session, const String& 
   else doc["heartRateBpm"] = nullptr;
   if (s.hasSpO2) doc["spo2Percent"] = s.spo2;
   else doc["spo2Percent"] = nullptr;
+  // Kilograms ONLY across Yaraani; never transmit pounds.
+  if (s.hasWeight && BleScale::plausibleWeight(s.weightKg)) {
+    doc["weightKg"] = roundf(s.weightKg * 100.0f) / 100.0f;
+    doc["weightStable"] = s.weightStable;
+    doc["weightSource"] = BleScale::protocolName(s.scaleProtocol);
+  }
+  // Optional verified body composition fields ONLY when decoded from a verified standard protocol (e.g. 0x181B).
+  if (s.bodyComp.hasAny()) {
+    JsonObject bc = doc["bodyComposition"].to<JsonObject>();
+    bc["source"] = BleScale::protocolName(s.scaleProtocol);
+    if (s.bodyComp.hasBodyFatPercent) bc["bodyFatPercent"] = roundf(s.bodyComp.bodyFatPercent * 10.0f) / 10.0f;
+    if (s.bodyComp.hasMusclePercent) bc["musclePercent"] = roundf(s.bodyComp.musclePercent * 10.0f) / 10.0f;
+    if (s.bodyComp.hasMuscleMassKg) bc["muscleMassKg"] = roundf(s.bodyComp.muscleMassKg * 100.0f) / 100.0f;
+    if (s.bodyComp.hasBodyWaterMassKg) bc["bodyWaterMassKg"] = roundf(s.bodyComp.bodyWaterMassKg * 100.0f) / 100.0f;
+    if (s.bodyComp.hasFatFreeMassKg) bc["fatFreeMassKg"] = roundf(s.bodyComp.fatFreeMassKg * 100.0f) / 100.0f;
+    if (s.bodyComp.hasBasalMetabolicRateKcal) bc["basalMetabolicRateKcal"] = static_cast<int>(lroundf(s.bodyComp.basalMetabolicRateKcal));
+    if (s.bodyComp.hasImpedanceOhm) bc["impedanceOhm"] = roundf(s.bodyComp.impedanceOhm * 10.0f) / 10.0f;
+  }
   String json;
   serializeJson(doc, json);
   return json;
@@ -417,8 +453,9 @@ inline void worker(void*) {
   Indicators::SessionEventTracker sessionTracker;
   bool timeStarted = false;
   bool tlsBannerPrinted = false;
-  String session, pending, pendingId;
+  String session, activeScope, pending, pendingId;
   for (;;) {
+    BleScaleAdapter::service(millis());
     if (WiFi.status() != WL_CONNECTED) {
       timeStarted = false;
       sessionKnown = false;
@@ -503,11 +540,20 @@ inline void worker(void*) {
           pendingId = "";
           observedAt = millis();
           session = current;
+          activeScope = hb.activeExamScope;
           ++sampleGeneration; // require acquisition window reset for the new exam
+          BleScaleAdapter::setExamContext(sampleGeneration.load(), activeScope == "weight");
           publishAttempted = false;
+        } else {
+          activeScope = hb.activeExamScope;
+          BleScaleAdapter::setExamContext(sampleGeneration.load(), activeScope == "weight");
         }
         examActiveState.store(session.length() > 0);
-        Serial.printf("LAN heartbeat OK; exam=%s\n", session.length() ? "active" : "none");
+        Serial.printf("LAN heartbeat OK; exam=%s scope=%s scale=%s freeHeap=%u\n",
+                      session.length() ? "active" : "none",
+                      activeScope.length() ? activeScope.c_str() : "none",
+                      BleScaleAdapter::snapshot().connected ? "connected" : "disconnected",
+                      ESP.getFreeHeap());
       }
     }
     if (sessionKnown && session.length() &&

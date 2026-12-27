@@ -31,7 +31,8 @@ internal static class Program
             TestDeterministicSchedulesAndRestart(Path.Combine(tempDir, "reminders.db"));
             TestP26ReminderCapacityConcurrencyAndReservation(Path.Combine(tempDir, "p26-rem.db"));
             TestP26ExamCapacityPolicyAndConcurrency(Path.Combine(tempDir, "p26-cap.db"));
-            Console.WriteLine("PASS: P25/P26 deterministic clock, timezone/DST, concurrency, capacity, SQLite restart, and G0 backend fixture tests verified");
+            TestP27BleScaleAndWeightIntegration(Path.Combine(tempDir, "p27-scale.db"));
+            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -395,5 +396,122 @@ internal static class Program
             "SessionCapacitySnapshot reflects accurate owner and global ceiling state");
 
         Console.WriteLine("[PASS] P26-G1 configurable atomic exam capacity (per-owner + global + legacy + shared ESP32 concurrency) verified");
+    }
+
+    private static void TestP27BleScaleAndWeightIntegration(string dbPath)
+    {
+        var store = new SqliteSimulationStore(dbPath);
+        var telemetry = new TelemetryUseCases(store);
+        var records = new HealthRecordsUseCases(store, TimeSpan.FromMinutes(5));
+
+        var reg = telemetry.RegisterDevice("esp32-scale-01");
+        Assert(reg.Success && reg.DeviceKey is not null, "Register BLE scale ESP32 device");
+
+        // 1. Heartbeat with additive scale metadata + backward compatibility
+        var hb = telemetry.RecordHeartbeat("esp32-scale-01", reg.DeviceKey, new DeviceHeartbeatMetadata(
+            ScaleConnected: true,
+            ScaleProtocol: "ble_scale_if_fff0",
+            ScaleSupportsWeight: true,
+            ScaleSupportsBodyComp: false));
+        Assert(hb is not null && hb.ScaleConnected == true && hb.ScaleProtocol == "ble_scale_if_fff0",
+            "Heartbeat must persist scaleConnected and scaleProtocol");
+        Assert(hb!.ScaleCapabilities is { Count: 1 } && hb.ScaleCapabilities[0] == "weight",
+            "IF_B2A scale must expose weight capability only (never unverified body_composition)");
+
+        // 2. Zero-weight frames (244 observed physically) and implausible weights MUST be rejected!
+        var zeroErr = ReadingValidation.Validate(new ReadingInput("esp32-scale-01", null, null, null, null, WeightKg: 0.00m, WeightStable: false));
+        Assert(zeroErr.ContainsKey("weightKg"), "Zero-weight live frame must be rejected");
+        var zeroStableErr = ReadingValidation.Validate(new ReadingInput("esp32-scale-01", null, null, null, null, WeightKg: 0.00m, WeightStable: true));
+        Assert(zeroStableErr.ContainsKey("weightKg"), "Zero-weight stable frame must be rejected");
+
+        // 3. Start weight exam for alice, send live unstable (0xA0) -> NOT confirmed; send verified 59.45 kg stable (0xAA) -> confirmed!
+        var (st1, sess1) = telemetry.StartSession("esp32-scale-01", "alice", "weight");
+        Assert(st1 == SessionChange.Success && sess1 is not null && sess1.ExamScope == "weight", "Start weight exam");
+
+        var liveIngest = telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess1!.Id, MeasurementId: "scale-live-1",
+            WeightKg: 59.10m, WeightStable: false, WeightSource: "ble_scale_if_fff0"), reg.DeviceKey);
+        Assert(liveIngest.Status == IngestResult.Accepted, "Live frame accepted for telemetry");
+        var snapLive = telemetry.GetSessionSnapshot(sess1.Id, "alice")!;
+        Assert(!snapLive.HasConfirmedStableMeasurement && snapLive.WeightKg?.Provenance == "single_reading",
+            "Unstable live weight frame must NEVER be confirmed_stable");
+
+        var stableIngest = telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess1.Id, MeasurementId: "scale-stable-1",
+            WeightKg: 59.45m, WeightStable: true, WeightSource: "ble_scale_if_fff0"), reg.DeviceKey);
+        Assert(stableIngest.Status == IngestResult.Accepted, "Confirmed stable 59.45 kg accepted");
+
+        // Duplicate identical measurementId -> Duplicate; different weight same measurementId -> DuplicateConflict!
+        var dupOk = telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess1.Id, MeasurementId: "scale-stable-1",
+            WeightKg: 59.45m, WeightStable: true, WeightSource: "ble_scale_if_fff0"), reg.DeviceKey);
+        Assert(dupOk.Status == IngestResult.Duplicate, "Identical measurementId replay must return Duplicate");
+
+        var dupConflict = telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess1.Id, MeasurementId: "scale-stable-1",
+            WeightKg: 18.15m, WeightStable: true, WeightSource: "ble_scale_if_fff0"), reg.DeviceKey);
+        Assert(dupConflict.Status == IngestResult.DuplicateConflict, "Conflicting weight for same measurementId must return DuplicateConflict");
+
+        telemetry.EndSession(sess1.Id, "completed", "alice");
+
+        // 4. Without recorded height, BMI MUST be null (never fabricated!) and BodyComposition MUST be null!
+        var detailNoHeight = records.GetPersonalExamDetail("alice", sess1.Id)!;
+        Assert(detailNoHeight.Record.WeightKg?.Value == 59.45m && detailNoHeight.Record.WeightKg.Unit == "kg",
+            "Confirmed weight must be 59.45 kg");
+        Assert(detailNoHeight.Record.WeightKg!.MeasurementKind == "direct_measurement", "Weight kind must be direct_measurement");
+        Assert(detailNoHeight.Record.Bmi is null, "BMI must NEVER be fabricated without recorded height");
+        Assert(detailNoHeight.Record.BodyComposition is null, "Unverified body composition must stay null");
+
+        // 5. Record alice height = 170.0 cm -> BMI = 59.45 / (1.70^2) = 20.6 kg/m² (server_calculated)!
+        var saveProfile = records.SaveHealthProfile("alice", new UserHealthProfileUpdateRequest(HeightCm: 170.0m));
+        Assert(saveProfile.Success && saveProfile.Profile?.HeightCm == 170.0m, "Save profile heightCm");
+        var badHeight = records.SaveHealthProfile("alice", new UserHealthProfileUpdateRequest(HeightCm: 20.0m));
+        Assert(!badHeight.Success && badHeight.ValidationErrors!.ContainsKey("heightCm"), "Reject implausible heightCm");
+
+        var detailWithHeight = records.GetPersonalExamDetail("alice", sess1.Id)!;
+        Assert(detailWithHeight.Record.Bmi is not null && detailWithHeight.Record.Bmi.Value == 20.6m &&
+               detailWithHeight.Record.Bmi.Provenance == "server_calculated" &&
+               detailWithHeight.Record.Bmi.MeasurementKind == "server_calculated",
+            $"Expected server-calculated BMI 20.6, got {detailWithHeight.Record.Bmi?.Value}");
+
+        // 6. Second confirmed weight exam (18.15 kg verified physical frame) + verified 0x181B optional body composition
+        var (st2, sess2) = telemetry.StartSession("esp32-scale-01", "alice", "weight");
+        Assert(st2 == SessionChange.Success && sess2 is not null, "Start second weight exam");
+        telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess2!.Id, MeasurementId: "scale-stable-2",
+            WeightKg: 18.15m, WeightStable: true, WeightSource: "ble_scale_sig_181b",
+            BodyComposition: new BodyCompositionMetrics(BodyFatPercent: 21.4m, MuscleMassKg: 32.5m, Source: "ble_scale_sig_181b")),
+            reg.DeviceKey);
+        telemetry.EndSession(sess2.Id, "completed", "alice");
+
+        var detail2 = records.GetPersonalExamDetail("alice", sess2.Id)!;
+        Assert(detail2.PreviousComparison?.WeightKg is not null &&
+               detail2.PreviousComparison.WeightKg.Unit == "kg" &&
+               detail2.PreviousComparison.WeightKg.Delta == -41.30m,
+            $"Expected weight delta -41.30 kg, got {detail2.PreviousComparison?.WeightKg?.Delta}");
+        Assert(detail2.Record.BodyComposition?.Provenance == "scale_estimate" &&
+               detail2.Record.BodyComposition.BodyFatPercent == 21.4m &&
+               detail2.Record.BodyComposition.BoneMassKg is null,
+            "Verified body composition must keep scale_estimate provenance and never fabricate absent metrics");
+
+        // 7. Strict two-user isolation + SQLite restart persistence + kg-only Arabic speech formatting
+        Assert(records.GetPersonalExamDetail("bob", sess1.Id) is null, "Bob must NOT access Alice's weight exam");
+        Assert(records.GetAnalytics("bob", "all", null, "weight").ConfirmedExamCount == 0, "Bob must see 0 weight exams");
+        var storeRestarted = new SqliteSimulationStore(dbPath);
+        Assert(storeRestarted.GetHealthProfile("alice")?.HeightCm == 170.0m, "HeightCm must persist across SQLite restart");
+        var restartedDev = storeRestarted.Devices().Single(d => d.DeviceId == "esp32-scale-01");
+        Assert(restartedDev.ScaleConnected == true && restartedDev.ScaleProtocol == "ble_scale_if_fff0",
+            "Device scale metadata must persist across SQLite restart");
+
+        var spokenAr = SpeechTextFormatter.FormatForSpeech("الوزن 59.45 kg ومؤشر BMI هو 20.6 kg/m²", "ar");
+        Assert(spokenAr.Contains("59 فاصلة 45 كيلوغرام") && spokenAr.Contains("مؤشر كتلة الجسم") && !spokenAr.Contains("lb"),
+            $"Unexpected Arabic speech formatting: {spokenAr}");
+
+        Console.WriteLine("[PASS] P27-B01 BLE scale weight, kg-only policy, BMI calculation, optional body composition, dedup, and owner isolation verified");
     }
 }

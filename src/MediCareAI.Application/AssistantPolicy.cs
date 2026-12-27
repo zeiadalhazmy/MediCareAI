@@ -87,7 +87,9 @@ public static class AssistantPolicy
         "حساس", "اصبع", "دواء", "طبيب", "الم", "وجع", "صداع", "مصدع", "دوخه", "دايخ",
         "تعب", "تعبان", "هلكان", "سعال", "كحه", "حلق", "زكام", "مغص", "ضغط",
         "توعيه", "ارشاد", "نوم", "ارق", "ماء", "سوائل",
+        "وزن", "وزني", "الوزن", "ميزان", "الميزان", "كتله", "طول", "طولي", "سمنه", "نحافه",
         "health", "symptom", "temperature", "fever", "heart", "pulse", "bpm", "spo2", "oxygen",
+        "weight", "scale", "bmi", "height",
         "reading", "sensor", "exam", "session", "finger", "pain", "headache", "dizzy", "cough", "doctor"
     ];
 

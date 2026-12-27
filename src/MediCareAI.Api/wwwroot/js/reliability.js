@@ -55,6 +55,13 @@ export function assessReading(
   ) {
     unreliableFields.push('spo2Percent');
   }
+  if (
+    reading.weightKg !== null &&
+    reading.weightKg !== undefined &&
+    (reading.weightKg < 2 || reading.weightKg > 300 || reading.weightStable === false)
+  ) {
+    unreliableFields.push('weightKg');
+  }
 
   const receivedMs = new Date(reading.receivedAtUtc).getTime();
   const isStale = !Number.isNaN(receivedMs) && nowMs - receivedMs > staleThresholdMs;

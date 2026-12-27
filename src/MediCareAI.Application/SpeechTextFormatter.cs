@@ -67,6 +67,10 @@ public static partial class SpeechTextFormatter
             text = BpmUnitRegex().Replace(text, "$1 beats per minute");
             text = StandaloneBpmRegex().Replace(text, "beats per minute");
             text = ArabicBpmSlashRegex().Replace(text, "beats per minute");
+            text = BmiAbbrevRegex().Replace(text, "body mass index");
+            text = KgPerSqmRegex().Replace(text, "$1 kilograms per square meter");
+            text = KilogramUnitRegex().Replace(text, "$1 kilograms");
+            text = KcalUnitRegex().Replace(text, "$1 kilocalories");
         }
         else
         {
@@ -74,6 +78,7 @@ public static partial class SpeechTextFormatter
             text = O2Regex().Replace(text, "الأكسجين");
             text = HrAbbrevRegex().Replace(text, "معدل النبض");
             text = EcgAbbrevRegex().Replace(text, "تخطيط القلب");
+            text = BmiAbbrevRegex().Replace(text, "مؤشر كتلة الجسم");
             text = SensorNamesRegex().Replace(text, m =>
                 m.Value.StartsWith("MLX", StringComparison.OrdinalIgnoreCase) ? "حساس الحرارة" : "حساس النبض والأكسجين");
 
@@ -87,6 +92,9 @@ public static partial class SpeechTextFormatter
             text = BpmUnitRegex().Replace(text, "$1 نبضة في الدقيقة");
             text = StandaloneBpmRegex().Replace(text, "نبضة في الدقيقة");
             text = ArabicBpmSlashRegex().Replace(text, "نبضة في الدقيقة");
+            text = KgPerSqmRegex().Replace(text, "$1 كيلوغرام لكل متر مربع");
+            text = KilogramUnitRegex().Replace(text, "$1 كيلوغرام");
+            text = KcalUnitRegex().Replace(text, "$1 سعرة حرارية");
 
             // Preserve significant leading zeros and long fractional parts without dropping/corrupting digits.
             text = DecimalRegex().Replace(text, m => FormatArabicDecimalForSpeech(m.Groups[1].Value, m.Groups[2].Value));
@@ -253,6 +261,18 @@ public static partial class SpeechTextFormatter
 
     [GeneratedRegex(@"نبضة\s*/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])")]
     private static partial Regex ArabicBpmSlashRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])BMI(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    private static partial Regex BmiAbbrevRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kg/m(?:\^?2|²)(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    private static partial Regex KgPerSqmRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:kg|كجم|كغ)(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    private static partial Regex KilogramUnitRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])", RegexOptions.IgnoreCase)]
+    private static partial Regex KcalUnitRegex();
 
     [GeneratedRegex(@"[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F\u200B-\u200F\u202A-\u202E\uFEFF]")]
     private static partial Regex ControlCharsRegex();

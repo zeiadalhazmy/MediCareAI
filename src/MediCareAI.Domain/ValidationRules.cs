@@ -19,7 +19,11 @@ public static class MeasurementIdRule
         existing.TemperatureC == incoming.TemperatureC &&
         existing.HeartRateBpm == incoming.HeartRateBpm &&
         existing.Spo2Percent == incoming.Spo2Percent &&
-        existing.ObjectDetected == incoming.ObjectDetected;
+        existing.ObjectDetected == incoming.ObjectDetected &&
+        existing.WeightKg == incoming.WeightKg &&
+        existing.WeightStable == incoming.WeightStable &&
+        string.Equals(existing.WeightSource, incoming.WeightSource, StringComparison.Ordinal) &&
+        Equals(existing.BodyComposition, incoming.BodyComposition);
 }
 
 public static class DeviceConnectionRule
@@ -52,9 +56,41 @@ public static class ReadingValidation
             errors["heartRateBpm"] = ["Expected 0–300 or null."];
         if (input.Spo2Percent is not null && (input.Spo2Percent < 0 || input.Spo2Percent > 100))
             errors["spo2Percent"] = ["Expected 0–100 or null."];
+        if (input.WeightKg is not null && (input.WeightKg < 2m || input.WeightKg > 300m))
+            errors["weightKg"] = ["Expected 2–300 kg or null (kilograms only; zero-weight frames rejected)."];
+        if (input.WeightSource is not null && !Regex.IsMatch(input.WeightSource, @"\A[A-Za-z0-9_.:-]{1,64}\z"))
+            errors["weightSource"] = ["Use 1–64 safe ASCII identifier characters."];
+        if (input.BodyComposition is { } bc)
+        {
+            if (bc.BodyFatPercent is < 1m or > 75m)
+                errors["bodyComposition.bodyFatPercent"] = ["Expected 1–75% or null."];
+            if (bc.BodyFatMassKg is <= 0m or > 200m)
+                errors["bodyComposition.bodyFatMassKg"] = ["Expected >0–200 kg or null."];
+            if (bc.MusclePercent is < 5m or > 90m)
+                errors["bodyComposition.musclePercent"] = ["Expected 5–90% or null."];
+            if (bc.MuscleMassKg is <= 0m or > 150m)
+                errors["bodyComposition.muscleMassKg"] = ["Expected >0–150 kg or null."];
+            if (bc.BodyWaterPercent is < 20m or > 85m)
+                errors["bodyComposition.bodyWaterPercent"] = ["Expected 20–85% or null."];
+            if (bc.BodyWaterMassKg is <= 0m or > 150m)
+                errors["bodyComposition.bodyWaterMassKg"] = ["Expected >0–150 kg or null."];
+            if (bc.BoneMassKg is <= 0m or > 20m)
+                errors["bodyComposition.boneMassKg"] = ["Expected >0–20 kg or null."];
+            if (bc.FatFreeMassKg is <= 0m or > 200m)
+                errors["bodyComposition.fatFreeMassKg"] = ["Expected >0–200 kg or null."];
+            if (bc.VisceralFatIndicator is < 1m or > 60m)
+                errors["bodyComposition.visceralFatIndicator"] = ["Expected 1–60 or null."];
+            if (bc.BasalMetabolicRateKcal is < 400 or > 6000)
+                errors["bodyComposition.basalMetabolicRateKcal"] = ["Expected 400–6000 kcal or null."];
+            if (bc.MetabolicAgeYears is < 5 or > 120)
+                errors["bodyComposition.metabolicAgeYears"] = ["Expected 5–120 years or null."];
+            if (bc.ImpedanceOhm is < 50m or > 2000m)
+                errors["bodyComposition.impedanceOhm"] = ["Expected 50–2000 Ohm or null."];
+        }
         if (input.MeasurementId is not null && !MeasurementIdRule.IsValid(input.MeasurementId))
             errors["measurementId"] = ["Use 1–128 ASCII letters, digits, '.', ':', '-' or '_'."];
-        if (input.TemperatureC is null && input.HeartRateBpm is null && input.Spo2Percent is null && input.ObjectDetected is null)
+        if (input.TemperatureC is null && input.HeartRateBpm is null && input.Spo2Percent is null &&
+            input.ObjectDetected is null && input.WeightKg is null && (input.BodyComposition is null || !input.BodyComposition.HasAnyMetric))
             errors["measurements"] = ["Provide at least one measurement or objectDetected."];
         return errors;
     }
@@ -68,6 +104,7 @@ public static class SessionContextEvaluator
         var includeTemp = ExamScopeRule.IncludesField(scope, "temperatureC");
         var includeHr = ExamScopeRule.IncludesField(scope, "heartRateBpm");
         var includeSpo2 = ExamScopeRule.IncludesField(scope, "spo2Percent");
+        var includeWeight = ExamScopeRule.IncludesField(scope, "weightKg");
 
         var latest = details.Readings.Count > 0 ? details.Readings[^1] : null;
         if (latest is null)
@@ -91,17 +128,20 @@ public static class SessionContextEvaluator
         if (includeTemp && latest.TemperatureC is null) missing.Add("temperatureC");
         if (includeHr && latest.HeartRateBpm is null) missing.Add("heartRateBpm");
         if (includeSpo2 && latest.Spo2Percent is null) missing.Add("spo2Percent");
+        if (includeWeight && latest.WeightKg is null) missing.Add("weightKg");
         if (includeTemp && latest.ObjectDetected is null) missing.Add("objectDetected");
 
         var noObject = latest.ObjectDetected == false;
         // HW-511 binary IR presence gates non-contact MLX90614 surface temperature ONLY.
-        // MAX30100 finger pulse oximeter is physically independent and validated on its own signal bounds.
+        // MAX30100 finger pulse oximeter and BLE scale are physically independent.
         if (includeTemp && latest.TemperatureC is not null && (noObject || latest.TemperatureC < 25m || latest.TemperatureC > 45m))
             unreliable.Add("temperatureC");
         if (includeHr && latest.HeartRateBpm is not null && (latest.HeartRateBpm < 30 || latest.HeartRateBpm > 220))
             unreliable.Add("heartRateBpm");
         if (includeSpo2 && latest.Spo2Percent is not null && (latest.Spo2Percent < 50m || latest.Spo2Percent > 100m))
             unreliable.Add("spo2Percent");
+        if (includeWeight && latest.WeightKg is not null && (latest.WeightKg < 2m || latest.WeightKg > 300m || latest.WeightStable == false))
+            unreliable.Add("weightKg");
 
         var isCompleted = string.Equals(details.Session.Status, "completed", StringComparison.OrdinalIgnoreCase);
         var isStale = !isCompleted && (nowUtc - latest.ReceivedAtUtc) > staleThreshold;
@@ -125,7 +165,11 @@ public static class SessionContextEvaluator
 
 public static class ExamResultSnapshotEvaluator
 {
-    public static ExamResultSnapshot Build(ExamDetails details, DateTimeOffset nowUtc, TimeSpan staleThreshold)
+    public static ExamResultSnapshot Build(
+        ExamDetails details,
+        DateTimeOffset nowUtc,
+        TimeSpan staleThreshold,
+        decimal? profileHeightCm = null)
     {
         var session = details.Session;
         var scope = ExamScopeRule.Normalize(session.ExamScope);
@@ -134,14 +178,18 @@ public static class ExamResultSnapshotEvaluator
         var includeTemp = ExamScopeRule.IncludesField(scope, "temperatureC");
         var includeHr = ExamScopeRule.IncludesField(scope, "heartRateBpm");
         var includeSpo2 = ExamScopeRule.IncludesField(scope, "spo2Percent");
+        var includeWeight = ExamScopeRule.IncludesField(scope, "weightKg");
 
         CapturedMetric? singleTemp = null, confirmedTemp = null;
         CapturedMetric? singleHr = null, confirmedHr = null;
         CapturedMetric? singleSpo2 = null, confirmedSpo2 = null;
+        CapturedMetric? singleWeight = null, confirmedWeight = null;
+        BodyCompositionMetrics? acceptedBodyComp = null;
 
         decimal? prevTemp = null;
         int? prevHr = null;
         decimal? prevSpo2 = null;
+        decimal? prevWeight = null;
         bool? latestObject = null;
         DateTimeOffset? latestReadingAt = null;
         int validOwnedCount = 0;
@@ -170,7 +218,7 @@ public static class ExamResultSnapshotEvaluator
                 if (r.TemperatureC is >= 25m and <= 45m && r.ObjectDetected == true)
                 {
                     var rounded = Math.Round(r.TemperatureC.Value, 1, MidpointRounding.AwayFromZero);
-                    var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading");
+                    var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading", "°C", "mlx90614", "direct_measurement");
                     singleTemp = metric;
                     if (prevTemp is not null && Math.Abs(r.TemperatureC.Value - prevTemp.Value) <= 1.5m)
                         confirmedTemp = metric with { Provenance = "confirmed_stable" };
@@ -187,7 +235,7 @@ public static class ExamResultSnapshotEvaluator
                 // MAX30100 optical pulse is physically independent of the separate HW-511 IR sensor.
                 if (r.HeartRateBpm is >= 30 and <= 220)
                 {
-                    var metric = new CapturedMetric(r.HeartRateBpm.Value, r.Id, r.ReceivedAtUtc, "single_reading");
+                    var metric = new CapturedMetric(r.HeartRateBpm.Value, r.Id, r.ReceivedAtUtc, "single_reading", "نبضة/د", "max30100", "direct_measurement");
                     singleHr = metric;
                     if (prevHr is not null && Math.Abs(r.HeartRateBpm.Value - prevHr.Value) <= 15)
                         confirmedHr = metric with { Provenance = "confirmed_stable" };
@@ -205,7 +253,7 @@ public static class ExamResultSnapshotEvaluator
                 if (r.Spo2Percent is >= 50m and <= 100m)
                 {
                     var rounded = Math.Round(r.Spo2Percent.Value, 0, MidpointRounding.AwayFromZero);
-                    var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading");
+                    var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading", "%", "max30100", "direct_measurement");
                     singleSpo2 = metric;
                     if (prevSpo2 is not null && Math.Abs(r.Spo2Percent.Value - prevSpo2.Value) <= 4m)
                         confirmedSpo2 = metric with { Provenance = "confirmed_stable" };
@@ -216,25 +264,87 @@ public static class ExamResultSnapshotEvaluator
                     prevSpo2 = null;
                 }
             }
+
+            if (includeWeight)
+            {
+                // Kilograms only (2..300 kg). Hardware-locked stable frames (weightStable == true, e.g. IF 0xAA
+                // or standard SIG 0x2A9D) confirm immediately; live unstable frames (weightStable == false)
+                // NEVER become confirmed_stable even if repeated.
+                if (r.WeightKg is >= 2m and <= 300m)
+                {
+                    var roundedKg = Math.Round(r.WeightKg.Value, 2, MidpointRounding.AwayFromZero);
+                    var src = string.IsNullOrWhiteSpace(r.WeightSource) ? "ble_scale" : r.WeightSource;
+                    var metric = new CapturedMetric(roundedKg, r.Id, r.ReceivedAtUtc, "single_reading", "kg", src, "direct_measurement");
+                    singleWeight = metric;
+                    if (r.WeightStable == true)
+                    {
+                        confirmedWeight = metric with { Provenance = "confirmed_stable" };
+                        prevWeight = r.WeightKg.Value;
+                    }
+                    else if (r.WeightStable is null && prevWeight is not null && Math.Abs(r.WeightKg.Value - prevWeight.Value) <= 0.15m)
+                    {
+                        confirmedWeight = metric with { Provenance = "confirmed_stable" };
+                        prevWeight = r.WeightKg.Value;
+                    }
+                    else if (r.WeightStable == false)
+                    {
+                        prevWeight = null;
+                    }
+                    else
+                    {
+                        prevWeight = r.WeightKg.Value;
+                    }
+
+                    if (r.BodyComposition is { HasAnyMetric: true } bc)
+                    {
+                        acceptedBodyComp = bc with { Provenance = "scale_estimate" };
+                    }
+                }
+                else
+                {
+                    prevWeight = null;
+                }
+            }
         }
 
         var temp = includeTemp ? (confirmedTemp ?? singleTemp) : null;
         var hr = includeHr ? (confirmedHr ?? singleHr) : null;
         var spo2 = includeSpo2 ? (confirmedSpo2 ?? singleSpo2) : null;
+        var weight = includeWeight ? (confirmedWeight ?? singleWeight) : null;
+
+        // Calculate BMI strictly from confirmed weight (kg) and recorded height (m); never fabricate BMI.
+        CapturedMetric? bmi = null;
+        decimal? usedHeightCm = null;
+        if (includeWeight && confirmedWeight is not null && profileHeightCm is >= 50m and <= 250m)
+        {
+            var heightM = profileHeightCm.Value / 100m;
+            var bmiVal = Math.Round(confirmedWeight.Value / (heightM * heightM), 1, MidpointRounding.AwayFromZero);
+            usedHeightCm = Math.Round(profileHeightCm.Value, 1, MidpointRounding.AwayFromZero);
+            bmi = new CapturedMetric(
+                bmiVal,
+                confirmedWeight.ReadingId,
+                confirmedWeight.CapturedAtUtc,
+                "server_calculated",
+                "kg/m²",
+                "calculated_from_weight_and_profile_height",
+                "server_calculated");
+        }
 
         var missing = new List<string>(requiredFields.Count);
         if (includeTemp && temp is null) missing.Add("temperatureC");
         if (includeHr && hr is null) missing.Add("heartRateBpm");
         if (includeSpo2 && spo2 is null) missing.Add("spo2Percent");
+        if (includeWeight && weight is null) missing.Add("weightKg");
 
         var confirmedFields = new List<string>(requiredFields.Count);
         if (includeTemp && confirmedTemp is not null) confirmedFields.Add("temperatureC");
         if (includeHr && confirmedHr is not null) confirmedFields.Add("heartRateBpm");
         if (includeSpo2 && confirmedSpo2 is not null) confirmedFields.Add("spo2Percent");
+        if (includeWeight && confirmedWeight is not null) confirmedFields.Add("weightKg");
 
         var isActive = string.Equals(session.Status, "active", StringComparison.OrdinalIgnoreCase);
         var isLiveCurrent = isActive && latestReadingAt is not null && (nowUtc - latestReadingAt.Value) <= staleThreshold;
-        var hasAny = temp is not null || hr is not null || spo2 is not null;
+        var hasAny = temp is not null || hr is not null || spo2 is not null || weight is not null;
         var hasConfirmedStable = confirmedFields.Count > 0;
         var completionStatus = missing.Count == 0
             ? "complete"
@@ -270,7 +380,11 @@ public static class ExamResultSnapshotEvaluator
             confirmedFields,
             scope,
             requiredFields,
-            unrequestedFields);
+            unrequestedFields,
+            weight,
+            bmi,
+            includeWeight ? acceptedBodyComp : null,
+            usedHeightCm);
     }
 }
 
@@ -279,12 +393,15 @@ public static class ExamScopeRule
     public const string Full = "full";
     public const string Temperature = "temperature";
     public const string Pulse = "pulse";
+    public const string Weight = "weight";
 
     private static readonly string[] FullRequired = ["temperatureC", "heartRateBpm", "spo2Percent"];
     private static readonly string[] TempRequired = ["temperatureC"];
     private static readonly string[] PulseRequired = ["heartRateBpm", "spo2Percent"];
+    private static readonly string[] WeightRequired = ["weightKg"];
     private static readonly string[] TempUnrequested = ["heartRateBpm", "spo2Percent"];
     private static readonly string[] PulseUnrequested = ["temperatureC"];
+    private static readonly string[] WeightUnrequested = ["temperatureC", "heartRateBpm", "spo2Percent"];
     private static readonly string[] NoneUnrequested = [];
 
     public static string Normalize(string? scope)
@@ -294,6 +411,7 @@ public static class ExamScopeRule
         {
             Temperature => Temperature,
             Pulse => Pulse,
+            Weight or "body_composition" => Weight,
             _ => Full
         };
     }
@@ -302,6 +420,7 @@ public static class ExamScopeRule
     {
         Temperature => TempRequired,
         Pulse => PulseRequired,
+        Weight => WeightRequired,
         _ => FullRequired
     };
 
@@ -309,6 +428,7 @@ public static class ExamScopeRule
     {
         Temperature => TempUnrequested,
         Pulse => PulseUnrequested,
+        Weight => WeightUnrequested,
         _ => NoneUnrequested
     };
 
@@ -317,6 +437,7 @@ public static class ExamScopeRule
         Temperature => string.Equals(field, "temperatureC", StringComparison.Ordinal),
         Pulse => string.Equals(field, "heartRateBpm", StringComparison.Ordinal) ||
                  string.Equals(field, "spo2Percent", StringComparison.Ordinal),
+        Weight => string.Equals(field, "weightKg", StringComparison.Ordinal),
         _ => string.Equals(field, "temperatureC", StringComparison.Ordinal) ||
              string.Equals(field, "heartRateBpm", StringComparison.Ordinal) ||
              string.Equals(field, "spo2Percent", StringComparison.Ordinal)
@@ -325,7 +446,7 @@ public static class ExamScopeRule
     public static bool IsValidFilter(string? scope)
     {
         if (string.IsNullOrWhiteSpace(scope)) return true;
-        return scope.Trim().ToLowerInvariant() is "all" or Full or Temperature or Pulse;
+        return scope.Trim().ToLowerInvariant() is "all" or Full or Temperature or Pulse or Weight;
     }
 }
 
@@ -358,7 +479,8 @@ public static class HealthProfileValidation
         string? birthDate,
         string? chronicConditions,
         string? allergies,
-        string? currentMedications)
+        string? currentMedications,
+        decimal? heightCm = null)
     {
         var errors = new Dictionary<string, string[]>();
 
@@ -370,6 +492,9 @@ public static class HealthProfileValidation
 
         if (ageYears.HasValue && (ageYears.Value < 1 || ageYears.Value > 120))
             errors["ageYears"] = ["Age must be between 1 and 120 years."];
+
+        if (heightCm.HasValue && (heightCm.Value < 50m || heightCm.Value > 250m))
+            errors["heightCm"] = ["Height must be between 50 and 250 cm."];
 
         if (!string.IsNullOrWhiteSpace(birthDate))
         {

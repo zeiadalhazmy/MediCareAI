@@ -69,26 +69,54 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
 
     private static void EnsureLastSeenColumn(SqliteConnection connection)
     {
-        var hasLastSeen = false;
+        var cols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         using (var pragma = connection.CreateCommand())
         {
             pragma.CommandText = "PRAGMA table_info(devices);";
             using var reader = pragma.ExecuteReader();
             while (reader.Read())
-            {
-                if (string.Equals(reader.GetString(1), "last_seen_utc", StringComparison.OrdinalIgnoreCase))
-                {
-                    hasLastSeen = true;
-                    break;
-                }
-            }
+                cols.Add(reader.GetString(1));
         }
-        if (!hasLastSeen)
+        if (!cols.Contains("last_seen_utc"))
         {
             using var alter = connection.CreateCommand();
             alter.CommandText = "ALTER TABLE devices ADD COLUMN last_seen_utc TEXT;";
             alter.ExecuteNonQuery();
         }
+        if (!cols.Contains("scale_connected"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE devices ADD COLUMN scale_connected INTEGER;";
+            alter.ExecuteNonQuery();
+        }
+        if (!cols.Contains("scale_protocol"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE devices ADD COLUMN scale_protocol TEXT;";
+            alter.ExecuteNonQuery();
+        }
+        if (!cols.Contains("scale_capabilities"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE devices ADD COLUMN scale_capabilities TEXT;";
+            alter.ExecuteNonQuery();
+        }
+    }
+
+    private static IReadOnlyList<string>? ParseCapabilitiesCsv(string? csv)
+    {
+        if (string.IsNullOrWhiteSpace(csv)) return null;
+        var items = csv.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        return items.Length == 0 ? null : items;
+    }
+
+    private static string? FormatCapabilitiesCsv(DeviceHeartbeatMetadata? metadata)
+    {
+        if (metadata is null) return null;
+        var caps = new List<string>(2);
+        if (metadata.ScaleSupportsWeight == true) caps.Add("weight");
+        if (metadata.ScaleSupportsBodyComp == true) caps.Add("body_composition");
+        return caps.Count == 0 ? null : string.Join(",", caps);
     }
 
     private static DateTimeOffset? ParseOptionalUtc(SqliteDataReader reader, int ordinal) =>
@@ -133,7 +161,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
     public IReadOnlyList<DeviceInfo> Devices()
     {
         using var connection = Open();
-        using var cmd = Command(connection, "SELECT id,active,last_seen_utc FROM devices ORDER BY id;");
+        using var cmd = Command(connection, "SELECT id,active,last_seen_utc,scale_connected,scale_protocol,scale_capabilities FROM devices ORDER BY id;");
         using var reader = cmd.ExecuteReader();
         var now = DateTimeOffset.UtcNow;
         var result = new List<DeviceInfo>();
@@ -143,7 +171,10 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             var active = reader.GetInt64(1) == 1;
             var lastSeen = ParseOptionalUtc(reader, 2);
             var status = DeviceConnectionRule.Evaluate(active, lastSeen, now, _deviceOnlineWindow);
-            result.Add(new DeviceInfo(deviceId, active, lastSeen, status));
+            bool? scaleConnected = reader.IsDBNull(3) ? null : reader.GetInt64(3) == 1;
+            string? scaleProtocol = reader.IsDBNull(4) ? null : reader.GetString(4);
+            var scaleCaps = reader.IsDBNull(5) ? null : ParseCapabilitiesCsv(reader.GetString(5));
+            result.Add(new DeviceInfo(deviceId, active, lastSeen, status, scaleConnected, scaleProtocol, scaleCaps));
         }
         return result;
     }
@@ -193,7 +224,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
     {
         using var find = Command(
             connection,
-            "SELECT id,device_id,status,started_utc,ended_utc FROM exam_sessions WHERE device_id=$device AND status='active';",
+            "SELECT id,device_id,status,started_utc,ended_utc,owner_username,exam_scope FROM exam_sessions WHERE device_id=$device AND status='active';",
             ("$device", deviceId));
         find.Transaction = tx;
         using var reader = find.ExecuteReader();
@@ -205,7 +236,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         using var find = Command(
             connection,
             """
-            SELECT id,device_id,status,started_utc,ended_utc
+            SELECT id,device_id,status,started_utc,ended_utc,owner_username,exam_scope
             FROM exam_sessions
             WHERE device_id=$device AND status IN ('completed','cancelled')
             ORDER BY ended_utc DESC, id DESC
@@ -224,14 +255,18 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         string deviceId,
         byte[] hash,
         DateTimeOffset seenAtUtc,
-        TimeSpan onlineWindow)
+        TimeSpan onlineWindow,
+        DeviceHeartbeatMetadata? metadata = null)
     {
         lock (_gate)
         {
             using var connection = Open();
             using var tx = connection.BeginTransaction();
             DateTimeOffset? existingLastSeen;
-            using (var auth = Command(connection, "SELECT key_hash,last_seen_utc FROM devices WHERE id=$id AND active=1;", ("$id", deviceId)))
+            bool? existingScaleConn;
+            string? existingScaleProto;
+            string? existingScaleCaps;
+            using (var auth = Command(connection, "SELECT key_hash,last_seen_utc,scale_connected,scale_protocol,scale_capabilities FROM devices WHERE id=$id AND active=1;", ("$id", deviceId)))
             {
                 auth.Transaction = tx;
                 using var reader = auth.ExecuteReader();
@@ -239,12 +274,39 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 if (reader.GetValue(0) is not byte[] stored || !CryptographicOperations.FixedTimeEquals(stored, hash))
                     return null;
                 existingLastSeen = ParseOptionalUtc(reader, 1);
+                existingScaleConn = reader.IsDBNull(2) ? null : reader.GetInt64(2) == 1;
+                existingScaleProto = reader.IsDBNull(3) ? null : reader.GetString(3);
+                existingScaleCaps = reader.IsDBNull(4) ? null : reader.GetString(4);
             }
             var effectiveLastSeen = MaxUtc(existingLastSeen, seenAtUtc);
-            if (existingLastSeen is null || effectiveLastSeen > existingLastSeen.Value)
+            var effectiveScaleConn = metadata?.ScaleConnected ?? existingScaleConn;
+            var effectiveScaleProto = !string.IsNullOrWhiteSpace(metadata?.ScaleProtocol)
+                ? metadata.ScaleProtocol.Trim()[..Math.Min(64, metadata.ScaleProtocol.Trim().Length)]
+                : existingScaleProto;
+            var effectiveScaleCaps = metadata is not null && (metadata.ScaleSupportsWeight.HasValue || metadata.ScaleSupportsBodyComp.HasValue)
+                ? FormatCapabilitiesCsv(metadata)
+                : existingScaleCaps;
+
+            var metadataChanged = metadata is not null &&
+                (effectiveScaleConn != existingScaleConn ||
+                 !string.Equals(effectiveScaleProto, existingScaleProto, StringComparison.Ordinal) ||
+                 !string.Equals(effectiveScaleCaps, existingScaleCaps, StringComparison.Ordinal));
+
+            if (existingLastSeen is null || effectiveLastSeen > existingLastSeen.Value || metadataChanged)
             {
-                using var update = Command(connection, "UPDATE devices SET last_seen_utc=$seen WHERE id=$id AND active=1;",
-                    ("$seen", effectiveLastSeen.ToString("O")), ("$id", deviceId));
+                using var update = Command(connection, """
+                    UPDATE devices
+                    SET last_seen_utc=$seen,
+                        scale_connected=$sc,
+                        scale_protocol=$sp,
+                        scale_capabilities=$scap
+                    WHERE id=$id AND active=1;
+                    """,
+                    ("$seen", effectiveLastSeen.ToString("O")),
+                    ("$sc", effectiveScaleConn.HasValue ? (effectiveScaleConn.Value ? 1 : 0) : DBNull.Value),
+                    ("$sp", (object?)effectiveScaleProto ?? DBNull.Value),
+                    ("$scap", (object?)effectiveScaleCaps ?? DBNull.Value),
+                    ("$id", deviceId));
                 update.Transaction = tx;
                 update.ExecuteNonQuery();
             }
@@ -254,8 +316,9 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
 
             var nowForEval = effectiveLastSeen > seenAtUtc ? effectiveLastSeen : seenAtUtc;
             var status = DeviceConnectionRule.Evaluate(true, effectiveLastSeen, nowForEval, onlineWindow);
-            _events?.PublishDevice(new DeviceInfo(deviceId, true, effectiveLastSeen, status));
-            return new DeviceActiveSessionSync(deviceId, true, effectiveLastSeen, status, seenAtUtc, activeSession, lastEndedSession);
+            var capsList = ParseCapabilitiesCsv(effectiveScaleCaps);
+            _events?.PublishDevice(new DeviceInfo(deviceId, true, effectiveLastSeen, status, effectiveScaleConn, effectiveScaleProto, capsList));
+            return new DeviceActiveSessionSync(deviceId, true, effectiveLastSeen, status, seenAtUtc, activeSession, lastEndedSession, effectiveScaleConn, effectiveScaleProto, capsList);
         }
     }
 
@@ -268,7 +331,10 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         using var connection = Open();
         using var tx = connection.BeginTransaction(deferred: true);
         DateTimeOffset? lastSeen;
-        using (var auth = Command(connection, "SELECT key_hash,last_seen_utc FROM devices WHERE id=$id AND active=1;", ("$id", deviceId)))
+        bool? scaleConn;
+        string? scaleProto;
+        string? scaleCaps;
+        using (var auth = Command(connection, "SELECT key_hash,last_seen_utc,scale_connected,scale_protocol,scale_capabilities FROM devices WHERE id=$id AND active=1;", ("$id", deviceId)))
         {
             auth.Transaction = tx;
             using var reader = auth.ExecuteReader();
@@ -276,11 +342,14 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             if (reader.GetValue(0) is not byte[] stored || !CryptographicOperations.FixedTimeEquals(stored, hash))
                 return null;
             lastSeen = ParseOptionalUtc(reader, 1);
+            scaleConn = reader.IsDBNull(2) ? null : reader.GetInt64(2) == 1;
+            scaleProto = reader.IsDBNull(3) ? null : reader.GetString(3);
+            scaleCaps = reader.IsDBNull(4) ? null : reader.GetString(4);
         }
         var activeSession = FindActiveSessionForDevice(connection, tx, deviceId);
         var lastEndedSession = FindLastEndedSessionForDevice(connection, tx, deviceId);
         var status = DeviceConnectionRule.Evaluate(true, lastSeen, nowUtc, onlineWindow);
-        return new DeviceActiveSessionSync(deviceId, true, lastSeen, status, nowUtc, activeSession, lastEndedSession);
+        return new DeviceActiveSessionSync(deviceId, true, lastSeen, status, nowUtc, activeSession, lastEndedSession, scaleConn, scaleProto, ParseCapabilitiesCsv(scaleCaps));
     }
 
     public IngestAttempt TryIngest(Reading reading, byte[] hash, bool valid)

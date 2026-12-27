@@ -36,7 +36,7 @@ export function resolveRobotAnimationState({
   if (examStep === 'complete' || (hasResults && !hasActiveExam)) {
     return ROBOT_STATES.PRESENTING_RESULTS;
   }
-  if (hasActiveExam && (examStep === 'temperature' || examStep === 'pulse')) {
+  if (hasActiveExam && (examStep === 'temperature' || examStep === 'pulse' || examStep === 'weight')) {
     return ROBOT_STATES.WAITING_MEASUREMENTS;
   }
   if (hasActiveExam) {

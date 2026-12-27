@@ -2185,3 +2185,22 @@
   border: 1px solid #10b981;
   color: #065f46;
 }
+
+/* P27-B01: Technical Bluetooth scale diagnostics tucked cleanly inside Settings */
+.advanced-ble-diag {
+  margin-top: 0.45rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: 8px;
+  background: var(--surface-muted, #f4f7f8);
+  border: 1px solid var(--border-subtle, #dce5e8);
+  font-size: 0.82rem;
+}
+.advanced-ble-diag summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--ink-muted, #475569);
+}
+.advanced-ble-diag > div {
+  margin-top: 0.35rem;
+  word-break: break-word;
+}

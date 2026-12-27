@@ -19,10 +19,36 @@ public sealed partial class SqliteSimulationStore
                 allergies TEXT,
                 current_medications TEXT,
                 share_with_ai_consent INTEGER NOT NULL DEFAULT 0 CHECK(share_with_ai_consent IN (0,1)),
-                updated_at_utc TEXT NOT NULL
+                updated_at_utc TEXT NOT NULL,
+                height_cm REAL
             );
             """;
         cmd.ExecuteNonQuery();
+        EnsureHealthProfileHeightColumn(connection);
+    }
+
+    private static void EnsureHealthProfileHeightColumn(SqliteConnection connection)
+    {
+        var hasHeight = false;
+        using (var pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA table_info(user_health_profiles);";
+            using var reader = pragma.ExecuteReader();
+            while (reader.Read())
+            {
+                if (string.Equals(reader.GetString(1), "height_cm", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasHeight = true;
+                    break;
+                }
+            }
+        }
+        if (!hasHeight)
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE user_health_profiles ADD COLUMN height_cm REAL;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public UserHealthProfile? GetHealthProfile(string username)
@@ -32,7 +58,7 @@ public sealed partial class SqliteSimulationStore
         using var cmd = Command(connection, """
             SELECT username, preferred_name, age_years, birth_date,
                    chronic_conditions, allergies, current_medications,
-                   share_with_ai_consent, updated_at_utc
+                   share_with_ai_consent, updated_at_utc, height_cm
             FROM user_health_profiles
             WHERE username = $u;
             """, ("$u", normalized));
@@ -47,7 +73,8 @@ public sealed partial class SqliteSimulationStore
             reader.IsDBNull(5) ? null : reader.GetString(5),
             reader.IsDBNull(6) ? null : reader.GetString(6),
             reader.GetInt64(7) == 1,
-            DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture));
+            DateTimeOffset.Parse(reader.GetString(8), CultureInfo.InvariantCulture),
+            reader.IsDBNull(9) ? null : Convert.ToDecimal(reader.GetDouble(9), CultureInfo.InvariantCulture));
     }
 
     public UserHealthProfile SaveHealthProfile(UserHealthProfile profile)
@@ -61,9 +88,9 @@ public sealed partial class SqliteSimulationStore
                 INSERT INTO user_health_profiles(
                     username, preferred_name, age_years, birth_date,
                     chronic_conditions, allergies, current_medications,
-                    share_with_ai_consent, updated_at_utc
+                    share_with_ai_consent, updated_at_utc, height_cm
                 )
-                VALUES($u, $name, $age, $dob, $chronic, $allergies, $meds, $shareAi, $updated)
+                VALUES($u, $name, $age, $dob, $chronic, $allergies, $meds, $shareAi, $updated, $height)
                 ON CONFLICT(username) DO UPDATE SET
                     preferred_name = excluded.preferred_name,
                     age_years = excluded.age_years,
@@ -72,7 +99,8 @@ public sealed partial class SqliteSimulationStore
                     allergies = excluded.allergies,
                     current_medications = excluded.current_medications,
                     share_with_ai_consent = excluded.share_with_ai_consent,
-                    updated_at_utc = excluded.updated_at_utc;
+                    updated_at_utc = excluded.updated_at_utc,
+                    height_cm = excluded.height_cm;
                 """,
                 ("$u", normalizedProfile.Username),
                 ("$name", (object?)normalizedProfile.PreferredName ?? DBNull.Value),
@@ -82,7 +110,8 @@ public sealed partial class SqliteSimulationStore
                 ("$allergies", (object?)normalizedProfile.Allergies ?? DBNull.Value),
                 ("$meds", (object?)normalizedProfile.CurrentMedications ?? DBNull.Value),
                 ("$shareAi", normalizedProfile.ShareWithAiConsent ? 1 : 0),
-                ("$updated", normalizedProfile.UpdatedAtUtc.ToString("O", CultureInfo.InvariantCulture)));
+                ("$updated", normalizedProfile.UpdatedAtUtc.ToString("O", CultureInfo.InvariantCulture)),
+                ("$height", normalizedProfile.HeightCm.HasValue ? Convert.ToDouble(normalizedProfile.HeightCm.Value, CultureInfo.InvariantCulture) : DBNull.Value));
             cmd.ExecuteNonQuery();
             return normalizedProfile;
         }

@@ -785,6 +785,10 @@ export function mountApp(root, deps = {}) {
               surfaceTemperatureC: rec.surfaceTemperatureC,
               heartRateBpm: rec.heartRateBpm,
               spo2Percent: rec.spo2Percent,
+              weightKg: rec.weightKg,
+              bmi: rec.bmi,
+              bodyComposition: rec.bodyComposition,
+              heightCmUsedForBmi: rec.heightCmUsedForBmi,
               unrequestedFields: rec.unrequestedFields,
             },
             deviceId,
@@ -961,6 +965,8 @@ export function mountApp(root, deps = {}) {
     const preferredName = formEl.querySelector('#profile-preferred-name')?.value?.trim() || null;
     const ageRaw = formEl.querySelector('#profile-age')?.value?.trim() ?? '';
     const ageYears = ageRaw !== '' ? Number(ageRaw) : null;
+    const heightRaw = formEl.querySelector('#profile-height-cm')?.value?.trim() ?? '';
+    const heightCm = heightRaw !== '' ? Number(heightRaw) : null;
     const birthDate = formEl.querySelector('#profile-birth-date')?.value?.trim() || null;
     const chronicConditions = formEl.querySelector('#profile-chronic')?.value?.trim() || null;
     const allergies = formEl.querySelector('#profile-allergies')?.value?.trim() || null;
@@ -975,6 +981,7 @@ export function mountApp(root, deps = {}) {
       const res = await api.saveHealthProfile({
         preferredName,
         ageYears: Number.isFinite(ageYears) ? ageYears : null,
+        heightCm: Number.isFinite(heightCm) ? heightCm : null,
         birthDate,
         chronicConditions,
         allergies,
@@ -1159,7 +1166,10 @@ export function mountApp(root, deps = {}) {
     if (!productExperience || destroyed || opEpoch !== authEpoch) return;
     if (examStartInFlight || state.busyAction !== null) return;
 
-    const scope = rawScope === 'temperature' || rawScope === 'pulse' ? rawScope : 'full';
+    const scope =
+      rawScope === 'temperature' || rawScope === 'pulse' || rawScope === 'weight'
+        ? rawScope
+        : 'full';
     clearExamOffer();
 
     const dev = selectedDevice();
@@ -1263,8 +1273,12 @@ export function mountApp(root, deps = {}) {
       }
 
       if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
-        state.voiceExamStep = 'presence';
-        speakVoiceAssistant(PRODUCT_IDENTITY.examStartPhraseAr, {
+        state.voiceExamStep = scope === 'weight' ? 'weight' : 'presence';
+        const introPhrase =
+          scope === 'weight'
+            ? 'بالتأكيد، سأتحقق من اتصال الميزان.'
+            : PRODUCT_IDENTITY.examStartPhraseAr;
+        speakVoiceAssistant(introPhrase, {
           resumeAfter: false,
           allowCloud: true,
           priority: SPEECH_PRIORITY.COMMAND,
@@ -1371,7 +1385,8 @@ export function mountApp(root, deps = {}) {
       const nextStep = prog?.step ?? prevStep;
       const isReminder = cue.key !== 'offline' && cue.key !== 'timeout' && nextStep === prevStep && prevStep >= 0 && state.voiceCaption === cue.text;
       const priority = isReminder ? SPEECH_PRIORITY.REMINDER : SPEECH_PRIORITY.EXAM_STAGE;
-      const isStepInstruction = cue.key === 'presence' || cue.key === 'temperature' || cue.key === 'pulse';
+      const isStepInstruction =
+        cue.key === 'presence' || cue.key === 'temperature' || cue.key === 'pulse' || cue.key === 'weight';
       if (isStepInstruction) {
         examGuidance.setInstructionSpeaking?.(true, serverNowMs());
       }
@@ -4856,8 +4871,25 @@ export function mountApp(root, deps = {}) {
                         <span class="pill ${connPillCls}">
                           ${escapeHtml(formatDeviceConnectionStatus(connStatus))}
                         </span>
+                        ${
+                          device.scaleConnected === true
+                            ? '<span class="pill pill-ok">الميزان متصل</span>'
+                            : device.scaleConnected === false
+                              ? '<span class="pill pill-neutral">الميزان في وضع الاستعداد</span>'
+                              : ''
+                        }
                       </span>
                     </button>
+                    ${
+                      device.scaleProtocol || (Array.isArray(device.scaleCapabilities) && device.scaleCapabilities.length > 0)
+                        ? `<details class="advanced-ble-diag">
+                            <summary>تشخيص البلوتوث المتقدم</summary>
+                            <div class="muted-text" dir="ltr">
+                              scaleConnected=${escapeHtml(String(device.scaleConnected ?? 'unknown'))} • protocol=${escapeHtml(device.scaleProtocol || 'none')} • capabilities=${escapeHtml((device.scaleCapabilities || []).join(', ') || 'none')}
+                            </div>
+                          </details>`
+                        : ''
+                    }
                     ${
                       canManage && device.active
                         ? isConfirming
@@ -5014,6 +5046,7 @@ export function mountApp(root, deps = {}) {
             ? `<div class="product-exam-quickbar" aria-label="اختيار نوع الفحص">
                 <button type="button" class="btn btn-secondary btn-sm" data-action="start-scoped-exam" data-exam-scope="temperature" ${!canStart ? 'disabled' : ''}>قياس الحرارة فقط</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-action="start-scoped-exam" data-exam-scope="pulse" ${!canStart ? 'disabled' : ''}>قياس النبض وتشبع الأكسجين معًا</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="start-scoped-exam" data-exam-scope="weight" ${!canStart ? 'disabled' : ''}>قياس الوزن (كجم)</button>
                 <button type="button" class="btn btn-secondary btn-sm" data-action="mobile-tab" data-tab="voice">العودة إلى ${PRODUCT_IDENTITY.publicNameAr}</button>
               </div>`
             : ''
@@ -5342,6 +5375,7 @@ export function mountApp(root, deps = {}) {
   function formatExamScopeLabel(scope) {
     if (scope === 'temperature') return 'قياس الحرارة';
     if (scope === 'pulse') return 'النبض والأكسجين';
+    if (scope === 'weight') return 'قياس الوزن';
     return 'فحص شامل';
   }
 
@@ -5378,7 +5412,9 @@ export function mountApp(root, deps = {}) {
         ? ['heartRateBpm', 'spo2Percent']
         : rec.examScope === 'pulse'
           ? ['temperatureC']
-          : [];
+          : rec.examScope === 'weight'
+            ? ['temperatureC', 'heartRateBpm', 'spo2Percent']
+            : [];
     const unrequestedNames = unrequested.map(formatFieldName);
 
     const fmtVal = (field, metric, unit, decimals) => {
@@ -5390,6 +5426,54 @@ export function mountApp(root, deps = {}) {
       return metric ? formatUtcTimestamp(metric.capturedAtUtc) : 'غير متاح';
     };
 
+    const bc = rec.bodyComposition && typeof rec.bodyComposition === 'object' ? rec.bodyComposition : null;
+    const verifiedBodyCompItems = bc
+      ? [
+          ['دهون الجسم', bc.bodyFatPercent, '%', 1],
+          ['كتلة العضلات', bc.muscleMassKg, 'kg', 2],
+          ['ماء الجسم', bc.bodyWaterPercent, '%', 1],
+          ['كتلة العظام', bc.boneMassKg, 'kg', 2],
+          ['الكتلة الخالية من الدهون', bc.fatFreeMassKg, 'kg', 2],
+          ['الأيض الأساسي', bc.basalMetabolicRateKcal, 'kcal', 0],
+        ].filter(([, val]) => val !== null && val !== undefined && Number.isFinite(Number(val)))
+      : [];
+
+    const metricsHtml =
+      rec.examScope === 'weight'
+        ? `<div class="product-home-metric">
+            <span>الوزن (قياس مباشر)</span>
+            <strong dir="ltr">${escapeHtml(rec.weightKg?.value != null ? formatMetricValue(Number(rec.weightKg.value), 'kg', 2) : 'غير متاح')}</strong>
+            <small>${escapeHtml(rec.weightKg ? formatUtcTimestamp(rec.weightKg.capturedAtUtc) : 'غير متاح')}</small>
+          </div>
+          ${
+            rec.bmi?.value != null
+              ? `<div class="product-home-metric">
+                  <span>مؤشر كتلة الجسم (محسوب)</span>
+                  <strong dir="ltr">${escapeHtml(formatMetricValue(Number(rec.bmi.value), 'kg/m²', 1))}</strong>
+                  <small>${rec.heightCmUsedForBmi != null ? `من الطول ${Number(rec.heightCmUsedForBmi).toFixed(1)} سم` : 'محسوب بالخادم'}</small>
+                </div>`
+              : `<div class="product-home-metric">
+                  <span>مؤشر كتلة الجسم</span>
+                  <strong dir="rtl">غير محسوب</strong>
+                  <small>أضف طولك في الملف الصحي لحسابه</small>
+                </div>`
+          }`
+        : `<div class="product-home-metric">
+            <span>حرارة السطح</span>
+            <strong dir="${unrequested.includes('temperatureC') ? 'rtl' : 'ltr'}">${escapeHtml(fmtVal('temperatureC', rec.surfaceTemperatureC, '°C', 1))}</strong>
+            <small>${escapeHtml(fmtSub('temperatureC', rec.surfaceTemperatureC))}</small>
+          </div>
+          <div class="product-home-metric">
+            <span>نبض القلب</span>
+            <strong dir="rtl">${escapeHtml(fmtVal('heartRateBpm', rec.heartRateBpm, 'نبضة/د', 0))}</strong>
+            <small>${escapeHtml(fmtSub('heartRateBpm', rec.heartRateBpm))}</small>
+          </div>
+          <div class="product-home-metric">
+            <span>تشبع الأكسجين</span>
+            <strong dir="${unrequested.includes('spo2Percent') ? 'rtl' : 'ltr'}">${escapeHtml(fmtVal('spo2Percent', rec.spo2Percent, '%', 0))}</strong>
+            <small>${escapeHtml(fmtSub('spo2Percent', rec.spo2Percent))}</small>
+          </div>`;
+
     return `<article class="personal-exam-detail" id="personal-exam-detail-card">
       <div class="summary-detail-head">
         <div>
@@ -5400,22 +5484,21 @@ export function mountApp(root, deps = {}) {
       </div>
 
       <div class="personal-exam-metrics">
-        <div class="product-home-metric">
-          <span>حرارة السطح</span>
-          <strong dir="${unrequested.includes('temperatureC') ? 'rtl' : 'ltr'}">${escapeHtml(fmtVal('temperatureC', rec.surfaceTemperatureC, '°C', 1))}</strong>
-          <small>${escapeHtml(fmtSub('temperatureC', rec.surfaceTemperatureC))}</small>
-        </div>
-        <div class="product-home-metric">
-          <span>نبض القلب</span>
-          <strong dir="rtl">${escapeHtml(fmtVal('heartRateBpm', rec.heartRateBpm, 'نبضة/د', 0))}</strong>
-          <small>${escapeHtml(fmtSub('heartRateBpm', rec.heartRateBpm))}</small>
-        </div>
-        <div class="product-home-metric">
-          <span>تشبع الأكسجين</span>
-          <strong dir="${unrequested.includes('spo2Percent') ? 'rtl' : 'ltr'}">${escapeHtml(fmtVal('spo2Percent', rec.spo2Percent, '%', 0))}</strong>
-          <small>${escapeHtml(fmtSub('spo2Percent', rec.spo2Percent))}</small>
-        </div>
+        ${metricsHtml}
       </div>
+
+      ${
+        verifiedBodyCompItems.length > 0
+          ? `<div class="personal-exam-compare-box">
+              <strong>تقديرات تركيب الجسم المتوفرة من الميزان (توعوية غير سريرية):</strong>
+              <div class="personal-exam-deltas">
+                ${verifiedBodyCompItems
+                  .map(([lbl, val, unit, dec]) => `<span>${escapeHtml(lbl)}: <b dir="ltr">${escapeHtml(formatMetricValue(Number(val), unit, dec))}</b></span>`)
+                  .join('')}
+              </div>
+            </div>`
+          : ''
+      }
 
       ${
         missingNames.length > 0
@@ -5438,6 +5521,8 @@ export function mountApp(root, deps = {}) {
                 ${cmp.surfaceTemperatureC?.delta != null ? `<span>حرارة السطح: <b dir="ltr">${cmp.surfaceTemperatureC.delta > 0 ? '+' : ''}${cmp.surfaceTemperatureC.delta} °C</b></span>` : ''}
                 ${cmp.heartRateBpm?.delta != null ? `<span>النبض: <b dir="ltr">${cmp.heartRateBpm.delta > 0 ? '+' : ''}${cmp.heartRateBpm.delta} نبضة/د</b></span>` : ''}
                 ${cmp.spo2Percent?.delta != null ? `<span>الأكسجين: <b dir="ltr">${cmp.spo2Percent.delta > 0 ? '+' : ''}${cmp.spo2Percent.delta} %</b></span>` : ''}
+                ${cmp.weightKg?.delta != null ? `<span>الوزن: <b dir="ltr">${cmp.weightKg.delta > 0 ? '+' : ''}${Number(cmp.weightKg.delta).toFixed(2)} kg</b></span>` : ''}
+                ${cmp.bmi?.delta != null ? `<span>مؤشر كتلة الجسم: <b dir="ltr">${cmp.bmi.delta > 0 ? '+' : ''}${Number(cmp.bmi.delta).toFixed(1)}</b></span>` : ''}
               </div>
             </div>`
           : ''
@@ -5474,6 +5559,7 @@ export function mountApp(root, deps = {}) {
           <option value="full" ${f.examType === 'full' ? 'selected' : ''}>فحص شامل</option>
           <option value="temperature" ${f.examType === 'temperature' ? 'selected' : ''}>قياس الحرارة</option>
           <option value="pulse" ${f.examType === 'pulse' ? 'selected' : ''}>النبض والأكسجين</option>
+          <option value="weight" ${f.examType === 'weight' ? 'selected' : ''}>قياس الوزن</option>
         </select>
         <select id="exam-filter-status" class="health-filter-select" aria-label="تصفية حسب الحالة">
           <option value="all" ${f.status === 'all' ? 'selected' : ''}>كل الحالات</option>
@@ -5524,9 +5610,14 @@ export function mountApp(root, deps = {}) {
                             <span>${escapeHtml(formatUtcTimestamp(item.endedAtUtc ?? item.startedAtUtc))}</span>
                           </div>
                           <div class="personal-exam-mini-metrics">
-                            <span dir="ltr">حرارة: ${escapeHtml(tempTxt)}</span>
-                            <span dir="rtl">نبض: ${escapeHtml(hrTxt)}</span>
-                            <span dir="ltr">أكسجين: ${escapeHtml(spo2Txt)}</span>
+                            ${
+                              item.examScope === 'weight'
+                                ? `<span dir="ltr">الوزن: ${escapeHtml(item.weightKg ? formatMetricValue(Number(item.weightKg.value), 'kg', 2) : 'غير متاح')}</span>
+                                   ${item.bmi ? `<span dir="ltr">BMI: ${escapeHtml(Number(item.bmi.value).toFixed(1))}</span>` : ''}`
+                                : `<span dir="ltr">حرارة: ${escapeHtml(tempTxt)}</span>
+                                   <span dir="rtl">نبض: ${escapeHtml(hrTxt)}</span>
+                                   <span dir="ltr">أكسجين: ${escapeHtml(spo2Txt)}</span>`
+                            }
                           </div>
                         </button>
                       </li>`;
@@ -5584,6 +5675,7 @@ export function mountApp(root, deps = {}) {
           <option value="full" ${state.analyticsExamType === 'full' ? 'selected' : ''}>فحص شامل</option>
           <option value="temperature" ${state.analyticsExamType === 'temperature' ? 'selected' : ''}>قياس الحرارة</option>
           <option value="pulse" ${state.analyticsExamType === 'pulse' ? 'selected' : ''}>النبض والأكسجين</option>
+          <option value="weight" ${state.analyticsExamType === 'weight' ? 'selected' : ''}>قياس الوزن</option>
         </select>
         <button type="button" class="btn btn-secondary btn-sm" data-action="refresh-analytics" ${state.analyticsLoading ? 'disabled' : ''}>
           ${state.analyticsLoading ? 'جارٍ التحميل...' : 'تحديث'}
@@ -5631,6 +5723,30 @@ export function mountApp(root, deps = {}) {
                 series: data?.temperatureSeries ?? [],
                 stats: data?.temperatureStats ?? null,
               })}
+              ${renderMetricChartCard({
+                id: 'weight',
+                title: 'الوزن',
+                subtitle: 'الميزان الذكي (قياس مباشر بالكيلوغرام)',
+                unit: 'kg',
+                decimals: 2,
+                color: '#2d7a4f',
+                series: data?.weightSeries ?? [],
+                stats: data?.weightStats ?? null,
+              })}
+              ${
+                (data?.bmiStats?.count ?? 0) > 0
+                  ? renderMetricChartCard({
+                      id: 'bmi',
+                      title: 'مؤشر كتلة الجسم (BMI)',
+                      subtitle: 'محسوب بالخادم من الوزن المؤكد والطول المسجل (توعوي فقط)',
+                      unit: 'kg/m²',
+                      decimals: 1,
+                      color: '#6b4fa3',
+                      series: data?.bmiSeries ?? [],
+                      stats: data?.bmiStats ?? null,
+                    })
+                  : ''
+              }
             </div>
 
             <section class="health-compare-section" aria-label="مقارنة بين فحصين">
@@ -5683,6 +5799,10 @@ export function mountApp(root, deps = {}) {
           <label class="field-label">
             <span>العمر بالسنوات (اختياري)</span>
             <input type="number" id="profile-age" min="1" max="120" placeholder="مثال: 45" value="${p?.ageYears != null ? escapeHtml(String(p.ageYears)) : ''}" />
+          </label>
+          <label class="field-label">
+            <span>الطول بالسنتيمتر (اختياري — لحساب BMI)</span>
+            <input type="number" id="profile-height-cm" min="50" max="250" step="0.1" placeholder="مثال: 172" value="${p?.heightCm != null ? escapeHtml(String(p.heightCm)) : ''}" />
           </label>
           <label class="field-label">
             <span>تاريخ الميلاد (اختياري)</span>
@@ -6522,15 +6642,23 @@ export function mountApp(root, deps = {}) {
             (syncedProgress?.sessionId === active.id && liveScoped?.requiredFields.includes('spo2Percent')
               ? syncedProgress.results.spo2Percent
               : null),
+          weightKg:
+            liveScoped?.values.weightKg ??
+            (syncedProgress?.sessionId === active.id && liveScoped?.requiredFields.includes('weightKg')
+              ? syncedProgress.results.weightKg
+              : null),
+          bmi: liveScoped?.values.bmi ?? null,
         }
       : histScoped
         ? histScoped.values
-        : { temperatureC: null, heartRateBpm: null, spo2Percent: null };
+        : { temperatureC: null, heartRateBpm: null, spo2Percent: null, weightKg: null, bmi: null };
 
     for (const [field, label, unit, decimals] of [
       ['temperatureC', 'حرارة السطح', '°C', 1],
       ['heartRateBpm', 'النبض', 'نبضة/د', 0],
       ['spo2Percent', 'الأكسجين', '%', 0],
+      ['weightKg', 'الوزن', 'kg', 2],
+      ['bmi', 'مؤشر كتلة الجسم', 'kg/m²', 1],
     ]) {
       const val = resolvedMetrics[field];
       if (val !== null && val !== undefined && Number.isFinite(Number(val))) {
@@ -6806,6 +6934,7 @@ export function mountApp(root, deps = {}) {
               username: state.healthProfile?.preferredName || state.auth?.username || '',
               hasActiveDevice,
               deviceOnline,
+              scaleConnected: dev?.scaleConnected ?? null,
               activeExam: Boolean(activeSession()),
               summariesCount: state.conversationSummaries.length,
               latestConfirmed: authoritativeLatest,
@@ -6899,7 +7028,10 @@ export function mountApp(root, deps = {}) {
         break;
       case 'start-scoped-exam': {
         const rawScope = target.dataset.examScope;
-        const scope = rawScope === 'temperature' || rawScope === 'pulse' ? rawScope : 'full';
+        const scope =
+          rawScope === 'temperature' || rawScope === 'pulse' || rawScope === 'weight'
+            ? rawScope
+            : 'full';
         void launchScopedProductExam(scope, { fromUserGesture: true });
         break;
       }

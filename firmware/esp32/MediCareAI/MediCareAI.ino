@@ -5,6 +5,8 @@
 #include <math.h>
 #include "SensorQuality.h"
 #include "Indicators.h"
+#include "BleScaleProtocol.h"
+#include "BleScaleAdapter.h"
 
 // P11: live experimental acquisition, local indicators, plus optional provisioned LAN transport.
 #if __has_include("DeviceSecrets.h")
@@ -145,9 +147,27 @@ void reportSensors(uint32_t now) {
   // Median from up to five reports, requiring three consistent recent values.
   const bool surfaceCandidate = surfaceFilter.estimate(1.5f, filteredSurface);
 
+  // Read latest non-blocking BLE scale snapshot (kg only; never blocks Core 1 MAX30100 loop).
+  const auto scaleSnap = BleScaleAdapter::snapshot();
+  constexpr uint32_t ScaleFreshMs = 6000;
+  const bool hasFreshStableWeight =
+      scaleSnap.hasStableWeight &&
+      scaleSnap.generation == sensorGeneration &&
+      uint32_t(now - scaleSnap.stableCapturedAtMs) <= ScaleFreshMs;
+  const bool hasFreshLiveWeight =
+      scaleSnap.hasLiveWeight &&
+      scaleSnap.generation == sensorGeneration &&
+      uint32_t(now - scaleSnap.liveCapturedAtMs) <= ScaleFreshMs;
+  const bool hasWeight = hasFreshStableWeight || hasFreshLiveWeight;
+  const float reportedWeightKg = hasFreshStableWeight ? scaleSnap.stableWeightKg : scaleSnap.liveWeightKg;
+
 #ifdef MEDICARE_LAN_ENABLED
   Lan::submit({millis(), sensorGeneration, filteredSurface, bpm, spo2,
-               surfaceCandidate, hasBpm, hasSpo2, objectDetected});
+               surfaceCandidate, hasBpm, hasSpo2, objectDetected,
+               reportedWeightKg, hasWeight, hasFreshStableWeight,
+               scaleSnap.protocol, scaleSnap.bodyComp});
+#else
+  BleScaleAdapter::service(now);
 #endif
 
   if (!elapsed(now, lastDiagnosticAt, DiagnosticMs)) return;
@@ -182,6 +202,14 @@ void reportSensors(uint32_t now) {
   Serial.print(hasSpo2 ? "true" : "false");
   Serial.print(",\"pulseCandidate\":");
   Serial.print((hasBpm && hasSpo2) ? "true" : "false");
+  Serial.print(",\"scaleConnected\":");
+  Serial.print(scaleSnap.connected ? "true" : "false");
+  Serial.print(",\"weightKg\":");
+  printNumberOrNull(reportedWeightKg, hasWeight, 2);
+  Serial.print(",\"weightStable\":");
+  Serial.print(hasFreshStableWeight ? "true" : "false");
+  Serial.print(",\"freeHeap\":");
+  Serial.print(ESP.getFreeHeap());
   Serial.print(",\"maxPulseGapMs\":");
   Serial.print(maxPulseGap);
   maxPulseGap = 0;
@@ -210,6 +238,7 @@ void setup() {
   objectFilter.reset(digitalRead(Pins::Object) == LOW, millis());
   lastReportAt = millis();
   updateIndicators(lastReportAt);
+  BleScaleAdapter::begin();
 
 #ifdef MEDICARE_LAN_ENABLED
   Serial.println("MediCareAI P11 LIVE SENSOR & INDICATORS");

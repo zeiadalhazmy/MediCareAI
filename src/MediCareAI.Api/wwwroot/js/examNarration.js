@@ -102,6 +102,7 @@ export function isConfirmedMetric(metric) {
 export function scopeRequiredMetrics(scope = 'full') {
   if (scope === 'temperature') return ['temperatureC'];
   if (scope === 'pulse') return ['heartRateBpm', 'spo2Percent'];
+  if (scope === 'weight') return ['weightKg'];
   return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
 }
 
@@ -111,14 +112,26 @@ export function scopeRequiredMetrics(scope = 'full') {
  * are NEVER presented as confirmed completed results.
  */
 export function extractAuthoritativeScopedMetrics(snapshot, scope = 'full') {
-  const normalizedScope = scope === 'temperature' || scope === 'pulse' ? scope : 'full';
+  const normalizedScope =
+    scope === 'temperature' || scope === 'pulse' || scope === 'weight' ? scope : 'full';
   const requiredFields = scopeRequiredMetrics(normalizedScope);
 
-  const values = {
-    temperatureC: null,
-    heartRateBpm: null,
-    spo2Percent: null,
-  };
+  const values =
+    normalizedScope === 'weight'
+      ? {
+          temperatureC: null,
+          heartRateBpm: null,
+          spo2Percent: null,
+          weightKg: null,
+          bmi: null,
+          heightCmUsedForBmi: null,
+          bodyComposition: null,
+        }
+      : {
+          temperatureC: null,
+          heartRateBpm: null,
+          spo2Percent: null,
+        };
   const confirmedFields = [];
   const missingRequired = [];
   const unconfirmedRequired = [];
@@ -139,6 +152,37 @@ export function extractAuthoritativeScopedMetrics(snapshot, scope = 'full') {
   checkField('temperatureC', snapshot?.surfaceTemperatureC);
   checkField('heartRateBpm', snapshot?.heartRateBpm);
   checkField('spo2Percent', snapshot?.spo2Percent);
+  checkField('weightKg', snapshot?.weightKg);
+
+  if (normalizedScope === 'weight' && values.weightKg !== null) {
+    if (
+      snapshot?.bmi != null &&
+      Number.isFinite(Number(snapshot.bmi.value)) &&
+      snapshot.bmi.provenance === 'server_calculated'
+    ) {
+      values.bmi = Number(snapshot.bmi.value);
+      values.heightCmUsedForBmi = Number.isFinite(Number(snapshot.heightCmUsedForBmi))
+        ? Number(snapshot.heightCmUsedForBmi)
+        : null;
+    }
+    if (snapshot?.bodyComposition && typeof snapshot.bodyComposition === 'object') {
+      const bc = snapshot.bodyComposition;
+      const hasAny = [
+        bc.bodyFatPercent,
+        bc.bodyFatMassKg,
+        bc.musclePercent,
+        bc.muscleMassKg,
+        bc.bodyWaterPercent,
+        bc.bodyWaterMassKg,
+        bc.boneMassKg,
+        bc.fatFreeMassKg,
+        bc.visceralFatIndicator,
+        bc.basalMetabolicRateKcal,
+        bc.metabolicAgeYears,
+      ].some((v) => v !== null && v !== undefined && Number.isFinite(Number(v)));
+      if (hasAny) values.bodyComposition = bc;
+    }
+  }
 
   return {
     scope: normalizedScope,
@@ -153,9 +197,19 @@ export function extractAuthoritativeScopedMetrics(snapshot, scope = 'full') {
   };
 }
 
-function formatArabicDecimal(num) {
-  const fixed = Number(num).toFixed(1);
-  return fixed.endsWith('.0') ? fixed.slice(0, -2) : fixed.replace('.', ' فاصلة ');
+function formatArabicDecimal(num, maxDecimals = 1) {
+  const fixed = Number(num).toFixed(maxDecimals);
+  const [whole, fracRaw] = fixed.split('.');
+  const frac = fracRaw.replace(/0+$/, '');
+  if (!frac) return whole;
+  if (frac.length > 1 && frac[0] === '0') {
+    let z = 0;
+    while (z < frac.length && frac[z] === '0') z += 1;
+    const zerosPart = Array(z).fill('صفر').join(' ');
+    const tail = frac.slice(z);
+    return tail ? `${whole} فاصلة ${zerosPart} ${tail}` : `${whole} فاصلة ${zerosPart}`;
+  }
+  return `${whole} فاصلة ${frac}`;
 }
 
 function examScopeIntroAr(scope, allConfirmed) {
@@ -168,6 +222,11 @@ function examScopeIntroAr(scope, allConfirmed) {
     return allConfirmed
       ? 'انتهى قياس النبض والأكسجين، وهذه نتائجك المثبتة'
       : 'انتهت جلسة قياس النبض والأكسجين بالنتائج المثبتة المتاحة';
+  }
+  if (scope === 'weight') {
+    return allConfirmed
+      ? 'انتهى قياس الوزن بنجاح، وهذه نتيجتك المثبتة'
+      : 'انتهت جلسة قياس الوزن';
   }
   return allConfirmed
     ? 'انتهى الفحص، وهذه نتائجك المثبتة'
@@ -189,20 +248,38 @@ export function buildAuthoritativeResultNarration(
   } = projected;
 
   const spokenParts = [];
-  if (values.temperatureC !== null) {
+  if (values.temperatureC != null) {
     spokenParts.push(`حرارة السطح ${formatArabicDecimal(values.temperatureC)} درجة مئوية`);
   }
-  if (values.heartRateBpm !== null) {
+  if (values.heartRateBpm != null) {
     spokenParts.push(`معدل النبض ${Math.round(values.heartRateBpm)} نبضة في الدقيقة`);
   }
-  if (values.spo2Percent !== null) {
+  if (values.spo2Percent != null) {
     spokenParts.push(`نسبة الأكسجين ${Math.round(values.spo2Percent)} بالمئة`);
+  }
+  if (values.weightKg != null) {
+    // Kilograms ONLY — never pronounce pounds.
+    spokenParts.push(`الوزن ${formatArabicDecimal(values.weightKg, 2)} كيلوغرام`);
+    if (values.bmi != null) {
+      spokenParts.push(`ومؤشر كتلة الجسم المحسوب ${formatArabicDecimal(values.bmi, 1)}`);
+    }
+    if (values.bodyComposition) {
+      const bc = values.bodyComposition;
+      const estParts = [];
+      if (bc.bodyFatPercent != null) estParts.push(`تقدير دهون الجسم ${formatArabicDecimal(bc.bodyFatPercent, 1)} بالمئة`);
+      if (bc.muscleMassKg != null) estParts.push(`تقدير كتلة العضلات ${formatArabicDecimal(bc.muscleMassKg, 1)} كيلوغرام`);
+      if (bc.bodyWaterPercent != null) estParts.push(`تقدير ماء الجسم ${formatArabicDecimal(bc.bodyWaterPercent, 1)} بالمئة`);
+      if (estParts.length > 0) {
+        spokenParts.push(`مع تقديرات الميزان غير السريرية: ${estParts.join('، و')}`);
+      }
+    }
   }
 
   const labelByField = {
     temperatureC: 'حرارة السطح',
     heartRateBpm: 'معدل النبض',
     spo2Percent: 'نسبة الأكسجين',
+    weightKg: 'الوزن',
   };
   const missingLabels = missingRequired.map((f) => labelByField[f]).filter(Boolean);
 
@@ -226,10 +303,16 @@ export function buildAuthoritativeResultNarration(
   }
 
   // Concise, objective educational framing (distinguishes surface temp & engineering stability;
-  // NEVER offers unjustified medical reassurance).
+  // NEVER offers unjustified medical reassurance or clinical diagnosis of body composition).
   if (values.temperatureC !== null) {
     sentences.push(
       'تُعد هذه القراءات مستقرة هندسيًا لأغراض التوعية الأولية، مع التذكير بأن حرارة السطح لا تعادل حرارة الجسم الأساسية، ولا تُغني عن التحقق بجهاز طبي معاير أو استشارة طبيب.',
+    );
+  } else if (values.weightKg !== null) {
+    sentences.push(
+      values.bodyComposition
+        ? 'تم تسجيل الوزن بالكيلوغرام، وتبقى تقديرات تركيب الجسم ومؤشر كتلة الجسم للمتابعة التوعوية الأولية فقط وليست تشخيصًا طبيًا.'
+        : 'تم تسجيل الوزن بالكيلوغرام للمتابعة الشخصية والتوعوية الأولية، ويمكنك مقارنته بقراءاتك السابقة أو سؤالي عنه.',
     );
   } else {
     sentences.push(
@@ -315,7 +398,9 @@ export function validateConfirmedCompletedSnapshot(snapshot, expectedDeviceId, e
           ? ['heartRateBpm', 'spo2Percent']
           : projected.scope === 'pulse'
             ? ['temperatureC']
-            : [],
+            : projected.scope === 'weight'
+              ? ['temperatureC', 'heartRateBpm', 'spo2Percent']
+              : [],
       snapshot,
     },
   };

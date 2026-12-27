@@ -107,9 +107,13 @@ public sealed class AssistantUseCases(
             ? new SessionContextSummary("none", 0, null, null, "unavailable", false,
                 ["temperatureC", "heartRateBpm", "spo2Percent", "objectDetected"], [])
             : SessionContextEvaluator.Evaluate(details, nowUtc, staleThreshold);
+        var profileOwner = details?.Session.OwnerUsername ?? ownerUsername;
+        var profileHeightCm = string.IsNullOrWhiteSpace(profileOwner)
+            ? null
+            : store.GetHealthProfile(profileOwner)?.HeightCm;
         var snapshot = details is null
             ? null
-            : ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+            : ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
         var assessment = AssistantPolicy.Assess(message);
         var language = AssistantPolicy.DetectLanguage(message);
 
@@ -277,9 +281,13 @@ public sealed class AssistantUseCases(
             ? new SessionContextSummary("none", 0, null, null, "unavailable", false,
                 ["temperatureC", "heartRateBpm", "spo2Percent", "objectDetected"], [])
             : SessionContextEvaluator.Evaluate(details, nowUtc, staleThreshold);
+        var profileOwner = details?.Session.OwnerUsername ?? ownerUsername;
+        var profileHeightCm = string.IsNullOrWhiteSpace(profileOwner)
+            ? null
+            : store.GetHealthProfile(profileOwner)?.HeightCm;
         var snapshot = details is null
             ? null
-            : ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+            : ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
         var assessment = AssistantPolicy.Assess(message);
         var language = AssistantPolicy.DetectLanguage(message);
 

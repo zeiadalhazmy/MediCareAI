@@ -23,6 +23,14 @@ const STEP_DEFS = {
     timeout: 'لم تكتمل قراءة النبض أو الأكسجين خلال المهلة. يمكنك إعادة المحاولة أو إنهاء الفحص بالنتائج المتاحة.',
     fields: ['heartRateBpm', 'spo2Percent'],
   },
+  weight: {
+    key: 'weight',
+    text: 'تفضل بالوقوف على الميزان وانتظر حتى تستقر القراءة.',
+    waitingScaleText: 'الميزان بانتظار الإيقاظ. قف عليه لحظة لإيقاظه وانتظر حتى تستقر القراءة.',
+    reminder: 'لم تثبت قراءة الوزن بعد. قف ثابتًا على الميزان وانتظر حتى تستقر القراءة.',
+    timeout: 'لم تثبت قراءة الوزن خلال المهلة المحددة. تأكد من إيقاظ الميزان ثم أعد المحاولة أو ألغِ الفحص.',
+    fields: ['weightKg'],
+  },
 };
 
 function buildStepList(scope) {
@@ -32,12 +40,16 @@ function buildStepList(scope) {
   if (scope === 'pulse') {
     return [{ ...STEP_DEFS.pulse, text: STEP_DEFS.pulse.standaloneText }];
   }
+  if (scope === 'weight') {
+    return [STEP_DEFS.weight];
+  }
   return [STEP_DEFS.presence, STEP_DEFS.temperature, STEP_DEFS.pulse];
 }
 
 function requiredFieldsForScope(scope) {
   if (scope === 'temperature') return ['temperatureC'];
   if (scope === 'pulse') return ['heartRateBpm', 'spo2Percent'];
+  if (scope === 'weight') return ['weightKg'];
   return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
 }
 
@@ -110,7 +122,10 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
   }
 
   function setScope(nextScope = 'full') {
-    const normalized = nextScope === 'temperature' || nextScope === 'pulse' ? nextScope : 'full';
+    const normalized =
+      nextScope === 'temperature' || nextScope === 'pulse' || nextScope === 'weight'
+        ? nextScope
+        : 'full';
     scope = normalized;
     activeSteps = buildStepList(normalized);
     // Reset step progress cleanly when switching scope before/at start of a session
@@ -210,7 +225,11 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       const rTs = Date.parse(latestReading?.receivedAtUtc ?? '');
       if (Number.isFinite(rTs)) lastReadingTsMs = rTs;
       clearStepWindows();
-      return cue(current.key, current.text, nowMs);
+      const promptText =
+        current.key === 'weight' && device?.scaleConnected === false && current.waitingScaleText
+          ? current.waitingScaleText
+          : current.text;
+      return cue(current.key, promptText, nowMs);
     }
 
     // Timeout state is strictly sticky until explicit retryStep(), partial finish, or cancellation.
@@ -312,6 +331,20 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         if (results.heartRateBpm != null && results.spo2Percent != null) {
           stepCompleted = true;
         }
+      } else if (current.key === 'weight') {
+        // Kilograms ONLY (2..300 kg). Require hardware-locked stable weight (weightStable === true);
+        // zero-weight frames and unstable live (0xA0) frames never complete the examination.
+        const w = Number(r.weightKg);
+        const weightPlausible = Number.isFinite(w) && w >= 2 && w <= 300;
+        if (weightPlausible && r.weightStable === true) {
+          results.weightKg = Math.round(w * 100) / 100;
+          if (r.bodyComposition && typeof r.bodyComposition === 'object') {
+            results.bodyComposition = r.bodyComposition;
+          }
+          stepCompleted = true;
+        } else if (weightPlausible && r.weightStable === false) {
+          lastObservedUnstable.add('weightKg');
+        }
       }
 
       if (stepCompleted) {
@@ -386,7 +419,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       !disconnected &&
       !timedOut &&
       currentStepDef &&
-      (currentStepDef.key === 'temperature' || currentStepDef.key === 'pulse'),
+      (currentStepDef.key === 'temperature' || currentStepDef.key === 'pulse' || currentStepDef.key === 'weight'),
     );
 
     // Full exam cycle active across presence -> temperature -> pulse -> completion handoff
@@ -423,6 +456,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         temperatureC: metricState('temperatureC', 'temperature'),
         heartRateBpm: metricState('heartRateBpm', 'pulse'),
         spo2Percent: metricState('spo2Percent', 'pulse'),
+        weightKg: metricState('weightKg', 'weight'),
       },
       instruction: disconnected
         ? 'انتظر عودة اتصال جهاز الفحص.'

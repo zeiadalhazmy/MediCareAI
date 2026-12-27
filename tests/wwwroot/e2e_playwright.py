@@ -2042,12 +2042,16 @@ def main() -> int:
             view.screenshot(path=str(shot_dir / "p13-robot-product-mobile.png"))
         view.locator(".product-nav-home").click()
         view.locator(".product-home").wait_for(state="visible")
+        # P27-B01: Verify Weight examination card on Home and kg-only presentation (no pounds)
+        assert view.locator("[data-action='start-scoped-exam'][data-exam-scope='weight']").is_visible(), "Weight examination card must be visible on Home"
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Home horizontal overflow"
         # P22-R01 (FIX-03): Exam services must be reachable above the fold on 390x844 mobile
         mobile_services_top = view.evaluate("() => document.querySelector('.product-service-grid')?.getBoundingClientRect().top ?? 9999")
         assert mobile_services_top < 540, f"Mobile exam services pushed too far down viewport: top={mobile_services_top}px"
         home_mobile_text = view.locator(".product-home").inner_text()
         assert "حساس ودورة قياس مشتركة" in home_mobile_text, "Shared Pulse+SpO2 sensor cycle must be clearly indicated"
+        assert "قياس الوزن" in home_mobile_text, "Weight card label must appear on Home"
+        assert "lb" not in home_mobile_text.lower() and "باوند" not in home_mobile_text, "Pounds must never appear in Home UI"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p15-home-mobile.png"))
             view.screenshot(path=str(shot_dir / "p25-dashboard-mobile.png"))
@@ -2056,9 +2060,10 @@ def main() -> int:
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Summaries horizontal overflow"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-09-summaries-mobile.png"))
-        # P23: Mobile Analytics zero horizontal overflow check
+        # P23 + P27-B01: Mobile Analytics zero horizontal overflow + Weight chart check
         view.locator("[data-action='history-section'][data-section='analytics']").click()
         view.locator("#chart-temperature").wait_for(state="visible", timeout=8000)
+        view.locator("#chart-weight").wait_for(state="visible", timeout=8000)
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Analytics horizontal overflow"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p23-analytics-mobile.png"))
