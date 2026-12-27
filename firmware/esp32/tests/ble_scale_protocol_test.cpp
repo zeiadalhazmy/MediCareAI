@@ -381,11 +381,6 @@ void testR02BodyCompCrossEpochDuplicateAndUnprovenLinkage() {
       0x02, 0x00, 0xE1, 0x00,
       0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x00, 0x0A
   };
-  // Standalone 0x2A9C with DIFFERENT timestamp (12:00:09)
-  const uint8_t sigBcDiffTs[11] = {
-      0x02, 0x00, 0xE1, 0x00,
-      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x00, 0x09
-  };
   // 0x2A9C WITH embedded weight 74.96 kg + body fat 22.5% + SAME timestamp
   const uint8_t sigBcEmbedded[13] = {
       0x02, 0x04, 0xE1, 0x00,
@@ -394,7 +389,6 @@ void testR02BodyCompCrossEpochDuplicateAndUnprovenLinkage() {
   };
   const auto fW = BleScale::decodeStandardWeight2A9D(sigW, sizeof(sigW));
   const auto fBcSame = BleScale::decodeStandardBodyComp2A9C(sigBcSameTs, sizeof(sigBcSameTs));
-  const auto fBcDiff = BleScale::decodeStandardBodyComp2A9C(sigBcDiffTs, sizeof(sigBcDiffTs));
   const auto fBcEmbedded = BleScale::decodeStandardBodyComp2A9C(sigBcEmbedded, sizeof(sigBcEmbedded));
 
   // Case A: Cross-epoch rejection (0x2A9D on epoch 1 -> disconnect/reconnect to epoch 2 -> 0x2A9C arrives within 1s)
@@ -415,22 +409,46 @@ void testR02BodyCompCrossEpochDuplicateAndUnprovenLinkage() {
   assert(!newlyStable && !tracker.state().hasVerifiedBodyComp);
   assert(tracker.state().stableEmitSequence == seqAfterW);
 
-  // Case B: Timestamp mismatch on same connectionEpoch -> rejected (left unavailable!)
+  // Case B: Exam 2 rejects cached replay of Exam 1's exact timestamp (12:00:10),
+  //         accepts fresh timestamp (12:01:10), and rejects mismatched body-comp timestamp (12:01:09)!
+  const uint8_t sigW2[10] = {
+      0x02, 0x90, 0x3A,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x01, 0x0A
+  };
+  const uint8_t sigBc2SameTs[11] = {
+      0x02, 0x00, 0xE1, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x01, 0x0A
+  };
+  const uint8_t sigBc2DiffTs[11] = {
+      0x02, 0x00, 0xE1, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x01, 0x09
+  };
+  const uint8_t sigBc2Embedded[13] = {
+      0x02, 0x04, 0xE1, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x01, 0x0A,
+      0x90, 0x3A
+  };
+  const auto fW2 = BleScale::decodeStandardWeight2A9D(sigW2, sizeof(sigW2));
+  const auto fBc2Same = BleScale::decodeStandardBodyComp2A9C(sigBc2SameTs, sizeof(sigBc2SameTs));
+  const auto fBc2Diff = BleScale::decodeStandardBodyComp2A9C(sigBc2DiffTs, sizeof(sigBc2DiffTs));
+  const auto fBc2Embedded = BleScale::decodeStandardBodyComp2A9C(sigBc2Embedded, sizeof(sigBc2Embedded));
+
   tracker.setExamContext(2, true, 5000);
-  assert(tracker.observe(fW, 5200, newlyStable));
-  assert(!tracker.observe(fBcDiff, 5500, newlyStable));
+  assert(!tracker.observe(fW, 5100, newlyStable));  // Exam 1 exact timestamp replay rejected!
+  assert(tracker.observe(fW2, 5200, newlyStable));  // Fresh timestamp accepted!
+  assert(!tracker.observe(fBc2Diff, 5500, newlyStable));  // Mismatched timestamp rejected!
   assert(!tracker.state().hasVerifiedBodyComp);
 
   // Case C: Exact matching timestamp on same connectionEpoch -> attaches ONCE, then duplicates suppressed!
   const uint32_t seqBeforeAttach = tracker.state().stableEmitSequence;
-  assert(tracker.observe(fBcSame, 5700, newlyStable));
+  assert(tracker.observe(fBc2Same, 5700, newlyStable));
   assert(newlyStable && tracker.state().hasVerifiedBodyComp);
   assert(tracker.state().stableEmitSequence == seqBeforeAttach + 1);
   // Duplicate standalone 0x2A9C MUST be suppressed (no re-emission!)
-  assert(!tracker.observe(fBcSame, 5900, newlyStable));
+  assert(!tracker.observe(fBc2Same, 5900, newlyStable));
   assert(!newlyStable && tracker.state().stableEmitSequence == seqBeforeAttach + 1);
   // Duplicate embedded-weight 0x2A9C MUST ALSO be suppressed!
-  assert(!tracker.observe(fBcEmbedded, 6100, newlyStable));
+  assert(!tracker.observe(fBc2Embedded, 6100, newlyStable));
   assert(!newlyStable && tracker.state().stableEmitSequence == seqBeforeAttach + 1);
 
   // Case D: Atomic 0x2A9C (with embedded weight) emitted once -> repeated identical 0x2A9C MUST be suppressed!
