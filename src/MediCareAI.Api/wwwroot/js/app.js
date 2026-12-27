@@ -56,6 +56,7 @@ import { createConversationCoordinator, SPEECH_PRIORITY } from './conversationCo
 import { createBrowserVoiceAdapter } from './voice.js';
 import {
   createConfirmationGuard,
+  detectOfferedExamScope,
   hasEmergencySymptoms,
   isExamOfferText,
   isLikelyRobotEcho,
@@ -422,12 +423,16 @@ export function mountApp(root, deps = {}) {
     return true;
   }
 
-  function markExamOfferActive(nowMs = serverNowMs()) {
+  let examOfferScope = 'full';
+
+  function markExamOfferActive(nowMs = serverNowMs(), scope = 'full') {
     examOfferExpiresAtMs = nowMs + 45_000;
+    examOfferScope = scope === 'temperature' || scope === 'pulse' ? scope : 'full';
   }
 
   function clearExamOffer() {
     examOfferExpiresAtMs = 0;
+    examOfferScope = 'full';
   }
 
   function isExamOfferActive(nowMs = serverNowMs()) {
@@ -532,7 +537,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function isMeasurementQuery(text) {
-    return /(?:نتائج|نتيجة|قياسات|قراءات|قراءة|آخر\s+فحص|اخر\s+فحص|فحصي\s+(?:السابق|الاخير|الأخير)|كم\s+(?:الحرارة|حرارة|النبض|نبضي|الأكسجين|الاكسجين)|result|results|reading|readings|last\s+exam|previous\s+exam)/iu.test(
+    return /(?:نتائج|نتيجة|قياسات|قراءات|قراءة|آخر\s+فحص|اخر\s+فحص|آخر\s+قياس|اخر\s+قياس|فحصي\s+(?:السابق|الاخير|الأخير|الماضي)|حرارتي\s+(?:السابقة|السابقه)|مقارن(?:ة|ه)|شل.?يت\s+قياس|ايش\s+طلعت|كم\s+(?:الحرارة|حرارة|النبض|نبضي|الأكسجين|الاكسجين)|result|results|reading|readings|last\s+exam|previous\s+exam|compare)/iu.test(
       String(text ?? ''),
     );
   }
@@ -1601,7 +1606,7 @@ export function mountApp(root, deps = {}) {
       ? { token: speakToken, role: examRole, sessionId: activeSession()?.id ?? state.conversationExamSessionId, resumeAfter }
       : null;
     if (productExperience && isExamOfferText(text)) {
-      markExamOfferActive(serverNowMs());
+      markExamOfferActive(serverNowMs(), detectOfferedExamScope(text) ?? 'full');
     }
 
     if (state.voiceAssistantMuted) {
@@ -2005,11 +2010,12 @@ export function mountApp(root, deps = {}) {
       render();
       return;
     }
-    // Contextual short affirmative ("نعم" / "أيوه" / "تمام") starts an exam ONLY when answering
-    // a current explicit exam offer (e.g., greeting or assistant suggestion).
+    // Contextual short affirmative ("نعم" / "أيوه" / "تمام") starts the exact offered exam scope
+    // ONLY when answering a current explicit exam offer (e.g., greeting or assistant suggestion).
     if (productExperience && cmd?.type === 'confirm_yes' && isExamOfferActive(nowMs)) {
+      const offeredScope = examOfferScope;
       clearExamOffer();
-      await startProductExamFlow('full', opEpoch);
+      await startProductExamFlow(offeredScope, opEpoch);
       return;
     }
     if (productExperience && cmd?.type === 'confirm_no' && isExamOfferActive(nowMs)) {
@@ -2187,7 +2193,7 @@ export function mountApp(root, deps = {}) {
       state.voiceEmergencyActive = Boolean(isEmergency);
       const spokenText = response.spokenReply || response.reply;
       if (productExperience && !isEmergency && isExamOfferText(spokenText)) {
-        markExamOfferActive(serverNowMs());
+        markExamOfferActive(serverNowMs(), detectOfferedExamScope(spokenText) ?? 'full');
       }
       speakVoiceAssistant(spokenText, {
         resumeAfter: true,
@@ -2314,7 +2320,7 @@ export function mountApp(root, deps = {}) {
           if (replyText) {
             lastSpokenAssistantText = replyText;
             if (!msg.isEmergency && isExamOfferText(replyText)) {
-              markExamOfferActive(serverNowMs());
+              markExamOfferActive(serverNowMs(), detectOfferedExamScope(replyText) ?? 'full');
             }
           }
           if (msg.examSnapshot && msg.examSnapshot.hasAnyAcceptedMeasurement) {

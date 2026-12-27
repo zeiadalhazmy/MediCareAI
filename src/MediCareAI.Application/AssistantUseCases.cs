@@ -56,8 +56,10 @@ public sealed class AssistantUseCases(
         CancellationToken requestAborted,
         string? ownerUsername = null,
         bool allowLegacyUnowned = true,
-        OptionalHealthProfileAiContext? optionalProfile = null) =>
-        ChatCoreAsync(input, null, false, null, ownerUsername, allowLegacyUnowned, optionalProfile, requestAborted);
+        OptionalHealthProfileAiContext? optionalProfile = null,
+        IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null,
+        ExamComparison? previousComparison = null) =>
+        ChatCoreAsync(input, null, false, historicalContext, ownerUsername, allowLegacyUnowned, optionalProfile, previousComparison, requestAborted);
 
     public Task<AssistantChatOutcome> VoiceAsync(
         VoiceConversationRequest input,
@@ -65,9 +67,10 @@ public sealed class AssistantUseCases(
         IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null,
         string? ownerUsername = null,
         bool allowLegacyUnowned = false,
-        OptionalHealthProfileAiContext? optionalProfile = null) =>
+        OptionalHealthProfileAiContext? optionalProfile = null,
+        ExamComparison? previousComparison = null) =>
         ChatCoreAsync(new AssistantChatRequest(input.SessionId, input.Message, ExternalAiConsent: input.ExternalAiConsent,
-            Channel: AssistantPolicy.VoiceChannel), input.History, true, historicalContext, ownerUsername, allowLegacyUnowned, optionalProfile, requestAborted);
+            Channel: AssistantPolicy.VoiceChannel), input.History, true, historicalContext, ownerUsername, allowLegacyUnowned, optionalProfile, previousComparison, requestAborted);
 
     /// <summary>
     /// Validates, checks deterministic emergency override, checks consent and concurrency,
@@ -78,7 +81,8 @@ public sealed class AssistantUseCases(
         IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null,
         string? ownerUsername = null,
         bool allowLegacyUnowned = false,
-        OptionalHealthProfileAiContext? optionalProfile = null)
+        OptionalHealthProfileAiContext? optionalProfile = null,
+        ExamComparison? previousComparison = null)
     {
         var req = new AssistantChatRequest(
             input.SessionId,
@@ -166,7 +170,8 @@ public sealed class AssistantUseCases(
             AssistantPolicy.VoiceChannel,
             snapshot,
             historicalContext,
-            optionalProfile);
+            optionalProfile,
+            previousComparison);
 
         return new PreparedVoiceStream(
             ImmediateOutcome: null,
@@ -248,6 +253,7 @@ public sealed class AssistantUseCases(
         AssistantChatRequest input, IReadOnlyList<VoiceConversationTurn?>? history,
         bool transient, IReadOnlyList<HistoricalSummarySnippet>? historicalContext,
         string? ownerUsername, bool allowLegacyUnowned, OptionalHealthProfileAiContext? optionalProfile,
+        ExamComparison? previousComparison,
         CancellationToken requestAborted)
     {
         var errors = ValidateCoreInput(input, history, transient);
@@ -352,7 +358,8 @@ public sealed class AssistantUseCases(
             channel,
             snapshot,
             historicalContext,
-            optionalProfile);
+            optionalProfile,
+            previousComparison);
 
         if (transient && (!TryReserveVoiceRequest() || !voiceConcurrency.Wait(0)))
             return new AssistantChatOutcome(AssistantChatStatus.LimitReached, ErrorMessage: "المساعد مشغول مؤقتًا. حاول بعد قليل.");

@@ -624,13 +624,17 @@ public static class VoiceWebSocketEndpoint
                 // Selective authorized historical context (max 2 relevant user-owned summaries; never dumps entire history).
                 var historicalContext = memory.SelectHistoricalContext(ownerUsername, transcript, contId);
                 var optionalProfile = healthRecords.GetOptionalAiProfileContext(ownerUsername);
+                var previousComparison = sid.HasValue
+                    ? healthRecords.GetPreviousComparisonForSession(ownerUsername, sid.Value)
+                    : null;
 
                 var prepared = assistant.PrepareVoiceStream(
                     new VoiceConversationRequest(transcript, sid, aiConsent, histCopy),
                     historicalContext,
                     ownerUsername,
                     allowLegacyUnowned: false,
-                    optionalProfile);
+                    optionalProfile,
+                    previousComparison);
 
                 turnCt.ThrowIfCancellationRequested();
                 if (IsMicSuspended()) return;
@@ -987,7 +991,13 @@ public static class VoiceWebSocketEndpoint
                             }
                             if (root.TryGetProperty("continueSummaryId", out var csidProp))
                             {
-                                continueSummaryId = csidProp.ValueKind == JsonValueKind.String && Guid.TryParse(csidProp.GetString(), out var cg) ? cg : null;
+                                Guid? validatedSummaryId = null;
+                                if (csidProp.ValueKind == JsonValueKind.String && Guid.TryParse(csidProp.GetString(), out var cg))
+                                {
+                                    if (memory.GetSummaryDetail(ownerUsername, cg) is not null)
+                                        validatedSummaryId = cg;
+                                }
+                                continueSummaryId = validatedSummaryId;
                             }
                             if (root.TryGetProperty("externalAiConsent", out var aiProp) && aiProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
                                 externalAiConsent = aiProp.GetBoolean();
@@ -1128,10 +1138,17 @@ public static class VoiceWebSocketEndpoint
                         if (string.IsNullOrWhiteSpace(text) || text.Length > AssistantPolicy.MaxMessageLength) break;
                         if (root.TryGetProperty("sessionId", out var sidProp))
                         {
+                            Guid? validatedUtteranceSid = null;
+                            if (sidProp.ValueKind == JsonValueKind.String && Guid.TryParse(sidProp.GetString(), out var g))
+                            {
+                                // Strictly verify server-side ownership before binding or recording linkedExamIds!
+                                if (telemetry.GetSessionDetails(g, ownerUsername, allowLegacyUnowned: false) is not null)
+                                    validatedUtteranceSid = g;
+                            }
                             lock (stateLock)
                             {
-                                boundSessionId = sidProp.ValueKind == JsonValueKind.String && Guid.TryParse(sidProp.GetString(), out var g) ? g : null;
-                                if (boundSessionId.HasValue) linkedExamIds.Add(boundSessionId.Value);
+                                boundSessionId = validatedUtteranceSid;
+                                if (validatedUtteranceSid.HasValue) linkedExamIds.Add(validatedUtteranceSid.Value);
                             }
                         }
                         var (turnId, turnCts) = StartNewTurn(isConversation: true);

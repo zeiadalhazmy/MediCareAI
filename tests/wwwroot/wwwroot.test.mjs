@@ -2840,3 +2840,33 @@ test('P23-R01: validateConfirmedCompletedSnapshot enforces exam scope and reject
   );
   assert.equal(pulseOnlyWithOnlyOutOfScopeTemp.valid, false, 'Out-of-scope temp alone must NOT make pulse exam confirmed');
 });
+
+test('P24: Yemeni urgent safety, scoped exam offer detection, and newer-turn symptom correction override', async () => {
+  const { detectOfferedExamScope, hasEmergencySymptoms, parseVoiceCommand } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js'
+  );
+  const { extractRecentSymptomsAr } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/examNarration.js'
+  );
+
+  // Yemeni urgent variants preempt exam commands
+  assert.equal(hasEmergencySymptoms('صدري يعورني وثقل في الصدر'), true);
+  assert.equal(hasEmergencySymptoms('ما اقدرش اتنفس ابدأ الفحص'), true);
+  assert.equal(parseVoiceCommand('ما اقدرش اتنفس ابدأ الفحص'), null);
+
+  // Scoped exam offer detection preserves exact suggested scope
+  assert.equal(detectOfferedExamScope('هل ترغب في بدء قياس حرارة السطح الآن؟'), 'temperature');
+  assert.equal(detectOfferedExamScope('هل تحب نقيس النبض والأكسجين الآن؟'), 'pulse');
+  assert.equal(detectOfferedExamScope('يمكننا أخذ بعض القياسات الأولية. هل ترغب في بدء جلسة فحص؟'), 'full');
+  assert.equal(detectOfferedExamScope('احرص على شرب الماء والراحة الليلة.'), null);
+
+  // Newer user correction/negation overrides earlier turn symptom
+  const corrected = extractRecentSymptomsAr([
+    { role: 'user', content: 'راسي يعورني وفيني سخانة ومالي حيل' },
+    { role: 'assistant', content: 'سلامتك، منذ متى؟' },
+    { role: 'user', content: 'أقصد راحت السخونة، ما عنديش سخونة الحين، فقط صداع وتعب' },
+  ]);
+  assert.ok(corrected.includes('الصداع'));
+  assert.ok(corrected.includes('الإرهاق والتعب'));
+  assert.equal(corrected.includes('الشعور بالسخونة'), false, 'Later negation must remove earlier fever symptom');
+});

@@ -134,6 +134,24 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         return new HealthExamRecordDetail(record, snapshot, details.Readings, comparison, linkedSummaries);
     }
 
+    /// <summary>
+    /// Returns the authoritative, strictly comparable previous confirmed examination delta for
+    /// an owned session (or null when no earlier owned exam shares a confirmed metric).
+    /// </summary>
+    public ExamComparison? GetPreviousComparisonForSession(string ownerUsername, Guid sessionId)
+    {
+        var owner = OwnershipRule.NormalizeUsername(ownerUsername);
+        var details = store.SessionDetails(sessionId);
+        if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, owner, allowLegacyUnowned: false))
+            return null;
+        var nowUtc = DateTimeOffset.UtcNow;
+        var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+        if (!snapshot.HasConfirmedStableMeasurement)
+            return null;
+        var record = ProjectSummary(details.Session, snapshot, 0);
+        return FindPreviousComparison(owner, record, nowUtc);
+    }
+
     public HealthAnalyticsResponse GetAnalytics(
         string ownerUsername,
         string? range = "30d",

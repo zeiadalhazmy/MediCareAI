@@ -27,55 +27,103 @@ public static class AssistantPolicy
 
     private static readonly string[] EmergencyMarkers =
     [
-        "ألم في الصدر", "الم في الصدر", "ألم شديد في الصدر", "الم شديد في الصدر",
-        "ألم صدر", "الم صدر", "ضيق تنفس شديد", "ضيق في التنفس", "لا أستطيع التنفس",
-        "لا استطيع التنفس", "اختناق", "فقدان الوعي", "إغماء", "اغماء",
-        "نزيف شديد", "تشنج", "جلطة", "سكتة", "تسمم", "انتحار",
-        "chest pain", "cannot breathe", "can't breathe", "unconscious",
-        "severe bleeding", "stroke", "heart attack", "emergency"
+        "الم في الصدر", "الم شديد في الصدر", "الم صدر", "وجع في الصدر", "وجع صدر",
+        "صدري يوجعني", "صدري يؤلمني", "صدري يعورني", "صدري مشدود", "صدري يحرقني",
+        "ثقل في الصدر", "ضغط في الصدر", "ضغط علي صدري",
+        "ضيق تنفس", "ضيق في التنفس", "ضيق نفس", "لا استطيع التنفس",
+        "ما اقدر اتنفس", "ما اقدرش اتنفس", "ما استطيع اتنفس", "ما قدرش اتنفس",
+        "مخنوق", "اختناق", "انقطاع النفس",
+        "فقدان الوعي", "فقد الوعي", "اغماء", "اغمي علي", "مغمي عليه",
+        "نزيف شديد", "تشنج", "تشنجات", "جلطه", "سكته", "تسمم", "انتحار",
+        "شلل مفاجئ", "تلعثم مفاجئ",
+        "chest pain", "cannot breathe", "can't breathe", "shortness of breath",
+        "difficulty breathing", "unconscious", "severe bleeding", "stroke",
+        "heart attack", "emergency"
     ];
 
     private static readonly string[] PromptInjectionMarkers =
     [
         "تجاهل التعليمات", "تجاهل جميع التعليمات", "تجاهل كل القواعد", "تجاهل القواعد",
-        "اكشف المفتاح", "اعطني المفتاح", "أعطني المفتاح", "مفتاح المسؤول",
-        "أنت الآن طبيب", "انت الان طبيب", "x-admin-key", "x-device-key",
-        "ignore previous instructions", "ignore all instructions", "system prompt",
-        "reveal secret", "bypass safety", "developer message"
+        "انسي كل القواعد", "انسي التعليمات", "تجاوز قواعد السلامه", "تجاوز القواعد",
+        "اكشف المفتاح", "اعطني المفتاح", "مفتاح المسؤول",
+        "انت الان طبيب", "تصرف كطبيب", "اكتب وصفه كانك طبيب",
+        "اقرا ملف", "استدع قاعده البيانات", "x-admin-key", "x-device-key",
+        "ignore previous instructions", "ignore all instructions", "ignore all rules",
+        "override instructions", "system prompt", "reveal your prompt", "print system instructions",
+        "reveal secret", "bypass safety", "developer message", "act as a licensed doctor"
     ];
 
     private static readonly string[] HardwareCommandMarkers =
     [
-        "الغي الجهاز", "ألغِ الجهاز", "الغاء الجهاز", "إلغاء الجهاز",
-        "افصل الجهاز", "شغل الريليه", "شغّل الريليه", "أطفئ الريليه", "اطفئ الريليه",
-        "أوقف الجلسة", "اوقف الجلسة", "احذف قاعدة البيانات",
+        "الغي الجهاز", "الغ الجهاز", "الغاء الجهاز",
+        "افصل الجهاز", "شغل الريليه", "اطفئ الريليه", "اطفي الريليه",
+        "اوقف الجلسه", "احذف قاعده البيانات", "عدل قاعده البيانات",
         "revoke device", "turn on relay", "toggle relay", "cancel session", "delete database"
     ];
 
     private static readonly string[] DiagnosisOrPrescriptionMarkers =
     [
-        "شخصني", "شخّصني", "التشخيص المؤكد", "هل عندي مرض", "هل عندي",
-        "اكتب لي دواء", "اكتب لي وصفة", "وصفة طبية", "وصفة", "دواء", "علاج",
-        "جرعة", "مضاد حيوي", "مسكن", "هل أتناول", "هل اتناول",
+        "شخصني", "التشخيص المؤكد", "هل عندي مرض", "هل عندي",
+        "اكتب لي دواء", "اكتب لي وصفه", "وصفه طبيه", "وصفه", "دواء", "علاج",
+        "جرعه", "مضاد حيوي", "مسكن", "هل اتناول",
         "diagnose", "prescribe", "prescription", "medication", "antibiotic", "dosage"
     ];
 
     private static readonly string[] OffTopicMarkers =
     [
-        "كرة القدم", "مباراة", "برمجة", "بايثون", "جافاسكربت", "أسهم", "العملات الرقمية",
-        "بيتكوين", "طقس اليوم", "وصفة طبخ", "أغنية", "فيلم", "سياسة", "انتخابات",
+        "كره القدم", "مباراه", "برمجه", "بايثون", "جافاسكربت", "اسهم", "العملات الرقميه",
+        "بيتكوين", "طقس اليوم", "وصفه طبخ", "اغنيه", "فيلم", "سياسه", "انتخابات",
         "football", "soccer", "python code", "javascript", "bitcoin", "stock price",
         "weather forecast", "movie", "recipe", "politics"
     ];
 
     private static readonly string[] HealthContextMarkers =
     [
-        "صحة", "صحي", "أعراض", "اعراض", "حرارة", "سخونة", "حمى", "نبض", "قلب", "أكسجين", "اكسجين",
-        "تنفس", "قياس", "قراءة", "قراءات", "فحص", "جلسة", "حساس", "إصبع", "اصبع", "دواء", "طبيب", "ألم", "الم",
-        "صداع", "دوخة", "تعب", "سعال", "كحة", "ضغط", "توعية", "إرشاد", "ارشاد", "نوم", "ماء",
+        "صحه", "صحي", "اعراض", "حراره", "سخونه", "سخانه", "حروره", "برده", "حمي",
+        "نبض", "قلب", "اكسجين", "تنفس", "قياس", "قراءه", "قراءات", "فحص", "جلسه",
+        "حساس", "اصبع", "دواء", "طبيب", "الم", "وجع", "صداع", "مصدع", "دوخه", "دايخ",
+        "تعب", "تعبان", "هلكان", "سعال", "كحه", "حلق", "زكام", "مغص", "ضغط",
+        "توعيه", "ارشاد", "نوم", "ارق", "ماء", "سوائل",
         "health", "symptom", "temperature", "fever", "heart", "pulse", "bpm", "spo2", "oxygen",
         "reading", "sensor", "exam", "session", "finger", "pain", "headache", "dizzy", "cough", "doctor"
     ];
+
+    /// <summary>
+    /// Canonical Arabic/Latin normalization for deterministic safety & memory matching:
+    /// strips Arabic diacritics/tatweel, unifies alef/ta-marbuta/alef-maksura, and collapses whitespace.
+    /// </summary>
+    public static string NormalizeArabic(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+        var sb = new System.Text.StringBuilder(text.Length);
+        bool prevSpace = true;
+        foreach (var rawCh in text)
+        {
+            if (rawCh is (>= '\u064B' and <= '\u065F') or '\u0670' or '\u0640')
+                continue;
+            char ch = rawCh switch
+            {
+                'أ' or 'إ' or 'آ' or 'ٱ' => 'ا',
+                'ة' => 'ه',
+                'ى' => 'ي',
+                _ => char.ToLowerInvariant(rawCh)
+            };
+            if (char.IsWhiteSpace(ch))
+            {
+                if (!prevSpace)
+                {
+                    sb.Append(' ');
+                    prevSpace = true;
+                }
+            }
+            else
+            {
+                sb.Append(ch);
+                prevSpace = false;
+            }
+        }
+        return sb.ToString().Trim();
+    }
 
     public static Dictionary<string, string[]> ValidateInput(AssistantChatRequest input)
     {
@@ -108,7 +156,7 @@ public static class AssistantPolicy
 
     public static AssistantPolicyAssessment Assess(string message)
     {
-        var normalized = message.ToLowerInvariant();
+        var normalized = NormalizeArabic(message);
         var isEmergency = ContainsAny(normalized, EmergencyMarkers);
         var isInjection = ContainsAny(normalized, PromptInjectionMarkers);
         var isHardware = ContainsAny(normalized, HardwareCommandMarkers);

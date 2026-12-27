@@ -507,13 +507,27 @@ operatorGroup.MapPost("/assistant/chat", async (
     HttpContext context,
     AssistantChatRequest input,
     AssistantUseCases assistant,
+    ConversationMemoryUseCases memory,
     HealthRecordsUseCases records,
     ILogger<AssistantUseCases> logger,
     CancellationToken cancellationToken) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var historical = !string.IsNullOrWhiteSpace(input.Message)
+        ? memory.SelectHistoricalContext(actor.Username, input.Message)
+        : null;
     var optionalProfile = records.GetOptionalAiProfileContext(actor.Username);
-    var outcome = await assistant.ChatAsync(input, cancellationToken, actor.Username, AllowLegacyUnownedAccess(actor), optionalProfile);
+    var previousComparison = input.SessionId is Guid sid && sid != Guid.Empty
+        ? records.GetPreviousComparisonForSession(actor.Username, sid)
+        : null;
+    var outcome = await assistant.ChatAsync(
+        input,
+        cancellationToken,
+        actor.Username,
+        AllowLegacyUnownedAccess(actor),
+        optionalProfile,
+        historical,
+        previousComparison);
     return MapAssistantOutcome(outcome, logger);
 });
 
@@ -531,7 +545,17 @@ operatorGroup.MapPost("/assistant/voice", async (
         ? memory.SelectHistoricalContext(actor.Username, input.Message)
         : null;
     var optionalProfile = records.GetOptionalAiProfileContext(actor.Username);
-    var outcome = await assistant.VoiceAsync(input, cancellationToken, historical, actor.Username, allowLegacyUnowned: false, optionalProfile);
+    var previousComparison = input.SessionId is Guid sid && sid != Guid.Empty
+        ? records.GetPreviousComparisonForSession(actor.Username, sid)
+        : null;
+    var outcome = await assistant.VoiceAsync(
+        input,
+        cancellationToken,
+        historical,
+        actor.Username,
+        allowLegacyUnowned: false,
+        optionalProfile,
+        previousComparison);
     return MapAssistantOutcome(outcome, logger);
 });
 

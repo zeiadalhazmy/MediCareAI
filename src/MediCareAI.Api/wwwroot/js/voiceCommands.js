@@ -30,11 +30,11 @@ export function normalizeArabic(text) {
 
 // Mirrors AssistantPolicy.EmergencyMarkers plus normalized Arabic/Yemeni urgent variants.
 const EMERGENCY_SYMPTOM_PATTERNS = [
-  /(?:^|\s)(?:الم|وجع)\s+(?:شديد\s+)?(?:في\s+)?(?:ال)?صدر(?:ي)?(?=\s|$)/,
-  /(?:^|\s)صدري\s+(?:يوجعني|يؤلمني|مشدود|يحرقني)(?=\s|$)/,
-  /(?:^|\s)(?:ضيق\s+(?:شديد\s+)?(?:في\s+)?(?:ال)?تنفس|لا\s+استطيع\s+التنفس|ما\s+(?:اقدر|استطيع|قدرش)\s+اتنفس|مخنوق|اختناق|انقطاع\s+النفس)(?=\s|$)/,
-  /(?:^|\s)(?:فقدان\s+الوعي|فقد\s+الوعي|اغماء|اغمي\s+علي|مغمي\s+عليه|نزيف\s+شديد|تشنج|تشنجات|جلطه|سكته|تسمم|انتحار)(?=\s|$)/,
-  /(?:^|\s)(?:chest\s+pain|cannot\s+breathe|can\s*t\s+breathe|shortness\s+of\s+breath|unconscious|severe\s+bleeding|stroke|heart\s+attack|emergency)(?=\s|$)/,
+  /(?:^|\s)(?:الم|وجع|ثقل|ضغط)\s+(?:شديد\s+)?(?:في\s+|علي\s+)?(?:ال)?صدر(?:ي)?(?=\s|$)/,
+  /(?:^|\s)صدري\s+(?:يوجعني|يؤلمني|يعورني|مشدود|يحرقني)(?=\s|$)/,
+  /(?:^|\s)(?:ضيق\s+(?:شديد\s+)?(?:في\s+)?(?:ال)?(?:تنفس|نفس)|لا\s+استطيع\s+التنفس|ما\s+(?:اقدر|استطيع|قدرش|اقدرش)\s+اتنفس|مخنوق|اختناق|انقطاع\s+النفس)(?=\s|$)/,
+  /(?:^|\s)(?:فقدان\s+الوعي|فقد\s+الوعي|اغماء|اغمي\s+علي|مغمي\s+عليه|نزيف\s+شديد|تشنج|تشنجات|جلطه|سكته|تسمم|انتحار|شلل\s+مفاجئ|تلعثم\s+مفاجئ)(?=\s|$)/,
+  /(?:^|\s)(?:chest\s+pain|cannot\s+breathe|can\s*t\s+breathe|shortness\s+of\s+breath|difficulty\s+breathing|unconscious|severe\s+bleeding|stroke|heart\s+attack|emergency)(?=\s|$)/,
 ];
 
 export function hasEmergencySymptoms(rawTranscript) {
@@ -117,16 +117,31 @@ const ROBOT_SELF_PHRASES = [
 ];
 
 const EXAM_OFFER_PATTERNS = [
-  /هل\s+(?:ترغب|تود|تحب|تريد)\s+(?:في\s+)?(?:اجراء\s+فحص|بدء\s+(?:جلسه\s+)?فحص|عمل\s+فحص|اخذ\s+(?:بعض\s+)?القياسات)/,
-  /هل\s+نبدا\s+(?:الفحص|جلسه\s+فحص)/,
-  /تود\s+البدء\s+بفحص/,
-  /would\s+you\s+like\s+to\s+(?:start|begin|run)\s+(?:an?\s+)?(?:exam|examination|checkup)/,
+  /هل\s+(?:ترغب|تود|تحب|تريد)\s+(?:في\s+|ان\s+)?(?:اجراء\s+فحص|بدء\s+(?:جلسه\s+)?فحص|بدء\s+قياس|قياس\s+|نقيس\s+|نفحص|عمل\s+فحص|اخذ\s+(?:بعض\s+)?القياسات)/,
+  /هل\s+(?:نبدا|نقيس|نعمل)\s+(?:الفحص|جلسه\s+فحص|قياس\s+|حراره|الحراره|النبض|نبض|الاكسجين)/,
+  /تود\s+البدء\s+ب(?:فحص|قياس)/,
+  /would\s+you\s+like\s+to\s+(?:start|begin|run|measure|check)\s+(?:an?\s+|your\s+)?(?:exam|examination|checkup|temperature|pulse|oxygen)/,
 ];
 
-export function isExamOfferText(replyText) {
+/**
+ * Returns the offered exam scope ('temperature' | 'pulse' | 'full') if the assistant reply
+ * contains an explicit exam/measurement offer, or null otherwise.
+ */
+export function detectOfferedExamScope(replyText) {
   const norm = normalizeArabic(replyText);
-  if (!norm) return false;
-  return EXAM_OFFER_PATTERNS.some((re) => re.test(norm));
+  if (!norm) return null;
+  if (!EXAM_OFFER_PATTERNS.some((re) => re.test(norm))) return null;
+  const offersTemp = /(?:حراره|الحراره|temperature)/.test(norm);
+  const offersPulse = /(?:النبض|نبض|الاكسجين|اكسجين|pulse|oxygen|spo2)/.test(norm);
+  const offersFull = /(?:فحص\s+(?:شامل|كامل|صحي)|جلسه\s+فحص|القياسات\s+الاوليه)/.test(norm);
+  if (offersFull || (offersTemp && offersPulse)) return 'full';
+  if (offersTemp) return 'temperature';
+  if (offersPulse) return 'pulse';
+  return 'full';
+}
+
+export function isExamOfferText(replyText) {
+  return detectOfferedExamScope(replyText) !== null;
 }
 
 export function isLikelyRobotEcho(transcript, lastSpokenText = '') {

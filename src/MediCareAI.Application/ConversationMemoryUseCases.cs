@@ -17,35 +17,50 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
 
     private static readonly (string Key, string LabelAr, string[] Triggers)[] SymptomCatalog =
     [
-        ("fever", "ارتفاع الحرارة أو الحمى", ["حمى", "سخونة", "سخانة", "حرارة مرتفعة", "حرورة", "بردة", "قشعريرة", "fever", "chills"]),
-        ("headache", "صداع", ["صداع", "مصدع", "راسي يوجعني", "رأسي يوجعني", "راسي يؤلمني", "رأسي يؤلمني", "ألم في الرأس", "الم في الراس", "headache"]),
-        ("dizziness", "دوخة أو دوار", ["دوخة", "دوار", "دايخ", "دائخ", "مدوخ", "dizzy", "dizziness"]),
-        ("cough", "سعال أو كحة", ["سعال", "كحة", "كحه", "بلغم", "cough"]),
-        ("sore_throat", "ألم الحلق", ["ألم الحلق", "الم الحلق", "ألم في الحلق", "الم في الحلق", "حلقي يوجعني", "حلقي يؤلمني", "حلقي يحرقني", "التهاب الحلق", "احتقان الحلق", "لوز", "sore throat"]),
-        ("fatigue", "إرهاق أو تعب عام", ["تعب", "تعبان", "إرهاق", "ارهاق", "خمول", "هزل", "هلكان", "فيني تعب", "fatigue", "tired"]),
-        ("nausea", "غثيان أو اضطراب معدة", ["غثيان", "لوعة", "استفراغ", "تقيؤ", "معدتي توجعني", "معدتي تؤلمني", "بطني تمغصني", "بطني توجعني", "بطني يوجعني", "ألم المعدة", "الم المعدة", "ألم البطن", "الم البطن", "مغص", "تمغصني", "nausea", "stomach pain"]),
-        ("palpitations", "شعور بخفقان أو تسارع نبض", ["خفقان", "نبضي سريع", "دقات قلبي", "تسارع النبض", "palpitation"]),
-        ("sleep", "صعوبة في النوم أو أرق", ["أرق", "ارق", "صعوبة في النوم", "صعوبة النوم", "قلة النوم", "ما أنام", "ما انام", "لا أستطيع النوم", "لا استطيع النوم", "insomnia"]),
-        ("pain", "ألم موضعي", ["ألم", "الم", "وجع", "يؤلمني", "يوجعني", "حرقة", "pain", "ache"]),
-        ("congestion", "احتقان أو زكام", ["زكام", "زكمه", "رشح", "احتقان", "أنفي مسدود", "انفي مسدود", "congestion"]),
+        ("fever", "ارتفاع الحرارة أو الحمى", ["حمي", "سخونه", "سخانه", "حراره مرتفعه", "حروره", "برده", "قشعريره", "حرارتي مرتفعه", "فيني سخونه", "fever", "chills"]),
+        ("headache", "صداع", ["صداع", "مصدع", "راسي يوجعني", "راسي يؤلمني", "راسي يعورني", "راسي ثقيل", "الم في الراس", "وجع في الراس", "headache"]),
+        ("dizziness", "دوخة أو دوار", ["دوخه", "دوار", "دايخ", "دائخ", "مدوخ", "راسي يدور", "dizzy", "dizziness"]),
+        ("cough", "سعال أو كحة", ["سعال", "كحه", "بلغم", "اكح", "cough"]),
+        ("sore_throat", "ألم الحلق", ["الم الحلق", "الم في الحلق", "حلقي يوجعني", "حلقي يؤلمني", "حلقي يحرقني", "حلقي يعورني", "التهاب الحلق", "احتقان الحلق", "لوز", "sore throat"]),
+        ("fatigue", "إرهاق أو تعب عام", ["تعب", "تعبان", "ارهاق", "خمول", "هزل", "هلكان", "فيني تعب", "مالي حيل", "ما لي حيل", "جسمي مكسر", "fatigue", "tired"]),
+        ("nausea", "غثيان أو اضطراب معدة", ["غثيان", "لوعه", "استفراغ", "تقيؤ", "معدتي توجعني", "معدتي تؤلمني", "بطني تمغصني", "بطني توجعني", "بطني يوجعني", "بطني يعورني", "الم المعده", "الم البطن", "مغص", "تمغصني", "nausea", "stomach pain"]),
+        ("palpitations", "شعور بخفقان أو تسارع نبض", ["خفقان", "نبضي سريع", "دقات قلبي", "تسارع النبض", "قلبي يدق بسرعه", "palpitation"]),
+        ("sleep", "صعوبة في النوم أو أرق", ["ارق", "صعوبه في النوم", "صعوبه النوم", "قله النوم", "ما انام", "ما انامش", "لا استطيع النوم", "سهر", "insomnia"]),
+        ("pain", "ألم موضعي", ["الم", "وجع", "يؤلمني", "يوجعني", "يعورني", "حرقه", "pain", "ache"]),
+        ("congestion", "احتقان أو زكام", ["زكام", "زكمه", "رشح", "احتقان", "انفي مسدود", "خشمي مسدود", "congestion"]),
     ];
 
     private static readonly (string TopicAr, string[] Triggers)[] TopicCatalog =
     [
-        ("متابعة قياسات الفحص التجريبي", ["فحص", "قياس", "قياسات", "نتائج", "نتيجة", "نبض", "أكسجين", "اكسجين", "حرارة السطح", "exam", "pulse", "spo2"]),
-        ("توعية حول الأعراض التنفسية والحلق", ["سعال", "كحة", "حلق", "زكام", "رشح", "احتقان", "تنفس", "cough", "cold"]),
-        ("توعية حول الحرارة والصداع والإرهاق", ["صداع", "حمى", "سخونة", "تعب", "إرهاق", "دوخة", "دوار", "headache", "fever", "fatigue"]),
-        ("توعية حول النوم والتوتر ونمط الحياة", ["نوم", "أرق", "توتر", "قلق", "ماء", "سوائل", "تغذية", "رياضة", "sleep", "stress"]),
-        ("توعية حول الهضم والمعدة", ["معدة", "بطن", "غثيان", "هضم", "استفراغ", "stomach", "nausea"]),
-        ("إرشاد طوارئ وسلامة", ["ألم صدر", "ضيق تنفس", "إغماء", "نزيف", "emergency", "chest pain"]),
+        ("متابعة قياسات الفحص التجريبي", ["فحص", "قياس", "قياسات", "نتائج", "نتيجه", "نبض", "اكسجين", "حراره السطح", "شليت قياس", "exam", "pulse", "spo2"]),
+        ("توعية حول الأعراض التنفسية والحلق", ["سعال", "كحه", "حلق", "زكام", "زكمه", "رشح", "احتقان", "تنفس", "لوز", "cough", "cold"]),
+        ("توعية حول الحرارة والصداع والإرهاق", ["صداع", "مصدع", "حمي", "سخونه", "سخانه", "حروره", "تعب", "ارهاق", "مالي حيل", "دوخه", "دوار", "دايخ", "headache", "fever", "fatigue"]),
+        ("توعية حول النوم والتوتر ونمط الحياة", ["نوم", "ارق", "توتر", "قلق", "ماء", "سوائل", "تغذيه", "رياضه", "sleep", "stress"]),
+        ("توعية حول الهضم والمعدة", ["معده", "بطن", "مغص", "تمغصني", "غثيان", "لوعه", "هضم", "استفراغ", "stomach", "nausea"]),
+        ("إرشاد طوارئ وسلامة", ["الم صدر", "صدري يوجعني", "ضيق تنفس", "اغماء", "نزيف", "emergency", "chest pain"]),
     ];
 
     private static readonly string[] HistoryReferenceTriggers =
     [
-        "السابق", "السابقة", "المرة الماضية", "أمس", "امس", "تحدثنا", "قلنا", "ملخص",
-        "سجلي", "تاريخي", "المحادثة السابقة", "قبل ذلك", "متابعة", "تذكر", "تتذكر",
-        "previous", "last time", "earlier", "history", "summary", "follow up", "remember"
+        "السابق", "السابقه", "المره الماضيه", "امس", "البارح", "البارحه", "تحدثنا", "حكينا", "قلنا", "ملخص",
+        "سجلي", "تاريخي", "المحادثه السابقه", "قبل ذلك", "متابعه", "تذكر", "تتذكر", "الماضي", "الماضيه",
+        "اخر محادثه", "اخر فحص", "فحصي السابق", "مقارنه", "مقارنه بالفحص", "هل تحسن", "هل ارتفع", "هل نزل",
+        "previous", "last time", "earlier", "history", "summary", "follow up", "remember", "yesterday", "compared"
     ];
+
+    private static readonly string[] GenericRecallOnlyPhrases =
+    [
+        "عن ماذا تحدثنا", "ايش تكلمنا", "ايش قلنا", "ملخص اخر محادثه", "اخر محادثه",
+        "سجلي السابق", "تاريخ محادثاتي", "what did we talk about", "last conversation", "previous summary"
+    ];
+
+    private static readonly HashSet<string> StopWords = new(StringComparer.Ordinal)
+    {
+        "ماذا", "كيف", "متي", "هل", "اين", "لماذا", "ليش", "ايش", "وش", "شو", "علي", "في", "من", "الي",
+        "عن", "مع", "هذا", "هذه", "تلك", "ذلك", "التي", "الذي", "كانت", "كان", "يكون", "تكون", "السابق",
+        "السابقه", "المره", "الماضيه", "امس", "البارح", "تحدثنا", "حكينا", "قلنا", "تذكر", "تتذكر", "ملخص",
+        "the", "and", "for", "with", "that", "this", "what", "when", "where", "from", "about", "last", "previous"
+    };
 
     public UserPreferencesRecord GetPreferences(string username)
     {
@@ -175,15 +190,32 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
 
         if (selected.Count == 0 && ShouldConsultHistory(userMessage))
         {
-            var recent = store.ListConversationSummaries(normalizedUser, null, 12);
-            var lower = userMessage.ToLowerInvariant();
-            var ranked = recent
-                .Select(s => (Summary: s, Score: ScoreRelevance(s, lower)))
+            var recent = store.ListConversationSummaries(normalizedUser, null, 20);
+            var normalizedQuery = AssistantPolicy.NormalizeArabic(userMessage);
+            var queryConcepts = ExtractConceptKeys(normalizedQuery);
+            var queryTokens = ExtractContentTokens(normalizedQuery);
+            var asksExamHistory = queryConcepts.Contains("exam");
+
+            var scored = recent
+                .Select(s => (Summary: s, Score: ScoreRelevance(s, normalizedQuery, queryConcepts, queryTokens, asksExamHistory)))
                 .OrderByDescending(x => x.Score)
                 .ThenByDescending(x => x.Summary.UpdatedAtUtc)
-                .Take(MaxHistoricalSnippets)
-                .Select(x => x.Summary);
-            selected.AddRange(ranked);
+                .ToList();
+
+            // Strict relevance gating (P24 Track B):
+            // Never retrieve irrelevant summaries merely because they are recent!
+            if (queryConcepts.Count > 0 || queryTokens.Count > 0)
+            {
+                selected.AddRange(scored
+                    .Where(x => x.Score >= 3)
+                    .Take(MaxHistoricalSnippets)
+                    .Select(x => x.Summary));
+            }
+            else if (IsGenericRecallQuery(normalizedQuery) && scored.Count > 0)
+            {
+                // Purely generic recall ("عن ماذا تحدثنا المرة الماضية؟"): return at most 1 latest summary.
+                selected.Add(scored[0].Summary);
+            }
         }
 
         if (selected.Count == 0)
@@ -223,33 +255,116 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
     private static bool ShouldConsultHistory(string message)
     {
         if (string.IsNullOrWhiteSpace(message)) return false;
-        var lower = message.ToLowerInvariant();
-        return HistoryReferenceTriggers.Any(t => lower.Contains(t, StringComparison.Ordinal));
+        var norm = AssistantPolicy.NormalizeArabic(message);
+        return HistoryReferenceTriggers.Any(t => norm.Contains(t, StringComparison.Ordinal));
     }
 
-    private static int ScoreRelevance(VoiceConversationSummary summary, string lowerQuery)
+    private static bool IsGenericRecallQuery(string normalizedQuery) =>
+        GenericRecallOnlyPhrases.Any(p => normalizedQuery.Contains(p, StringComparison.Ordinal));
+
+    private static HashSet<string> ExtractConceptKeys(string normalizedText)
     {
-        int score = 1;
+        var keys = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var (key, _, triggers) in SymptomCatalog)
+        {
+            if (triggers.Any(t => normalizedText.Contains(t, StringComparison.Ordinal)))
+                keys.Add($"sym:{key}");
+        }
+        if (normalizedText.Contains("حراره", StringComparison.Ordinal) ||
+            normalizedText.Contains("سخونه", StringComparison.Ordinal) ||
+            normalizedText.Contains("حمي", StringComparison.Ordinal) ||
+            normalizedText.Contains("temperature", StringComparison.Ordinal))
+        {
+            keys.Add("sym:fever");
+        }
+        foreach (var (topicAr, triggers) in TopicCatalog)
+        {
+            if (triggers.Any(t => normalizedText.Contains(t, StringComparison.Ordinal)))
+            {
+                if (topicAr.Contains("قياسات", StringComparison.Ordinal))
+                    keys.Add("exam");
+                else
+                    keys.Add($"topic:{topicAr}");
+            }
+        }
+        return keys;
+    }
+
+    private static HashSet<string> ExtractContentTokens(string normalizedText)
+    {
+        var tokens = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var raw in normalizedText.Split([' ', '،', ',', '.', '؟', '?', '!', ':', ';', '-', '—', '(', ')'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var stem = NormalizeArabicTokenStem(raw);
+            if (stem.Length >= 3 && !StopWords.Contains(stem))
+                tokens.Add(stem);
+        }
+        return tokens;
+    }
+
+    private static string NormalizeArabicTokenStem(string token)
+    {
+        var t = token.Trim();
+        if (t.Length > 4 && (t.StartsWith("وال", StringComparison.Ordinal) || t.StartsWith("بال", StringComparison.Ordinal) || t.StartsWith("فال", StringComparison.Ordinal) || t.StartsWith("لل", StringComparison.Ordinal)))
+            t = t.StartsWith("لل", StringComparison.Ordinal) ? t[2..] : t[3..];
+        else if (t.Length > 3 && t.StartsWith("ال", StringComparison.Ordinal))
+            t = t[2..];
+        else if (t.Length > 4 && t[0] is 'و' or 'ف' or 'ب' or 'ل')
+            t = t[1..];
+
+        if (t.Length > 4 && (t.EndsWith("تي", StringComparison.Ordinal) || t.EndsWith("ها", StringComparison.Ordinal) || t.EndsWith("هم", StringComparison.Ordinal) || t.EndsWith("كم", StringComparison.Ordinal) || t.EndsWith("ات", StringComparison.Ordinal)))
+            t = t[..^2];
+        else if (t.Length > 3 && t[^1] is 'ي' or 'ه' or 'ك')
+            t = t[..^1];
+        return t;
+    }
+
+    private static int ScoreRelevance(
+        VoiceConversationSummary summary,
+        string normalizedQuery,
+        HashSet<string> queryConcepts,
+        HashSet<string> queryTokens,
+        bool asksExamHistory)
+    {
+        int score = 0;
+        var summaryBlob = AssistantPolicy.NormalizeArabic(
+            $"{summary.Title} {summary.Topic} {summary.ConciseSummary} {string.Join(' ', summary.ReportedSymptoms)}");
+        var summaryConcepts = ExtractConceptKeys(summaryBlob);
+        var summaryTokens = ExtractContentTokens(summaryBlob);
+
+        foreach (var concept in queryConcepts)
+        {
+            if (summaryConcepts.Contains(concept))
+                score += concept.StartsWith("sym:", StringComparison.Ordinal) ? 5 : 3;
+        }
+
+        if (asksExamHistory && summary.LinkedExamIds.Count > 0)
+            score += 4;
+
         foreach (var sym in summary.ReportedSymptoms)
         {
-            if (lowerQuery.Contains(sym.ToLowerInvariant(), StringComparison.Ordinal))
+            var symNorm = AssistantPolicy.NormalizeArabic(sym);
+            if (symNorm.Length >= 3 && normalizedQuery.Contains(symNorm, StringComparison.Ordinal))
                 score += 4;
         }
-        var topicWords = summary.Topic.Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        foreach (var w in topicWords)
+
+        int tokenOverlap = 0;
+        foreach (var tok in queryTokens)
         {
-            if (w.Length >= 4 && lowerQuery.Contains(w.ToLowerInvariant(), StringComparison.Ordinal))
-                score += 2;
+            if (summaryTokens.Contains(tok))
+                tokenOverlap++;
         }
+        score += Math.Min(6, tokenOverlap * 2);
+
         return score;
     }
 
     private static string DetectTopic(string combinedUserText, bool hasExam)
     {
-        var lower = combinedUserText.ToLowerInvariant();
+        var norm = AssistantPolicy.NormalizeArabic(combinedUserText);
         foreach (var (topicAr, triggers) in TopicCatalog)
         {
-            if (triggers.Any(t => lower.Contains(t, StringComparison.Ordinal)))
+            if (triggers.Any(t => norm.Contains(t, StringComparison.Ordinal)))
                 return topicAr;
         }
         return hasExam ? "متابعة قياسات الفحص التجريبي" : "محادثة توعوية صحية عامة";
@@ -271,20 +386,25 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ClauseNegationPrefix = new(
-        @"(?:^|\s)(?:و|ف)?(?:ما\s+(?:عندي|فيني|احس|أحس|اشعر|أشعر|في|يوجد|فيش|عنديش|حاسس|معي)|لا\s+(?:عندي|يوجد|اشعر|أشعر|احس|أحس|اعاني|أعاني)|ليس\s+(?:لدي|عندي|هناك)|لست\s+(?:مصدع|دايخ|تعبان|أشعر|اشعر)|مش\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مو\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مفيش|مافيش|ما\s+فيش|بدون|بلا|ولا|no\s+(?:longer\s+)?(?:have\s+)?|don't\s+have|do\s+not\s+have|not\s+feeling|without)(?=\s|$)",
+        @"(?:^|\s)(?:و|ف)?(?:ما\s+(?:عندي|فيني|احس|اشعر|في|يوجد|فيش|عنديش|حاسس|معي|بقاش|عاد|صار)|لا\s+(?:عندي|يوجد|اشعر|احس|اعاني)|ليس\s+(?:لدي|عندي|هناك)|لست\s+(?:مصدع|دايخ|تعبان|اشعر)|مش\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مو\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مفيش|مافيش|مافي|ماعندي|ماعنديش|راحت|راح|اختفي|اختفت|زالت|زال|تحسنت|انتهي|انتهت|بدون|بلا|ولا|no\s+(?:longer\s+)?(?:have\s+)?|don't\s+have|do\s+not\s+have|not\s+feeling|without|gone)(?=\s|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex GeneralQuestionPrefix = new(
-        @"^(?:و|ف)?(?:هل|ايش|إيش|وش|شو|ما\s+(?:هو|هي|أسباب|اسباب|سبب|أعراض|اعراض)|كم\s+|ليش|لماذا|كيف|what\s+(?:is|are|causes)|why\s+does|how\s+(?:many|much|does)|can\s+a?)\s+",
+        @"^(?:و|ف)?(?:هل|ايش|وش|شو|ما\s+(?:هو|هي|اسباب|سبب|اعراض)|كم\s+|ليش|لماذا|كيف|what\s+(?:is|are|causes)|why\s+does|how\s+(?:many|much|does)|can\s+a?)\s+",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex SelfAssertionHint = new(
-        @"(?:^|\s)(?:عندي|لدي|فيني|أشعر|اشعر|أحس|احس|أعاني|اعاني|رأسي|راسي|بطني|معدتي|حلقي|نبضي|مصدع|دايخ|دائخ|تعبان|هلكان|i\s+have|i\s+feel|my\s+head|my\s+stomach)(?=\s|$)",
+        @"(?:^|\s)(?:عندي|لدي|فيني|اشعر|احس|اعاني|راسي|بطني|معدتي|حلقي|نبضي|مصدع|دايخ|دائخ|تعبان|هلكان|مالي\s+حيل|i\s+have|i\s+feel|my\s+head|my\s+stomach)(?=\s|$)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static IReadOnlyList<string> ExtractReportedSymptoms(IReadOnlyList<VoiceConversationTurn> userTurns)
+    /// <summary>
+    /// Extracts user-reported symptoms chronologically across turns while respecting
+    /// Arabic/Yemeni negations and allowing later user corrections to remove previously
+    /// reported symptoms (outdated info never overrides newer user corrections).
+    /// </summary>
+    internal static IReadOnlyList<string> ExtractReportedSymptoms(IReadOnlyList<VoiceConversationTurn> userTurns)
     {
-        var found = new List<string>();
+        var active = new List<string>();
         foreach (var turn in userTurns)
         {
             var raw = turn.Content ?? "";
@@ -294,34 +414,38 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
             {
                 var trimmedClause = rawClause.Trim();
                 if (string.IsNullOrEmpty(trimmedClause)) continue;
-                var lower = trimmedClause.ToLowerInvariant();
-                // Do not treat general educational questions ("هل الصداع خطير؟", "ما أسباب الدوخة؟",
-                // "كم ساعة نوم يحتاج الإنسان؟") as user-reported personal symptoms unless self-asserted.
+                var normClause = AssistantPolicy.NormalizeArabic(trimmedClause);
+                if (string.IsNullOrEmpty(normClause)) continue;
+
+                // Do not treat general educational questions as user-reported personal symptoms unless self-asserted.
                 var looksLikeGeneralQuestion =
-                    (GeneralQuestionPrefix.IsMatch(lower) || (endsWithQuestion && rawClause.Length == raw.TrimEnd('؟', '?', ' ').Length))
-                    && !SelfAssertionHint.IsMatch(lower);
+                    (GeneralQuestionPrefix.IsMatch(normClause) || (endsWithQuestion && rawClause.Length == raw.TrimEnd('؟', '?', ' ').Length))
+                    && !SelfAssertionHint.IsMatch(normClause);
                 if (looksLikeGeneralQuestion) continue;
 
                 foreach (var (_, labelAr, triggers) in SymptomCatalog)
                 {
                     foreach (var trigger in triggers)
                     {
-                        var idx = lower.IndexOf(trigger, StringComparison.Ordinal);
+                        var idx = normClause.IndexOf(trigger, StringComparison.Ordinal);
                         if (idx < 0) continue;
-                        var before = lower[..idx].Trim();
-                        if (!string.IsNullOrEmpty(before) && ClauseNegationPrefix.IsMatch(before))
-                            continue;
-                        if (!found.Contains(labelAr))
-                            found.Add(labelAr);
+                        var before = normClause[..idx].Trim();
+                        var isNegated = !string.IsNullOrEmpty(before) && ClauseNegationPrefix.IsMatch(before);
+                        if (isNegated)
+                        {
+                            // Newer user correction/negation overrides any earlier turn!
+                            active.Remove(labelAr);
+                        }
+                        else if (!active.Contains(labelAr) && active.Count < MaxSymptoms)
+                        {
+                            active.Add(labelAr);
+                        }
                         break;
                     }
-                    if (found.Count >= MaxSymptoms) break;
                 }
-                if (found.Count >= MaxSymptoms) break;
             }
-            if (found.Count >= MaxSymptoms) break;
         }
-        return found;
+        return active;
     }
 
     private static string BuildGuidanceSummary(IReadOnlyList<VoiceConversationTurn> assistantTurns)

@@ -142,6 +142,7 @@ jobs:
           python3 scripts/p18_speech_quality_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
           python3 scripts/p20_validation_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
           /tmp/medicare-test-venv/bin/python scripts/p23_health_records_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          /tmp/medicare-test-venv/bin/python scripts/p24_companion_acceptance_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
       - name: Verify dotnet publish and standalone ASP.NET Core hosting of wwwroot
         shell: bash
         run: |

@@ -18,21 +18,21 @@ import { normalizeArabic } from './voiceCommands.js';
 const AR_PREFIX = '(?:و|ف|ب|ال|وال|بال|وب|لل)?';
 
 const SYMPTOM_MATCHERS = [
-  { label: 'الصداع', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:صداع|مصدع|راسي\\s+(?:يوجعني|يؤلمني|يعورني|ثقيل)|الم\\s+في\\s+الراس|headache)(?=\\s|$)`) },
+  { label: 'الصداع', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:صداع|مصدع|راسي\\s+(?:يوجعني|يؤلمني|يعورني|ثقيل)|الم\\s+في\\s+الراس|وجع\\s+في\\s+الراس|headache)(?=\\s|$)`) },
   { label: 'الشعور بالسخونة', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:سخونه|سخانه|حمي|حروره|حراره\\s+مرتفعه|برده|قشعريره|fever|chills)(?=\\s|$)`) },
-  { label: 'الدوخة', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:دوخه|دوار|دايخ|دائخ|مدوخ|dizzy|dizziness)(?=\\s|$)`) },
-  { label: 'السعال', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:سعال|كحه|بلغم|cough)(?=\\s|$)`) },
-  { label: 'ألم الحلق', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:الم\\s+في\\s+الحلق|حلق(?:ي)?\\s+(?:يحرقني|يوجعني|يؤلمني|ملتهب)|احتقان\\s+الحلق|لوز|sore\\s+throat)(?=\\s|$)`) },
-  { label: 'الإرهاق والتعب', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:تعب|تعبان|ارهاق|خمول|هزل|هلكان|فيني\\s+تعب|fatigue|tired)(?=\\s|$)`) },
-  { label: 'ألم البطن أو المعدة', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:بطني\\s+(?:تمغصني|توجعني|تؤلمني)|معدتي\\s+(?:توجعني|تؤلمني)|مغص|تمغصني|غثيان|استفراغ|nausea|stomach\\s+pain)(?=\\s|$)`) },
-  { label: 'الخفقان', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:خفقان|نبضي\\s+سريع|دقات\\s+قلبي\\s+سريعه|palpitation)(?=\\s|$)`) },
+  { label: 'الدوخة', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:دوخه|دوار|دايخ|دائخ|مدوخ|راسي\\s+يدور|dizzy|dizziness)(?=\\s|$)`) },
+  { label: 'السعال', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:سعال|كحه|بلغم|اكح|cough)(?=\\s|$)`) },
+  { label: 'ألم الحلق', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:الم\\s+في\\s+الحلق|حلق(?:ي)?\\s+(?:يحرقني|يوجعني|يؤلمني|يعورني|ملتهب)|احتقان\\s+الحلق|لوز|sore\\s+throat)(?=\\s|$)`) },
+  { label: 'الإرهاق والتعب', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:تعب|تعبان|ارهاق|خمول|هزل|هلكان|فيني\\s+تعب|مالي\\s+حيل|ما\\s+لي\\s+حيل|جسمي\\s+مكسر|fatigue|tired)(?=\\s|$)`) },
+  { label: 'ألم البطن أو المعدة', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:بطني\\s+(?:تمغصني|توجعني|يوجعني|تؤلمني|يعورني)|معدتي\\s+(?:توجعني|تؤلمني)|مغص|تمغصني|غثيان|لوعه|استفراغ|nausea|stomach\\s+pain)(?=\\s|$)`) },
+  { label: 'الخفقان', re: new RegExp(`(?:^|\\s)${AR_PREFIX}(?:خفقان|نبضي\\s+سريع|دقات\\s+قلبي\\s+سريعه|قلبي\\s+يدق\\s+بسرعه|palpitation)(?=\\s|$)`) },
 ];
 
-// Clause-level negation markers (MSA + Yemeni/Gulf/Levantine/Egyptian + English).
+// Clause-level negation & resolution markers (MSA + Yemeni/Gulf/Levantine/Egyptian + English).
 // Coordinated negations like "ما عندي صداع ولا دوخة" apply across the entire negated clause
 // until a contrastive conjunction ("لكن" / "بس" / "إلا") or sentence break starts a new clause.
 const CLAUSE_NEGATION_PREFIX =
-  /(?:^|\s)(?:و|ف)?(?:ما\s+(?:عندي|فيني|احس|اشعر|في|يوجد|فيش|عنديش|حاسس|معي)|لا\s+(?:عندي|يوجد|اشعر|احس|اعاني|اصاب)|ليس\s+(?:لدي|عندي|هناك)|لست\s+(?:مصدع|دايخ|تعبان|اشعر)|مش\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مو\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مفيش|مافيش|ما\s+فيش|بدون|بلا|ولا\s+(?:عندي|فيني|احس|اشعر)?|no\s+(?:longer\s+)?(?:have\s+)?|don\s*t\s+have|do\s+not\s+have|not\s+feeling|without)(?=\s|$)/;
+  /(?:^|\s)(?:و|ف)?(?:ما\s+(?:عندي|فيني|احس|اشعر|في|يوجد|فيش|عنديش|حاسس|معي|بقاش|عاد|صار)|لا\s+(?:عندي|يوجد|اشعر|احس|اعاني|اصاب)|ليس\s+(?:لدي|عندي|هناك)|لست\s+(?:مصدع|دايخ|تعبان|اشعر)|مش\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مو\s+(?:عندي|حاسس|مصدع|دايخ|تعبان)|مفيش|مافيش|ما\s+فيش|ماعنديش|راحت|راح|اختفي|اختفت|زالت|زال|تحسنت|انتهي|انتهت|بدون|بلا|ولا\s+(?:عندي|فيني|احس|اشعر)?|no\s+(?:longer\s+)?(?:have\s+)?|don\s*t\s+have|do\s+not\s+have|not\s+feeling|without|gone)(?=\s|$)/;
 
 const PURE_QUESTION_CLAUSE =
   /^(?:و|ف)?(?:هل|ايش|وش|شو|ما\s+(?:هو|هي|اسباب|سبب)|ليش|لماذا|كيف|what\s+(?:is|are|causes)|why\s+does|can\s+a?)\s+/;
@@ -76,7 +76,12 @@ export function extractRecentSymptomsAr(history = []) {
       for (const item of SYMPTOM_MATCHERS) {
         const m = item.re.exec(norm);
         if (!m) continue;
-        if (isTokenNegatedInClause(norm, m.index)) continue;
+        if (isTokenNegatedInClause(norm, m.index)) {
+          // Newer user correction/negation overrides any earlier turn.
+          const existingIdx = found.indexOf(item.label);
+          if (existingIdx >= 0) found.splice(existingIdx, 1);
+          continue;
+        }
         if (!found.includes(item.label)) {
           found.push(item.label);
         }

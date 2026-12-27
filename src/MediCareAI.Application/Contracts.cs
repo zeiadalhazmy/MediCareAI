@@ -93,7 +93,8 @@ public sealed record AiPromptContext(
     string Channel = "text",
     ExamResultSnapshot? Snapshot = null,
     IReadOnlyList<HistoricalSummarySnippet>? HistoricalContext = null,
-    OptionalHealthProfileAiContext? OptionalHealthProfile = null);
+    OptionalHealthProfileAiContext? OptionalHealthProfile = null,
+    ExamComparison? PreviousComparison = null);
 
 public sealed record AiProviderResult(
     string Reply,
