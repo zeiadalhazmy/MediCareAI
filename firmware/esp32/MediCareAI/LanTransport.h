@@ -37,7 +37,11 @@ struct Sample {
   float weightKg;
   bool hasWeight;
   bool weightStable;
+  uint32_t weightCycleId;
+  uint32_t weightEmitSeq;
   BleScale::ProtocolKind scaleProtocol;
+  bool hasVerifiedBodyComp;
+  BleScale::ProtocolKind bodyCompProtocol;
   BleScale::BodyCompositionReading bodyComp;
 };
 
@@ -266,6 +270,7 @@ inline bool heartbeat(HeartbeatResult& out) {
   hbReq["scaleProtocol"] = BleScale::protocolName(scaleSnap.protocol);
   hbReq["scaleSupportsWeight"] = scaleSnap.supportsWeight;
   hbReq["scaleSupportsBodyComp"] = scaleSnap.supportsBodyComp;
+  hbReq["scaleSelectionRequired"] = scaleSnap.selectionRequired;
   String hbBody;
   serializeJson(hbReq, hbBody);
   const int status = http.POST(hbBody);
@@ -418,11 +423,19 @@ inline String makePayload(const Sample& s, const String& session, const String& 
     doc["weightKg"] = roundf(s.weightKg * 100.0f) / 100.0f;
     doc["weightStable"] = s.weightStable;
     doc["weightSource"] = BleScale::protocolName(s.scaleProtocol);
+    if (s.weightStable && s.weightCycleId > 0) {
+      doc["measurementCycleId"] = String("gen-") + String(s.generation) + "-c" + String(s.weightCycleId);
+    }
   }
-  // Optional verified body composition fields ONLY when decoded from a verified standard protocol (e.g. 0x181B).
-  if (s.bodyComp.hasAny()) {
+  // Optional verified body composition fields ONLY when atomically bound to a confirmed stable
+  // measurement from a verified standard body-composition protocol (e.g. 0x181B).
+  if (s.hasWeight && s.weightStable && s.hasVerifiedBodyComp &&
+      BleScale::isVerifiedBodyCompProtocol(s.bodyCompProtocol) && s.bodyComp.hasAny()) {
     JsonObject bc = doc["bodyComposition"].to<JsonObject>();
-    bc["source"] = BleScale::protocolName(s.scaleProtocol);
+    bc["source"] = BleScale::protocolName(s.bodyCompProtocol);
+    if (s.weightCycleId > 0) {
+      bc["measurementCycleId"] = String("gen-") + String(s.generation) + "-c" + String(s.weightCycleId);
+    }
     if (s.bodyComp.hasBodyFatPercent) bc["bodyFatPercent"] = roundf(s.bodyComp.bodyFatPercent * 10.0f) / 10.0f;
     if (s.bodyComp.hasMusclePercent) bc["musclePercent"] = roundf(s.bodyComp.musclePercent * 10.0f) / 10.0f;
     if (s.bodyComp.hasMuscleMassKg) bc["muscleMassKg"] = roundf(s.bodyComp.muscleMassKg * 100.0f) / 100.0f;
@@ -542,11 +555,11 @@ inline void worker(void*) {
           session = current;
           activeScope = hb.activeExamScope;
           ++sampleGeneration; // require acquisition window reset for the new exam
-          BleScaleAdapter::setExamContext(sampleGeneration.load(), activeScope == "weight");
+          BleScaleAdapter::setExamContext(sampleGeneration.load(), session.length() > 0, activeScope == "weight");
           publishAttempted = false;
         } else {
           activeScope = hb.activeExamScope;
-          BleScaleAdapter::setExamContext(sampleGeneration.load(), activeScope == "weight");
+          BleScaleAdapter::setExamContext(sampleGeneration.load(), session.length() > 0, activeScope == "weight");
         }
         examActiveState.store(session.length() > 0);
         Serial.printf("LAN heartbeat OK; exam=%s scope=%s scale=%s freeHeap=%u\n",

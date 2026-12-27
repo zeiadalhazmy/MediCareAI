@@ -180,3 +180,23 @@ All G1 evidence below was captured physically from the owner's Bluetooth scale u
 ### B. Verified Rollback Path
 - **Backend / UI:** No destructive schema changes exist (`height_cm` and `scale_*` columns are nullable additive). Restore prior SQLite snapshot via `scripts/backup_restore_sqlite.py` if needed, or check out `6c472a5a0dafc22d0d63a58e1d420e5420a9d171`.
 - **Primary ESP32 Firmware:** Check out `6c472a5a0dafc22d0d63a58e1d420e5420a9d171` (or revert `MediCareAI.ino` / `LanTransport.h`), select **Partition Scheme: `Default 4MB with spiffs`**, and re-upload `MediCareAI.ino` with existing `DeviceSecrets.h` untouched (`954,777 B / 72%`).
+
+---
+
+## 7. P27-B01-R01 — Independent BLE Scale Audit Closure
+
+Resumed from Checkpoint `f446752b53f7efd299fbee3e3805078f3073e08e`. The independent code audit identified and closed four concrete production defects while preserving the kg-only policy, existing sensors, local speech engine, SQLite backward compatibility, and ESP32 Core `2.0.17` support:
+
+| Audit Defect | Root Cause Confirmed Before Fix | Fix Implemented | Regression Coverage |
+|---|---|---|---|
+| **1. Stale / Reconnect Replay & Duplicate Emissions** | `MeasurementTracker` accepted immediate cached `0xAA` replays after exam start or reconnect without verifying fresh cycle activity; `MediCareAI.ino` re-submitted the same stable reading 6 times across `ScaleFreshMs = 6000 ms` with new MQTT measurement IDs. | `BleScale::decodeIfVendorWeightFrame` flags valid-checksum `0.00 kg` frames as `isZeroUnload=true` (`valid=false`); `MeasurementTracker` gates stable acceptance by active exam generation, `connectionEpoch`, fresh unload/live-ramp activity, and `StaleReplayGuardMs = 2000 ms`; `MediCareAI.ino` tracks `(lastSubmittedStableGen, lastSubmittedStableEmitSeq)` so each stable cycle submits at most once per exam. | `testR01FreshCycleReconnectReplayAndDedup` (C++11), `wwwroot.test.mjs` (`acquisitionFloorTsMs` rejection). |
+| **2. Cross-Cycle Weight & Body Composition Mixing** | Firmware `state_.bodyComp` and backend `acceptedBodyComp` were not cleared when a newer weight cycle arrived without body composition; unstable readings or unverified sources could attach body composition. | Bound weight and optional verified body composition atomically to `(generation, connectionEpoch, stableCycleId, capturedAtMs, source)` in `BleScaleProtocol.h` / `LanTransport.h` and `ValidationRules.cs` (`ReadingId`, `CapturedAtUtc`, `MeasurementCycleId`); explicitly clear `bodyComp` on every new weight cycle; accept body composition ONLY from verified `ble_scale_sig_181b` on confirmed stable readings with matching cycle ID. | `testR01NoCrossCycleBodyCompositionLeakage` (C++11), `tests/MediCareAI.Tests` (8a–8e), `wwwroot.test.mjs`. |
+| **3. NVS Binding Overwrite & Multi-Scale Selection** | `gapCallback` connected to non-bound nearby scales and overwrote `gBound` in NVS; when unbound, it stopped scanning on the very first candidate instead of detecting multiple compatible scales. | Added `BleScale::BindingSelector`: when bound in NVS, strictly connects ONLY to the bound MAC and refuses NVS overwrite unless user runs `scale forget` or explicit `scale select <index\|MAC>`; when unbound, finishes full scan window (`4 s`), auto-binds ONLY when exactly 1 compatible scale is found, and sets `selectionRequired=true` without auto-connecting when `>= 2` scales are present. | `testR01NvsBindingPreservationAndMultiScaleSelection` (C++11). |
+| **4. BLE/LAN Concurrency & GATT Discovery/CCCD Timeouts** | Shared BLE globals lacked `gMux` synchronization between Bluedroid callbacks and `medicare-lan`; `gConnecting` cleared on `OPEN_EVT` before service discovery or CCCD `0x2902` writes completed, leaving stalled discoveries unguarded. | Synchronized all shared state under `gMux` (never held across ESP-IDF/NVS I/O); validated `conn_id == gConnId` across all GATTC events; added `BleScale::ConnectionWatchdog` with bounded timeouts for `Scanning (7s)`, `StoppingScan (3s)`, `OpeningGatt (8s)`, `DiscoveringServices (6s)`, `SubscribingCccd (4s)`, exponential backoff (`4s -> 8s -> 16s`), and `Ready` transition strictly after `ESP_GATTC_WRITE_DESCR_EVT == ESP_GATT_OK`. | `testR01GattWatchdogTimeoutsAndBackoff` (C++11). |
+
+### Measured ESP32 Core 2.0.17 Footprint After P27-B01-R01
+- **Partition Scheme:** `Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)` (`1,966,080 B` max app)
+- **Program Flash Used:** `1,710,301 bytes` (**86%**, `+7,720 B` vs. P27-B01)
+- **Static Dynamic Memory (RAM):** `61,332 bytes` (**18%**, `266,348 B` free before runtime heap)
+- **Primary ESP32 Flashing Status:** **NOT FLASHED** (pending explicit owner approval).
+

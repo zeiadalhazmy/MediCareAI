@@ -5,26 +5,34 @@
 #include <math.h>
 #include <ctype.h>
 
-// Reusable, zero-allocation C++11 BLE scale protocol decoder, candidate filter,
-// stability/freshness validator, and per-exam deduplication tracker.
+// Reusable, zero-allocation C++11 BLE scale protocol decoder, candidate/binding
+// state machine, GATT connection watchdog, and atomic cycle-safe measurement tracker.
 //
 // Supported verified protocols:
 //  1. Bluetooth SIG Weight Scale Service (0x181D / characteristic 0x2A9D).
 //  2. Bluetooth SIG Body Composition Service (0x181B / characteristic 0x2A9C) —
-//     fields decoded ONLY when explicitly flagged and present in payload.
+//     fields decoded ONLY when explicitly flagged, single-packet, and verified.
 //  3. Verified IF vendor scale protocol (service 0xFFF0 / notification 0xFFF1):
 //     14-byte weight frame:
 //       byte[0]    = 0x10
 //       byte[4]    = 0x0E
 //       byte[5]    = 0x03
-//       byte[6]    = 0x80 (weight message; 0x82 fragmented messages are rejected)
-//       byte[7..8] = uint16 BE kilograms * 100
-//       byte[9..10]= uint16 BE pounds * 10
+//       byte[6]    = 0x80 (weight message; 0x82 fragmented/31-byte messages rejected)
+//       byte[7..8] = uint16 BE kilograms * 100 (authoritative kg value)
+//       byte[9..10]= uint16 BE pounds * 10 (internal cross-check validation ONLY)
+//       byte[11]   = scale display-unit indicator (0x11/0x12; NEVER alters weightKg)
 //       byte[12]   = 0xA0 (live) or 0xAA (stable)
 //       byte[13]   = sum(bytes[4..12]) mod 256
 //
-// Never hardcodes a specific MAC address or device name, and never fabricates
-// unsupported body composition measurements from unverified vendor frames.
+// Mandatory invariants (P27-B01 + P27-B01-R01):
+//  - Kilograms (kg) ONLY across Yaraani; pounds are never exported.
+//  - Never hardcode a MAC address or device name.
+//  - Preserve existing NVS scale binding; never silently overwrite it.
+//  - Auto-bind when exactly 1 compatible scale is discovered; require one-time
+//    selection when multiple compatible scales are discovered.
+//  - Reject stale, pre-exam, post-reconnect cached replay, and zero-weight frames.
+//  - Bind weight and verified body composition atomically to a single cycle,
+//    connection epoch, timestamp, and source; never leak old body composition.
 
 namespace BleScale {
 
@@ -41,6 +49,9 @@ constexpr float MaxPlausibleWeightKg = 300.0f;
 constexpr float LbToKgFactor = 0.45359237f;
 constexpr float MaxKgLbDiscrepancyKg = 0.6f;
 
+constexpr uint32_t StaleReplayGuardMs = 2000;
+constexpr uint32_t PairedBodyCompWindowMs = 4000;
+
 enum class ProtocolKind : uint8_t {
   Unknown = 0,
   StandardWeight181D = 1,
@@ -55,6 +66,10 @@ inline const char* protocolName(ProtocolKind kind) {
     case ProtocolKind::VerifiedIfFff0: return "ble_scale_if_fff0";
     default: return "unknown";
   }
+}
+
+inline bool isVerifiedBodyCompProtocol(ProtocolKind kind) {
+  return kind == ProtocolKind::StandardBodyComp181B;
 }
 
 struct BodyCompositionReading {
@@ -88,11 +103,12 @@ struct BodyCompositionReading {
 
 struct DecodedFrame {
   bool valid = false;
+  bool isZeroUnload = false;  // Valid-checksum 0.00 kg IF frame: proves scale unloaded, NEVER a valid weight
   ProtocolKind protocol = ProtocolKind::Unknown;
   bool hasWeight = false;
   float weightKg = NAN;
   bool isStable = false;
-  uint8_t rawDisplayUnitByte = 0;  // diagnostic only (e.g. IF byte 11: 0x11 vs 0x12); NEVER alters weightKg
+  uint8_t rawDisplayUnitByte = 0;  // diagnostic only (IF byte 11: 0x11 vs 0x12); NEVER alters weightKg
   bool hasScaleBmi = false;
   float scaleBmi = NAN;
   bool hasScaleHeightCm = false;
@@ -108,6 +124,10 @@ inline uint16_t readU16BE(const uint8_t* p) {
   return (static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]);
 }
 
+inline bool elapsedMs(uint32_t nowMs, uint32_t sinceMs, uint32_t intervalMs) {
+  return static_cast<uint32_t>(nowMs - sinceMs) >= intervalMs;
+}
+
 inline bool plausibleWeight(float kg) {
   return isfinite(kg) && kg >= MinPlausibleWeightKg && kg <= MaxPlausibleWeightKg;
 }
@@ -121,8 +141,10 @@ inline uint8_t computeIfChecksum(const uint8_t* data) {
 }
 
 // Decodes the physically verified 14-byte IF (0xFFF0 / 0xFFF1) weight frame.
-// Strictly rejects fragmented 0x82 frames, short/long frames, bad checksums,
-// unknown stability bytes, and implausible or contradictory weights.
+// Strictly rejects fragmented/31-byte 0x82 frames, bad checksums, unknown stability
+// bytes, and implausible/contradictory weights. Valid-checksum 0.00 kg frames are
+// marked isZeroUnload=true with valid=false so they never become examination weights
+// while reliably signaling scale unload for fresh-cycle tracking.
 inline DecodedFrame decodeIfVendorWeightFrame(const uint8_t* data, size_t len) {
   DecodedFrame out{};
   if (data == nullptr || len != 14) return out;
@@ -138,10 +160,20 @@ inline DecodedFrame decodeIfVendorWeightFrame(const uint8_t* data, size_t len) {
     return out;
   }
 
-  // Kilograms are decoded directly from bytes 7..8 / 100 regardless of display unit byte 11 (0x11 vs 0x12).
+  const uint16_t rawKgCenti = readU16BE(data + 7);
+  const uint16_t rawLbTenth = readU16BE(data + 9);
+  if (rawKgCenti == 0) {
+    // Valid checksum 0.00 kg frame: rejected as measurement (valid=false), flagged as unload.
+    out.isZeroUnload = true;
+    out.protocol = ProtocolKind::VerifiedIfFff0;
+    out.rawDisplayUnitByte = data[11];
+    return out;
+  }
+
+  // Kilograms decoded directly from bytes 7..8 / 100 regardless of display unit byte 11 (0x11 vs 0x12).
   // Pounds (bytes 9..10 / 10) are used ONLY for internal protocol validation and never exported.
-  const float kg = static_cast<float>(readU16BE(data + 7)) / 100.0f;
-  const float lbValidation = static_cast<float>(readU16BE(data + 9)) / 10.0f;
+  const float kg = static_cast<float>(rawKgCenti) / 100.0f;
+  const float lbValidation = static_cast<float>(rawLbTenth) / 10.0f;
   if (!plausibleWeight(kg)) {
     return out;
   }
@@ -162,7 +194,6 @@ inline DecodedFrame decodeIfVendorWeightFrame(const uint8_t* data, size_t len) {
 }
 
 // Decodes standard Bluetooth SIG Weight Measurement (0x2A9D) payload.
-// Per GATT spec, 0x2A9D notifications/indications represent stabilized scale outputs.
 inline DecodedFrame decodeStandardWeight2A9D(const uint8_t* data, size_t len) {
   DecodedFrame out{};
   if (data == nullptr || len < 3) return out;
@@ -182,14 +213,9 @@ inline DecodedFrame decodeStandardWeight2A9D(const uint8_t* data, size_t len) {
   const uint16_t rawWeight = readU16LE(data + 1);
   if (rawWeight == 0xFFFFu || rawWeight == 0) return out;
 
-  float kg = 0.0f;
-  float lb = 0.0f;
-  if (imperial) {
-    lb = static_cast<float>(rawWeight) * 0.01f;
-    kg = lb * LbToKgFactor;
-  } else {
-    kg = static_cast<float>(rawWeight) * 0.005f;
-  }
+  const float kg = imperial
+      ? (static_cast<float>(rawWeight) * 0.01f * LbToKgFactor)
+      : (static_cast<float>(rawWeight) * 0.005f);
   if (!plausibleWeight(kg)) return out;
 
   size_t offset = 3;
@@ -208,7 +234,7 @@ inline DecodedFrame decodeStandardWeight2A9D(const uint8_t* data, size_t len) {
     if (rawHeight != 0xFFFFu && rawHeight > 0) {
       const float heightCm = imperial
           ? (static_cast<float>(rawHeight) * 0.1f * 2.54f)
-          : (static_cast<float>(rawHeight) * 0.1f); // 0.001 m = 0.1 cm
+          : (static_cast<float>(rawHeight) * 0.1f);
       if (heightCm >= 50.0f && heightCm <= 250.0f) {
         out.hasScaleHeightCm = true;
         out.scaleHeightCm = heightCm;
@@ -225,7 +251,6 @@ inline DecodedFrame decodeStandardWeight2A9D(const uint8_t* data, size_t len) {
 }
 
 // Decodes standard Bluetooth SIG Body Composition Measurement (0x2A9C) payload.
-// Strictly decodes ONLY explicitly flagged, bounds-checked fields; never fabricates values.
 inline DecodedFrame decodeStandardBodyComp2A9C(const uint8_t* data, size_t len) {
   DecodedFrame out{};
   if (data == nullptr || len < 4) return out;
@@ -245,7 +270,6 @@ inline DecodedFrame decodeStandardBodyComp2A9C(const uint8_t* data, size_t len) 
   const bool hasHeight = (flags & 0x0800u) != 0;
   const bool isMultiPacket = (flags & 0x1000u) != 0;
 
-  // Multi-packet fragmented 0x2A9C requires reassembly; reject partial unverified fragments.
   if (isMultiPacket) return out;
 
   size_t offset = 4;
@@ -376,8 +400,8 @@ inline DecodedFrame decodeStandardBodyComp2A9C(const uint8_t* data, size_t len) 
   return out;
 }
 
-// Generic scale candidate evaluator for BLE advertisements (AD payload).
-// Never hardcodes a specific MAC address or single vendor name.
+// ---------------- Generic Advertisement Parsing ----------------
+
 struct AdvertisementInfo {
   bool hasWeightService181D = false;
   bool hasBodyCompService181B = false;
@@ -413,7 +437,6 @@ inline AdvertisementInfo parseAdvertisement(const uint8_t* advData, size_t advLe
     const uint8_t* val = advData + pos + 2;
     const size_t valLen = fieldLen - 1;
 
-    // 16-bit Service UUID lists (0x02 incomplete, 0x03 complete)
     if ((adType == 0x02 || adType == 0x03) && valLen >= 2) {
       for (size_t i = 0; i + 1 < valLen; i += 2) {
         const uint16_t u16 = readU16LE(val + i);
@@ -421,16 +444,12 @@ inline AdvertisementInfo parseAdvertisement(const uint8_t* advData, size_t advLe
         else if (u16 == UuidBodyCompService) info.hasBodyCompService181B = true;
         else if (u16 == UuidIfVendorService) info.hasIfServiceFFF0 = true;
       }
-    }
-    // 16-bit Service Data (0x16)
-    else if (adType == 0x16 && valLen >= 2) {
+    } else if (adType == 0x16 && valLen >= 2) {
       const uint16_t u16 = readU16LE(val);
       if (u16 == UuidWeightScaleService) info.hasWeightService181D = true;
       else if (u16 == UuidBodyCompService) info.hasBodyCompService181B = true;
       else if (u16 == UuidIfVendorService) info.hasIfServiceFFF0 = true;
-    }
-    // Local Name (0x08 shortened, 0x09 complete)
-    else if ((adType == 0x08 || adType == 0x09) && valLen > 0) {
+    } else if ((adType == 0x08 || adType == 0x09) && valLen > 0) {
       const size_t copyLen = valLen < (sizeof(info.name) - 1) ? valLen : (sizeof(info.name) - 1);
       memcpy(info.name, val, copyLen);
       info.name[copyLen] = '\0';
@@ -445,7 +464,6 @@ inline bool isCandidateScaleAdvertisement(const AdvertisementInfo& info, int rss
   if (info.hasWeightService181D || info.hasBodyCompService181B || info.hasIfServiceFFF0) {
     return true;
   }
-  // Safe fallback for scales that advertise only a generic scale name until GATT connect.
   static const char* const kScaleNameHints[] = {
       "scale", "weight", "mibfs", "mibcs", "qn-", "if_", "yunmai", "renpho", "beurer", "fitdays"
   };
@@ -455,90 +473,543 @@ inline bool isCandidateScaleAdvertisement(const AdvertisementInfo& info, int rss
   return false;
 }
 
-// Per-exam stability, freshness, and repeated-notification deduplication tracker.
-// Guarantees that:
-//  - Unstable live frames (0xA0) are tracked for live feedback but never marked stable.
-//  - Repeated identical stable notifications within the same exam generation do not
-//    re-trigger duplicate stable publications.
-//  - Stale readings older than maxFreshAgeMs are never published.
-//  - Changing exam generation clears prior session readings immediately.
+// ---------------- Binding & Multi-Scale Selection Policy ----------------
+
+struct PeerAddress {
+  bool valid = false;
+  uint8_t mac[6] = {};
+  uint8_t addrType = 0;
+};
+
+struct CandidatePeer {
+  uint8_t mac[6] = {};
+  uint8_t addrType = 0;
+  int rssi = -127;
+  char name[33] = {};
+};
+
+enum class ScanDecision : uint8_t {
+  None = 0,
+  ConnectBound = 1,
+  AutoConnectSingle = 2,
+  SelectionRequired = 3,
+  ConnectSelected = 4
+};
+
+inline bool macEqual6(const uint8_t a[6], const uint8_t b[6]) {
+  return memcmp(a, b, 6) == 0;
+}
+
+inline bool parseMacString(const char* text, uint8_t outMac[6]) {
+  if (!text || strlen(text) != 17) return false;
+  for (int i = 0; i < 6; ++i) {
+    if (i > 0 && text[i * 3 - 1] != ':') return false;
+    auto hexVal = [](char c) -> int {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+      if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+      return -1;
+    };
+    const int hi = hexVal(text[i * 3]);
+    const int lo = hexVal(text[i * 3 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    outMac[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+// Enforces strict NVS binding preservation and safe multi-scale disambiguation:
+//  - When a scale is already bound in NVS, ONLY that bound MAC is eligible; other nearby
+//    scales are ignored and NEVER overwrite NVS without explicit forgetBound() or user selection.
+//  - When unbound, a full scan window collects all unique compatible candidates:
+//      * 1 candidate  -> AutoConnectSingle (auto-binds after verifying GATT characteristic).
+//      * 2+ candidates -> SelectionRequired (no auto-connect; waits for one-time user selection).
+class BindingSelector {
+ public:
+  static constexpr size_t MaxCandidates = 8;
+  static constexpr size_t MaxNegCache = 12;
+
+  void loadBound(const uint8_t mac[6], uint8_t addrType) {
+    bound_.valid = true;
+    memcpy(bound_.mac, mac, 6);
+    bound_.addrType = addrType;
+    selectionRequired_ = false;
+  }
+
+  void forgetBound() {
+    bound_ = PeerAddress{};
+    explicitTarget_ = PeerAddress{};
+    selectionRequired_ = false;
+    candidateCount_ = 0;
+    negCount_ = 0;
+    negCursor_ = 0;
+  }
+
+  void beginScan() {
+    boundSeenInScan_ = false;
+    explicitSeenInScan_ = false;
+    if (!selectionRequired_) {
+      candidateCount_ = 0;
+    }
+  }
+
+  bool isInNegativeCache(const uint8_t mac[6]) const {
+    for (size_t i = 0; i < negCount_; ++i) {
+      if (macEqual6(negCache_[i], mac)) return true;
+    }
+    return false;
+  }
+
+  void addNegativeCache(const uint8_t mac[6]) {
+    if (isInNegativeCache(mac)) return;
+    memcpy(negCache_[negCursor_], mac, 6);
+    negCursor_ = (negCursor_ + 1) % MaxNegCache;
+    if (negCount_ < MaxNegCache) negCount_++;
+  }
+
+  // Returns true ONLY when scanning can stop immediately (bound or explicitly selected peer seen).
+  // When unbound, returns false so the full scan window completes and detects multiple scales!
+  bool onAdvertisement(const uint8_t mac[6], uint8_t addrType, int rssi, const AdvertisementInfo& info) {
+    if (explicitTarget_.valid) {
+      if (macEqual6(explicitTarget_.mac, mac)) {
+        explicitTarget_.addrType = addrType;
+        explicitSeenInScan_ = true;
+        return true;
+      }
+      return false;
+    }
+
+    if (bound_.valid) {
+      if (macEqual6(bound_.mac, mac)) {
+        bound_.addrType = addrType;
+        boundSeenInScan_ = true;
+        return true;
+      }
+      // Strictly ignore every other scale while a bound scale exists in NVS!
+      return false;
+    }
+
+    if (isInNegativeCache(mac)) return false;
+    if (!isCandidateScaleAdvertisement(info, rssi)) return false;
+
+    for (size_t i = 0; i < candidateCount_; ++i) {
+      if (macEqual6(candidates_[i].mac, mac)) {
+        candidates_[i].rssi = rssi;
+        candidates_[i].addrType = addrType;
+        if (info.name[0] != '\0') {
+          strncpy(candidates_[i].name, info.name, sizeof(candidates_[i].name) - 1);
+          candidates_[i].name[sizeof(candidates_[i].name) - 1] = '\0';
+        }
+        return false;
+      }
+    }
+
+    if (candidateCount_ < MaxCandidates) {
+      CandidatePeer& c = candidates_[candidateCount_++];
+      memcpy(c.mac, mac, 6);
+      c.addrType = addrType;
+      c.rssi = rssi;
+      strncpy(c.name, info.name, sizeof(c.name) - 1);
+      c.name[sizeof(c.name) - 1] = '\0';
+    }
+    return false;
+  }
+
+  ScanDecision finishScan(PeerAddress& outTarget) {
+    outTarget = PeerAddress{};
+    if (explicitTarget_.valid) {
+      if (explicitSeenInScan_) {
+        outTarget = explicitTarget_;
+        return ScanDecision::ConnectSelected;
+      }
+      return ScanDecision::None;
+    }
+
+    if (bound_.valid) {
+      if (boundSeenInScan_) {
+        outTarget = bound_;
+        return ScanDecision::ConnectBound;
+      }
+      return ScanDecision::None;
+    }
+
+    if (candidateCount_ == 0) {
+      selectionRequired_ = false;
+      return ScanDecision::None;
+    }
+
+    if (candidateCount_ == 1) {
+      selectionRequired_ = false;
+      outTarget.valid = true;
+      memcpy(outTarget.mac, candidates_[0].mac, 6);
+      outTarget.addrType = candidates_[0].addrType;
+      return ScanDecision::AutoConnectSingle;
+    }
+
+    // Multiple compatible scales detected: NEVER bind blindly; require one-time user selection.
+    selectionRequired_ = true;
+    return ScanDecision::SelectionRequired;
+  }
+
+  bool selectCandidateByIndex(size_t oneBasedIndex, PeerAddress& outTarget) {
+    if (oneBasedIndex == 0 || oneBasedIndex > candidateCount_) return false;
+    const CandidatePeer& c = candidates_[oneBasedIndex - 1];
+    return selectCandidateByMac(c.mac, c.addrType, outTarget);
+  }
+
+  bool selectCandidateByMac(const uint8_t mac[6], uint8_t addrType, PeerAddress& outTarget) {
+    explicitTarget_.valid = true;
+    memcpy(explicitTarget_.mac, mac, 6);
+    explicitTarget_.addrType = addrType;
+    selectionRequired_ = false;
+    outTarget = explicitTarget_;
+    return true;
+  }
+
+  // Strictly prevents silent replacement of an existing bound scale!
+  bool canAcceptVerifiedPeer(const uint8_t mac[6]) const {
+    if (explicitTarget_.valid) return macEqual6(explicitTarget_.mac, mac);
+    if (bound_.valid) return macEqual6(bound_.mac, mac);
+    return true;
+  }
+
+  // Commits verified peer binding ONLY when allowed; returns true if NVS must be updated.
+  bool confirmVerifiedPeer(const uint8_t mac[6], uint8_t addrType, bool& outShouldPersistNvs) {
+    outShouldPersistNvs = false;
+    if (!canAcceptVerifiedPeer(mac)) return false;
+
+    const bool wasExplicit = explicitTarget_.valid && macEqual6(explicitTarget_.mac, mac);
+    const bool changed = !bound_.valid || !macEqual6(bound_.mac, mac) || bound_.addrType != addrType;
+    if (!bound_.valid || wasExplicit) {
+      bound_.valid = true;
+      memcpy(bound_.mac, mac, 6);
+      bound_.addrType = addrType;
+      explicitTarget_ = PeerAddress{};
+      selectionRequired_ = false;
+      outShouldPersistNvs = changed;
+    }
+    return true;
+  }
+
+  const PeerAddress& bound() const { return bound_; }
+  bool selectionRequired() const { return selectionRequired_; }
+  size_t candidateCount() const { return candidateCount_; }
+  const CandidatePeer& candidate(size_t i) const { return candidates_[i]; }
+
+ private:
+  PeerAddress bound_{};
+  PeerAddress explicitTarget_{};
+  bool boundSeenInScan_ = false;
+  bool explicitSeenInScan_ = false;
+  bool selectionRequired_ = false;
+  CandidatePeer candidates_[MaxCandidates]{};
+  size_t candidateCount_ = 0;
+  uint8_t negCache_[MaxNegCache][6]{};
+  size_t negCount_ = 0;
+  size_t negCursor_ = 0;
+};
+
+// ---------------- GATT Connection Phase Watchdog ----------------
+
+enum class ConnectionPhase : uint8_t {
+  Idle = 0,
+  Scanning = 1,
+  StoppingScan = 2,
+  OpeningGatt = 3,
+  DiscoveringServices = 4,
+  SubscribingCccd = 5,
+  Ready = 6
+};
+
+class ConnectionWatchdog {
+ public:
+  static constexpr uint32_t ScanTimeoutMs = 7000;
+  static constexpr uint32_t StopScanTimeoutMs = 3000;
+  static constexpr uint32_t OpenGattTimeoutMs = 8000;
+  static constexpr uint32_t DiscoveryTimeoutMs = 6000;
+  static constexpr uint32_t SubscribeTimeoutMs = 4000;
+  static constexpr uint32_t BaseBackoffMs = 4000;
+  static constexpr uint32_t MaxBackoffMs = 16000;
+
+  void enter(ConnectionPhase next, uint32_t nowMs) {
+    phase_ = next;
+    phaseEnteredAtMs_ = nowMs;
+    if (next == ConnectionPhase::Ready) {
+      consecutiveFailures_ = 0;
+    }
+  }
+
+  void onFailureOrDisconnect(uint32_t nowMs, bool countAsFailure) {
+    phase_ = ConnectionPhase::Idle;
+    phaseEnteredAtMs_ = nowMs;
+    lastDisconnectAtMs_ = nowMs;
+    if (countAsFailure && consecutiveFailures_ < 6) {
+      consecutiveFailures_++;
+    }
+  }
+
+  uint32_t currentBackoffMs() const {
+    const uint8_t shift = consecutiveFailures_ > 2 ? 2 : consecutiveFailures_;
+    const uint32_t b = BaseBackoffMs << shift;
+    return b > MaxBackoffMs ? MaxBackoffMs : b;
+  }
+
+  bool canStartScan(uint32_t nowMs, uint32_t lastScanStartMs, uint32_t scanIntervalMs) const {
+    if (phase_ != ConnectionPhase::Idle) return false;
+    if (lastDisconnectAtMs_ != 0 && !elapsedMs(nowMs, lastDisconnectAtMs_, currentBackoffMs())) {
+      return false;
+    }
+    if (lastScanStartMs != 0 && !elapsedMs(nowMs, lastScanStartMs, scanIntervalMs)) {
+      return false;
+    }
+    return true;
+  }
+
+  bool isTimedOut(uint32_t nowMs) const {
+    switch (phase_) {
+      case ConnectionPhase::Scanning:
+        return elapsedMs(nowMs, phaseEnteredAtMs_, ScanTimeoutMs);
+      case ConnectionPhase::StoppingScan:
+        return elapsedMs(nowMs, phaseEnteredAtMs_, StopScanTimeoutMs);
+      case ConnectionPhase::OpeningGatt:
+        return elapsedMs(nowMs, phaseEnteredAtMs_, OpenGattTimeoutMs);
+      case ConnectionPhase::DiscoveringServices:
+        return elapsedMs(nowMs, phaseEnteredAtMs_, DiscoveryTimeoutMs);
+      case ConnectionPhase::SubscribingCccd:
+        return elapsedMs(nowMs, phaseEnteredAtMs_, SubscribeTimeoutMs);
+      default:
+        return false;
+    }
+  }
+
+  ConnectionPhase phase() const { return phase_; }
+  uint8_t consecutiveFailures() const { return consecutiveFailures_; }
+
+ private:
+  ConnectionPhase phase_ = ConnectionPhase::Idle;
+  uint32_t phaseEnteredAtMs_ = 0;
+  uint32_t lastDisconnectAtMs_ = 0;
+  uint8_t consecutiveFailures_ = 0;
+};
+
+// ---------------- Cycle-Safe, Reconnect-Safe Atomic Measurement Tracker ----------------
+
 struct ScaleMeasurementState {
+  bool examActive = false;
   uint32_t generation = 0;
+  uint32_t connectionEpoch = 0;
   uint32_t lastFrameAtMs = 0;
   bool hasLiveWeight = false;
   float liveWeightKg = NAN;
   bool hasStableWeight = false;
   float stableWeightKg = NAN;
   uint32_t stableCapturedAtMs = 0;
+  uint32_t stableCycleId = 0;
   uint32_t stableEmitSequence = 0;
   ProtocolKind protocol = ProtocolKind::Unknown;
+  bool hasVerifiedBodyComp = false;
+  ProtocolKind bodyCompProtocol = ProtocolKind::Unknown;
+  uint32_t bodyCompCapturedAtMs = 0;
   BodyCompositionReading bodyComp{};
 };
 
 class MeasurementTracker {
  public:
-  void resetForGeneration(uint32_t generation) {
-    state_ = ScaleMeasurementState{};
-    state_.generation = generation;
-    lastEmittedStableDeciKg_ = -1;
-    hasEmittedStableForGen_ = false;
+  void setExamContext(uint32_t generation, bool examActive, uint32_t nowMs) {
+    const bool genChanged = (state_.generation != generation);
+    const bool becameActive = (!state_.examActive && examActive);
+    const bool becameInactive = (state_.examActive && !examActive);
+
+    if (genChanged || becameActive || becameInactive) {
+      // Preserve last observed stable value as stale-replay fingerprint before wiping current-exam state.
+      if (state_.hasStableWeight && plausibleWeight(state_.stableWeightKg)) {
+        hasPriorStableFingerprint_ = true;
+        priorStableCentiKg_ = static_cast<int32_t>(lroundf(state_.stableWeightKg * 100.0f));
+      }
+      const uint32_t keptConnEpoch = state_.connectionEpoch;
+      state_ = ScaleMeasurementState{};
+      state_.generation = generation;
+      state_.examActive = examActive;
+      state_.connectionEpoch = keptConnEpoch;
+      examStartedAtMs_ = nowMs;
+      sawActivityInExam_ = false;
+      sawActivityInConn_ = false;
+      hasEmittedStableForGen_ = false;
+      lastEmittedStableCentiKg_ = -1;
+    }
   }
 
-  // Returns true when a newly accepted reading should be published (either a fresh
-  // live update or a newly stabilized reading not previously emitted for this exam).
-  bool observe(const DecodedFrame& frame, uint32_t nowMs, uint32_t generation, bool& newlyStabilized) {
+  void onConnected(uint32_t nowMs) {
+    state_.connectionEpoch++;
+    connectedAtMs_ = nowMs;
+    state_.hasLiveWeight = false;
+    state_.liveWeightKg = NAN;
+    sawActivityInConn_ = false;
+  }
+
+  void onDisconnected() {
+    state_.hasLiveWeight = false;
+    state_.liveWeightKg = NAN;
+    sawActivityInConn_ = false;
+  }
+
+  // Backward-compatible helper for resetting to an active exam generation cleanly.
+  void resetForGeneration(uint32_t generation, uint32_t nowMs = 0) {
+    setExamContext(generation, true, nowMs);
+  }
+
+  // Observes a decoded BLE scale frame. Returns true ONLY when a fresh, verified,
+  // deduplicated stable weight cycle for the active exam is accepted (or when a
+  // verified paired 0x181B body composition attaches atomically to the current cycle).
+  bool observe(const DecodedFrame& frame, uint32_t nowMs, bool& newlyStabilized) {
     newlyStabilized = false;
-    if (!frame.valid || !frame.hasWeight) return false;
-    if (state_.generation != generation) {
-      resetForGeneration(generation);
+
+    // 1. Valid-checksum 0.00 kg unload frame: NEVER a measurement, proves user stepped off!
+    if (frame.isZeroUnload) {
+      state_.hasLiveWeight = false;
+      state_.liveWeightKg = NAN;
+      hasPriorStableFingerprint_ = false;
+      if (state_.examActive) {
+        sawActivityInExam_ = true;
+        sawActivityInConn_ = true;
+      }
+      return false;
     }
 
+    if (!frame.valid) return false;
+
+    // 2. Outside an active weight/examination session: remember stable fingerprint to
+    //    reject cached replay once an exam starts, and NEVER publish or accept!
+    if (!state_.examActive) {
+      if (frame.hasWeight && frame.isStable) {
+        hasPriorStableFingerprint_ = true;
+        priorStableCentiKg_ = static_cast<int32_t>(lroundf(frame.weightKg * 100.0f));
+      }
+      return false;
+    }
+
+    // 3. Separate verified 0x181B body-composition packet (without embedded weight):
+    //    attach ONLY if a confirmed stable 0x181D weight from the SAME exam, SAME connection
+    //    epoch, and within PairedBodyCompWindowMs already exists — never mix across cycles!
+    if (!frame.hasWeight) {
+      if (isVerifiedBodyCompProtocol(frame.protocol) && frame.bodyComp.hasAny() &&
+          state_.hasStableWeight &&
+          state_.protocol == ProtocolKind::StandardWeight181D &&
+          !elapsedMs(nowMs, state_.stableCapturedAtMs, PairedBodyCompWindowMs)) {
+        state_.hasVerifiedBodyComp = true;
+        state_.bodyCompProtocol = frame.protocol;
+        state_.bodyCompCapturedAtMs = nowMs;
+        state_.bodyComp = frame.bodyComp;
+        state_.stableEmitSequence++;
+        newlyStabilized = true;
+        return true;
+      }
+      return false;
+    }
+
+    // 4. Live unstable frame (0xA0): marks fresh physical cycle activity; NEVER confirms weight
+    //    and NEVER attaches body composition.
+    if (!frame.isStable) {
+      state_.lastFrameAtMs = nowMs;
+      state_.protocol = frame.protocol;
+      state_.hasLiveWeight = true;
+      state_.liveWeightKg = frame.weightKg;
+      sawActivityInExam_ = true;
+      sawActivityInConn_ = true;
+      return false;
+    }
+
+    // 5. Stable weight frame (0xAA or standard SIG 0x2A9D / 0x2A9C):
+    const int32_t centiKg = static_cast<int32_t>(lroundf(frame.weightKg * 100.0f));
+
+    // 5a. Deduplicate repeated stable notifications within the same exam generation.
+    if (hasEmittedStableForGen_ && centiKg == lastEmittedStableCentiKg_) {
+      // Same weight burst repeated (or replayed after brief reconnect without new cycle):
+      // do NOT re-emit or bump timestamp!
+      return false;
+    }
+
+    // 5b. Guard against stale / pre-exam / post-reconnect cached stable frame replays:
+    const bool pastExamReplayWindow = elapsedMs(nowMs, examStartedAtMs_, StaleReplayGuardMs);
+    const bool pastConnReplayWindow = elapsedMs(nowMs, connectedAtMs_, StaleReplayGuardMs);
+    const bool matchesPriorCached = hasPriorStableFingerprint_ && (centiKg == priorStableCentiKg_);
+
+    if (frame.protocol == ProtocolKind::VerifiedIfFff0) {
+      // Verified IF scale streams live 0xA0 / 0.00 kg frames on every real weighing cycle.
+      // Reject any immediate 0xAA cached replay arriving without fresh cycle activity!
+      const bool hasFreshPhysicalCycle = sawActivityInExam_ && sawActivityInConn_;
+      if (!hasFreshPhysicalCycle) {
+        if (!pastExamReplayWindow || !pastConnReplayWindow || matchesPriorCached) {
+          return false;
+        }
+      }
+    } else {
+      // Standard SIG 0x181D / 0x181B: reject immediate post-connect/post-exam cached replays
+      // of a prior weight inside the guard window.
+      if (matchesPriorCached && (!pastExamReplayWindow || !pastConnReplayWindow)) {
+        return false;
+      }
+    }
+
+    // 5c. Atomically replace stable bundle for this single confirmed cycle (explicitly clearing
+    //     any prior body composition so two measurement cycles can NEVER mix!).
+    nextCycleId_++;
     state_.lastFrameAtMs = nowMs;
     state_.protocol = frame.protocol;
     state_.hasLiveWeight = true;
     state_.liveWeightKg = frame.weightKg;
-    if (frame.bodyComp.hasAny()) {
-      state_.bodyComp = frame.bodyComp;
-    }
-
-    if (!frame.isStable) {
-      return false;
-    }
-
-    // Round to 0.01 kg (centi-kg) for exact duplicate suppression of repeated 0xAA bursts.
-    const int32_t centiKg = static_cast<int32_t>(lroundf(frame.weightKg * 100.0f));
-    if (hasEmittedStableForGen_ && centiKg == lastEmittedStableDeciKg_) {
-      // Duplicate stable notification within the same exam: refresh timestamp only if needed,
-      // do NOT re-emit a duplicate stable event.
-      return false;
-    }
-
     state_.hasStableWeight = true;
     state_.stableWeightKg = frame.weightKg;
     state_.stableCapturedAtMs = nowMs;
+    state_.stableCycleId = nextCycleId_;
     state_.stableEmitSequence++;
-    lastEmittedStableDeciKg_ = centiKg;
+
+    // Attach body composition ONLY if it came atomically from this same verified 0x181B frame.
+    if (isVerifiedBodyCompProtocol(frame.protocol) && frame.bodyComp.hasAny()) {
+      state_.hasVerifiedBodyComp = true;
+      state_.bodyCompProtocol = frame.protocol;
+      state_.bodyCompCapturedAtMs = nowMs;
+      state_.bodyComp = frame.bodyComp;
+    } else {
+      state_.hasVerifiedBodyComp = false;
+      state_.bodyCompProtocol = ProtocolKind::Unknown;
+      state_.bodyCompCapturedAtMs = 0;
+      state_.bodyComp = BodyCompositionReading{};
+    }
+
+    lastEmittedStableCentiKg_ = centiKg;
     hasEmittedStableForGen_ = true;
+    hasPriorStableFingerprint_ = true;
+    priorStableCentiKg_ = centiKg;
+    // Require fresh live/unload activity before accepting a subsequent different stable cycle.
+    sawActivityInConn_ = false;
     newlyStabilized = true;
     return true;
   }
 
   bool isFreshStable(uint32_t nowMs, uint32_t generation, uint32_t maxAgeMs) const {
-    if (!state_.hasStableWeight || state_.generation != generation) return false;
-    return static_cast<uint32_t>(nowMs - state_.stableCapturedAtMs) <= maxAgeMs;
+    if (!state_.examActive || !state_.hasStableWeight || state_.generation != generation) return false;
+    return !elapsedMs(nowMs, state_.stableCapturedAtMs, maxAgeMs);
   }
 
   bool isFreshLive(uint32_t nowMs, uint32_t generation, uint32_t maxAgeMs) const {
-    if (!state_.hasLiveWeight || state_.generation != generation) return false;
-    return static_cast<uint32_t>(nowMs - state_.lastFrameAtMs) <= maxAgeMs;
+    if (!state_.examActive || !state_.hasLiveWeight || state_.generation != generation) return false;
+    return !elapsedMs(nowMs, state_.lastFrameAtMs, maxAgeMs);
   }
 
   const ScaleMeasurementState& state() const { return state_; }
 
  private:
   ScaleMeasurementState state_{};
-  int32_t lastEmittedStableDeciKg_ = -1;
+  uint32_t examStartedAtMs_ = 0;
+  uint32_t connectedAtMs_ = 0;
+  uint32_t nextCycleId_ = 0;
+  bool sawActivityInExam_ = false;
+  bool sawActivityInConn_ = false;
+  bool hasPriorStableFingerprint_ = false;
+  int32_t priorStableCentiKg_ = -1;
   bool hasEmittedStableForGen_ = false;
+  int32_t lastEmittedStableCentiKg_ = -1;
 };
 
 }  // namespace BleScale

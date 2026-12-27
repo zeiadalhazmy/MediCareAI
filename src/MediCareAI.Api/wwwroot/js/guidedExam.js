@@ -338,8 +338,15 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         const weightPlausible = Number.isFinite(w) && w >= 2 && w <= 300;
         if (weightPlausible && r.weightStable === true) {
           results.weightKg = Math.round(w * 100) / 100;
-          if (r.bodyComposition && typeof r.bodyComposition === 'object') {
-            results.bodyComposition = r.bodyComposition;
+          const bc = r.bodyComposition && typeof r.bodyComposition === 'object' ? r.bodyComposition : null;
+          const cycleMatch =
+            !r.measurementCycleId ||
+            !bc?.measurementCycleId ||
+            r.measurementCycleId === bc.measurementCycleId;
+          if (bc && bc.source === 'ble_scale_sig_181b' && cycleMatch) {
+            results.bodyComposition = bc;
+          } else {
+            delete results.bodyComposition;
           }
           stepCompleted = true;
         } else if (weightPlausible && r.weightStable === false) {

@@ -23,6 +23,7 @@ public static class MeasurementIdRule
         existing.WeightKg == incoming.WeightKg &&
         existing.WeightStable == incoming.WeightStable &&
         string.Equals(existing.WeightSource, incoming.WeightSource, StringComparison.Ordinal) &&
+        string.Equals(existing.MeasurementCycleId, incoming.MeasurementCycleId, StringComparison.Ordinal) &&
         Equals(existing.BodyComposition, incoming.BodyComposition);
 }
 
@@ -60,6 +61,8 @@ public static class ReadingValidation
             errors["weightKg"] = ["Expected 2–300 kg or null (kilograms only; zero-weight frames rejected)."];
         if (input.WeightSource is not null && !Regex.IsMatch(input.WeightSource, @"\A[A-Za-z0-9_.:-]{1,64}\z"))
             errors["weightSource"] = ["Use 1–64 safe ASCII identifier characters."];
+        if (input.MeasurementCycleId is not null && !Regex.IsMatch(input.MeasurementCycleId, @"\A[A-Za-z0-9_.:-]{1,64}\z"))
+            errors["measurementCycleId"] = ["Use 1–64 safe ASCII identifier characters."];
         if (input.BodyComposition is { } bc)
         {
             if (bc.BodyFatPercent is < 1m or > 75m)
@@ -280,11 +283,32 @@ public static class ExamResultSnapshotEvaluator
                     {
                         confirmedWeight = metric with { Provenance = "confirmed_stable" };
                         prevWeight = r.WeightKg.Value;
+
+                        // Bind body composition ATOMICALLY to this confirmed stable reading's cycle, source, and timestamp.
+                        // Explicitly clear any body composition from an earlier cycle so cycles can NEVER mix!
+                        if (r.BodyComposition is { HasAnyMetric: true } bc &&
+                            IsVerifiedBodyCompositionSource(bc.Source) &&
+                            CycleIdsCompatible(r.MeasurementCycleId, bc.MeasurementCycleId))
+                        {
+                            acceptedBodyComp = bc with
+                            {
+                                Source = bc.Source,
+                                Provenance = "scale_estimate",
+                                ReadingId = r.Id,
+                                CapturedAtUtc = r.ReceivedAtUtc,
+                                MeasurementCycleId = r.MeasurementCycleId ?? bc.MeasurementCycleId
+                            };
+                        }
+                        else
+                        {
+                            acceptedBodyComp = null;
+                        }
                     }
                     else if (r.WeightStable is null && prevWeight is not null && Math.Abs(r.WeightKg.Value - prevWeight.Value) <= 0.15m)
                     {
                         confirmedWeight = metric with { Provenance = "confirmed_stable" };
                         prevWeight = r.WeightKg.Value;
+                        acceptedBodyComp = null;
                     }
                     else if (r.WeightStable == false)
                     {
@@ -293,11 +317,6 @@ public static class ExamResultSnapshotEvaluator
                     else
                     {
                         prevWeight = r.WeightKg.Value;
-                    }
-
-                    if (r.BodyComposition is { HasAnyMetric: true } bc)
-                    {
-                        acceptedBodyComp = bc with { Provenance = "scale_estimate" };
                     }
                 }
                 else
@@ -386,6 +405,14 @@ public static class ExamResultSnapshotEvaluator
             includeWeight ? acceptedBodyComp : null,
             usedHeightCm);
     }
+
+    private static bool IsVerifiedBodyCompositionSource(string? source) =>
+        string.Equals(source, "ble_scale_sig_181b", StringComparison.OrdinalIgnoreCase);
+
+    private static bool CycleIdsCompatible(string? readingCycleId, string? bodyCompCycleId) =>
+        string.IsNullOrWhiteSpace(readingCycleId) ||
+        string.IsNullOrWhiteSpace(bodyCompCycleId) ||
+        string.Equals(readingCycleId, bodyCompCycleId, StringComparison.Ordinal);
 }
 
 public static class ExamScopeRule

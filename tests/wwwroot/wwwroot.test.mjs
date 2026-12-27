@@ -3380,4 +3380,55 @@ test('P27-B01: Arabic weight voice intents, guided weight exam mic isolation, kg
   assert.match(reportHtmlNoBc, /20\.6 kg\/m²/);
   assert.doesNotMatch(reportHtmlNoBc, /تقديرات تركيب الجسم المتوفرة/, 'Must hide body composition table when unavailable');
   assert.doesNotMatch(reportHtmlNoBc, /\blb\b|باوند|رطل/i, 'Must NEVER display pounds in reports');
+
+  // 5. P27-B01-R01: guidedExam rejects stale weight before acquisitionFloorTsMs and unverified/mismatched bodyComposition
+  {
+    const g = createGuidedExamController({ cooldownMs: 25000, stepTimeoutMs: 45000 });
+    const dev = { deviceId: 'esp32-scale-01', active: true, connectionStatus: 'online', scaleConnected: true };
+    const ses = { id: 'sess-r01', deviceId: 'esp32-scale-01', status: 'active', examScope: 'weight' };
+    g.setScope('weight');
+    g.evaluate({ device: dev, session: ses, latestReading: null, nowMs: 1000 });
+    g.setInstructionSpeaking(true, 1000);
+    g.setInstructionSpeaking(false, 5000); // acquisitionFloorTsMs anchored to 5000
+
+    // Stale stable reading captured BEFORE instruction ended (t=3000 < 5000) MUST be rejected!
+    assert.equal(
+      g.evaluate({
+        device: dev,
+        session: ses,
+        latestReading: {
+          id: 'r-stale-pre-floor',
+          deviceId: 'esp32-scale-01',
+          sessionId: 'sess-r01',
+          receivedAtUtc: new Date(3000).toISOString(),
+          weightKg: 59.45,
+          weightStable: true,
+        },
+        nowMs: 5200,
+      }),
+      null,
+    );
+    assert.equal(g.progress().results.weightKg, undefined);
+
+    // Fresh stable IF reading with unverified bodyComposition source MUST accept weight ONLY and drop bodyComposition!
+    const done = g.evaluate({
+      device: dev,
+      session: ses,
+      latestReading: {
+        id: 'r-fresh-unver-bc',
+        deviceId: 'esp32-scale-01',
+        sessionId: 'sess-r01',
+        receivedAtUtc: new Date(5500).toISOString(),
+        weightKg: 18.15,
+        weightStable: true,
+        weightSource: 'ble_scale_if_fff0',
+        measurementCycleId: 'gen-1-c2',
+        bodyComposition: { bodyFatPercent: 21.4, source: 'ble_scale_if_fff0', measurementCycleId: 'gen-1-c2' },
+      },
+      nowMs: 5600,
+    });
+    assert.equal(done?.key, 'complete');
+    assert.equal(g.progress().results.weightKg, 18.15);
+    assert.equal(g.progress().results.bodyComposition, undefined);
+  }
 });

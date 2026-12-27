@@ -83,7 +83,8 @@ public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOn
             input.WeightKg,
             input.WeightStable,
             input.WeightSource,
-            input.BodyComposition);
+            input.BodyComposition,
+            input.MeasurementCycleId);
 
         var attempt = store.TryIngest(reading, KeyHash(deviceKey), errors.Count == 0);
         return attempt.Status switch

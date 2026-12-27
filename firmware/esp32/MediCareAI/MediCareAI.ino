@@ -46,6 +46,10 @@ uint32_t lastDiagnosticAt = 0;
 uint32_t lastPulseServiceAt = 0;
 uint32_t maxPulseGap = 0;
 uint32_t sensorGeneration = 0;
+uint32_t lastSubmittedStableGen = 0;
+uint32_t lastSubmittedStableEmitSeq = 0;
+char serialCmdBuf[64] = {};
+size_t serialCmdLen = 0;
 bool pulseServiced = false;
 bool beatPending = false;
 SensorQuality::DebouncedObject objectFilter;
@@ -150,22 +154,39 @@ void reportSensors(uint32_t now) {
   // Read latest non-blocking BLE scale snapshot (kg only; never blocks Core 1 MAX30100 loop).
   const auto scaleSnap = BleScaleAdapter::snapshot();
   constexpr uint32_t ScaleFreshMs = 6000;
-  const bool hasFreshStableWeight =
+  const bool stableMatchesExam =
+      scaleSnap.examActive &&
       scaleSnap.hasStableWeight &&
       scaleSnap.generation == sensorGeneration &&
       uint32_t(now - scaleSnap.stableCapturedAtMs) <= ScaleFreshMs;
+  // Emit each confirmed stable cycle AT MOST ONCE per exam generation (prevents 1 Hz duplicate MQTT frames).
+  const bool hasNewStableToSubmit =
+      stableMatchesExam &&
+      (scaleSnap.generation != lastSubmittedStableGen ||
+       scaleSnap.stableEmitSequence != lastSubmittedStableEmitSeq);
   const bool hasFreshLiveWeight =
+      !stableMatchesExam &&
+      scaleSnap.examActive &&
       scaleSnap.hasLiveWeight &&
       scaleSnap.generation == sensorGeneration &&
       uint32_t(now - scaleSnap.liveCapturedAtMs) <= ScaleFreshMs;
-  const bool hasWeight = hasFreshStableWeight || hasFreshLiveWeight;
-  const float reportedWeightKg = hasFreshStableWeight ? scaleSnap.stableWeightKg : scaleSnap.liveWeightKg;
+  const bool hasWeightToSubmit = hasNewStableToSubmit || hasFreshLiveWeight;
+  const float reportedWeightKg = hasNewStableToSubmit ? scaleSnap.stableWeightKg : scaleSnap.liveWeightKg;
+  if (hasNewStableToSubmit) {
+    lastSubmittedStableGen = scaleSnap.generation;
+    lastSubmittedStableEmitSeq = scaleSnap.stableEmitSequence;
+  }
 
 #ifdef MEDICARE_LAN_ENABLED
   Lan::submit({millis(), sensorGeneration, filteredSurface, bpm, spo2,
                surfaceCandidate, hasBpm, hasSpo2, objectDetected,
-               reportedWeightKg, hasWeight, hasFreshStableWeight,
-               scaleSnap.protocol, scaleSnap.bodyComp});
+               reportedWeightKg, hasWeightToSubmit, hasNewStableToSubmit,
+               hasNewStableToSubmit ? scaleSnap.stableCycleId : 0u,
+               hasNewStableToSubmit ? scaleSnap.stableEmitSequence : 0u,
+               scaleSnap.protocol,
+               hasNewStableToSubmit && scaleSnap.hasVerifiedBodyComp,
+               hasNewStableToSubmit ? scaleSnap.bodyCompProtocol : BleScale::ProtocolKind::Unknown,
+               hasNewStableToSubmit ? scaleSnap.bodyComp : BleScale::BodyCompositionReading{}});
 #else
   BleScaleAdapter::service(now);
 #endif
@@ -204,10 +225,13 @@ void reportSensors(uint32_t now) {
   Serial.print((hasBpm && hasSpo2) ? "true" : "false");
   Serial.print(",\"scaleConnected\":");
   Serial.print(scaleSnap.connected ? "true" : "false");
+  Serial.print(",\"scaleSelectionRequired\":");
+  Serial.print(scaleSnap.selectionRequired ? "true" : "false");
   Serial.print(",\"weightKg\":");
-  printNumberOrNull(reportedWeightKg, hasWeight, 2);
+  printNumberOrNull(stableMatchesExam ? scaleSnap.stableWeightKg : scaleSnap.liveWeightKg,
+                    stableMatchesExam || hasFreshLiveWeight, 2);
   Serial.print(",\"weightStable\":");
-  Serial.print(hasFreshStableWeight ? "true" : "false");
+  Serial.print(stableMatchesExam ? "true" : "false");
   Serial.print(",\"freeHeap\":");
   Serial.print(ESP.getFreeHeap());
   Serial.print(",\"maxPulseGapMs\":");
@@ -254,11 +278,43 @@ void setup() {
   Serial.println("Educational prototype; no clinical interpretation.");
 }
 
+void pollScaleSerialCommands() {
+  while (Serial.available() > 0) {
+    const char ch = static_cast<char>(Serial.read());
+    if (ch == '\r' || ch == '\n') {
+      if (serialCmdLen == 0) continue;
+      serialCmdBuf[serialCmdLen] = '\0';
+      if (strcmp(serialCmdBuf, "scale status") == 0 || strcmp(serialCmdBuf, "scale list") == 0) {
+        BleScaleAdapter::printDiagnostics();
+      } else if (strcmp(serialCmdBuf, "scale forget") == 0) {
+        BleScaleAdapter::forgetBoundScale();
+      } else if (strncmp(serialCmdBuf, "scale select ", 13) == 0) {
+        const char* arg = serialCmdBuf + 13;
+        if (strlen(arg) == 17 && BleScaleAdapter::selectScaleByMac(arg)) {
+          Serial.printf("BLE scale: selected MAC %s for one-time binding\n", arg);
+        } else {
+          const int idx = atoi(arg);
+          if (idx > 0 && BleScaleAdapter::selectCandidateByIndex(static_cast<size_t>(idx))) {
+            Serial.printf("BLE scale: selected candidate #%d for one-time binding\n", idx);
+          } else {
+            Serial.println("BLE scale: invalid selection (use 'scale list', then 'scale select <1..N>' or 'scale select <AA:BB:CC:DD:EE:FF>')");
+          }
+        }
+      }
+      serialCmdLen = 0;
+    } else if (serialCmdLen < sizeof(serialCmdBuf) - 1) {
+      serialCmdBuf[serialCmdLen++] = ch;
+    }
+  }
+}
+
 void loop() {
 #ifdef MEDICARE_LAN_ENABLED
   const uint32_t currentGeneration = Lan::generation();
   if (sensorGeneration != currentGeneration) {
     sensorGeneration = currentGeneration;
+    lastSubmittedStableGen = 0;
+    lastSubmittedStableEmitSeq = 0;
     surfaceFilter.clear();
     pulseWindow.clear();
     objectFilter.reset(digitalRead(Pins::Object) == LOW, millis());
@@ -271,5 +327,6 @@ void loop() {
   if (elapsed(now, lastReportAt, ReportMs)) {
     lastReportAt = now;
     reportSensors(now);
+    pollScaleSerialCommands();
   }
 }

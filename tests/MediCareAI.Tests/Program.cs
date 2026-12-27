@@ -512,6 +512,69 @@ internal static class Program
         Assert(spokenAr.Contains("59 فاصلة 45 كيلوغرام") && spokenAr.Contains("مؤشر كتلة الجسم") && !spokenAr.Contains("lb"),
             $"Unexpected Arabic speech formatting: {spokenAr}");
 
-        Console.WriteLine("[PASS] P27-B01 BLE scale weight, kg-only policy, BMI calculation, optional body composition, dedup, and owner isolation verified");
+        // 8. P27-B01-R01 Regression: Never mix body composition across weight cycles or accept unverified/unstable body comp
+        var (st3, sess3) = telemetry.StartSession("esp32-scale-01", "alice", "weight");
+        Assert(st3 == SessionChange.Success && sess3 is not null, "Start R01 cycle-isolation weight exam");
+
+        // 8a. Unstable live reading carrying bodyComposition MUST NOT attach body composition
+        telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess3!.Id, MeasurementId: "r01-live-bc",
+            WeightKg: 60.0m, WeightStable: false, WeightSource: "ble_scale_sig_181b",
+            BodyComposition: new BodyCompositionMetrics(BodyFatPercent: 22.0m, Source: "ble_scale_sig_181b", MeasurementCycleId: "gen-3-c1"),
+            MeasurementCycleId: "gen-3-c1"), reg.DeviceKey);
+        var snapR01Live = telemetry.GetSessionSnapshot(sess3.Id, "alice")!;
+        Assert(snapR01Live.BodyComposition is null, "R01: Unstable reading must NEVER attach body composition");
+
+        // 8b. Unverified source (ble_scale_if_fff0) carrying bodyComposition MUST be ignored
+        telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess3.Id, MeasurementId: "r01-unverified-bc",
+            WeightKg: 59.45m, WeightStable: true, WeightSource: "ble_scale_if_fff0",
+            BodyComposition: new BodyCompositionMetrics(BodyFatPercent: 19.5m, Source: "ble_scale_if_fff0", MeasurementCycleId: "gen-3-c2"),
+            MeasurementCycleId: "gen-3-c2"), reg.DeviceKey);
+        var snapR01Unver = telemetry.GetSessionSnapshot(sess3.Id, "alice")!;
+        Assert(snapR01Unver.WeightKg?.Value == 59.45m && snapR01Unver.BodyComposition is null,
+            "R01: Unverified IF source must NEVER attach body composition");
+
+        // 8c. Verified 0x181B reading with matching cycle ID attaches atomically with ReadingId + CapturedAtUtc + MeasurementCycleId
+        var bcOk = telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess3.Id, MeasurementId: "r01-valid-bc",
+            WeightKg: 70.00m, WeightStable: true, WeightSource: "ble_scale_sig_181b",
+            BodyComposition: new BodyCompositionMetrics(BodyFatPercent: 21.4m, Source: "ble_scale_sig_181b", MeasurementCycleId: "gen-3-c3"),
+            MeasurementCycleId: "gen-3-c3"), reg.DeviceKey);
+        var snapR01Bc = telemetry.GetSessionSnapshot(sess3.Id, "alice")!;
+        Assert(snapR01Bc.BodyComposition is not null &&
+               snapR01Bc.BodyComposition.ReadingId == bcOk.Reading!.Id &&
+               snapR01Bc.BodyComposition.MeasurementCycleId == "gen-3-c3" &&
+               snapR01Bc.BodyComposition.CapturedAtUtc == bcOk.Reading.ReceivedAtUtc,
+            "R01: Verified body composition must bind atomically to readingId, timestamp, and cycleId");
+
+        // 8d. Newer confirmed stable weight WITHOUT body comp MUST clear prior cycle's body composition (zero cross-cycle mixing!)
+        telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess3.Id, MeasurementId: "r01-next-cycle-no-bc",
+            WeightKg: 68.25m, WeightStable: true, WeightSource: "ble_scale_sig_181d",
+            BodyComposition: null,
+            MeasurementCycleId: "gen-3-c4"), reg.DeviceKey);
+        var snapR01Cleared = telemetry.GetSessionSnapshot(sess3.Id, "alice")!;
+        Assert(snapR01Cleared.WeightKg?.Value == 68.25m && snapR01Cleared.BodyComposition is null,
+            "R01: Newer weight cycle without body composition MUST clear prior cycle's body composition");
+
+        // 8e. Mismatched reading vs bodyComposition MeasurementCycleId MUST be rejected
+        telemetry.IngestReading(new ReadingInput(
+            "esp32-scale-01", null, null, null, null,
+            SessionId: sess3.Id, MeasurementId: "r01-mismatch-cycle",
+            WeightKg: 67.50m, WeightStable: true, WeightSource: "ble_scale_sig_181b",
+            BodyComposition: new BodyCompositionMetrics(BodyFatPercent: 20.1m, Source: "ble_scale_sig_181b", MeasurementCycleId: "gen-3-c3"),
+            MeasurementCycleId: "gen-3-c5"), reg.DeviceKey);
+        var snapR01Mismatch = telemetry.GetSessionSnapshot(sess3.Id, "alice")!;
+        Assert(snapR01Mismatch.WeightKg?.Value == 67.50m && snapR01Mismatch.BodyComposition is null,
+            "R01: Mismatched bodyComposition cycleId MUST be rejected");
+
+        telemetry.EndSession(sess3.Id, "completed", "alice");
+
+        Console.WriteLine("[PASS] P27-B01 + R01 BLE scale weight, kg-only policy, BMI calculation, atomic cycle-bound body composition, dedup, and owner isolation verified");
     }
 }

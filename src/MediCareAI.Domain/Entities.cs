@@ -65,7 +65,8 @@ public sealed record DeviceHeartbeatMetadata(
     bool? ScaleConnected = null,
     string? ScaleProtocol = null,
     bool? ScaleSupportsWeight = null,
-    bool? ScaleSupportsBodyComp = null);
+    bool? ScaleSupportsBodyComp = null,
+    bool? ScaleSelectionRequired = null);
 
 public sealed record DeviceInfo(
     string DeviceId,
@@ -102,7 +103,10 @@ public sealed record BodyCompositionMetrics(
     int? MetabolicAgeYears = null,
     decimal? ImpedanceOhm = null,
     string? Source = null,
-    string Provenance = "scale_estimate")
+    string Provenance = "scale_estimate",
+    Guid? ReadingId = null,
+    DateTimeOffset? CapturedAtUtc = null,
+    string? MeasurementCycleId = null)
 {
     public bool HasAnyMetric =>
         BodyFatPercent.HasValue || BodyFatMassKg.HasValue ||
@@ -124,7 +128,8 @@ public sealed record ReadingInput(
     decimal? WeightKg = null,
     bool? WeightStable = null,
     string? WeightSource = null,
-    BodyCompositionMetrics? BodyComposition = null);
+    BodyCompositionMetrics? BodyComposition = null,
+    string? MeasurementCycleId = null);
 
 public sealed record Reading(
     Guid Id,
@@ -140,7 +145,8 @@ public sealed record Reading(
     decimal? WeightKg = null,
     bool? WeightStable = null,
     string? WeightSource = null,
-    BodyCompositionMetrics? BodyComposition = null);
+    BodyCompositionMetrics? BodyComposition = null,
+    string? MeasurementCycleId = null);
 
 public sealed record ExamSession(
     Guid Id,
