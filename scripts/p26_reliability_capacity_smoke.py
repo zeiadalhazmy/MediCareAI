@@ -238,7 +238,7 @@ def main():
         assert st_gover == 429 and gover_body.get("code") == "global_session_capacity_exceeded", f"Got {st_gover} {gover_body}"
         print("[PASS] 2. P26-G1/G3 configurable per-owner & global capacity (429), legacy accounting, and shared ESP32 409 isolation verified")
 
-        # 3. G4 Online SQLite Backup, Verification, Overwrite Refusal & Restored Restart Continuity
+        # 3. G4 + P26-R01 (FIX-01): Online SQLite Backup, Overwrite Protection, Offline Restore Enforcement & Restart Continuity
         bak_run = subprocess.run(
             [sys.executable, str(BACKUP_SCRIPT), "backup", "--source", str(db_path), "--dest", str(backup_path)],
             capture_output=True, text=True, check=True,
@@ -247,12 +247,72 @@ def main():
         assert bak_manifest["integrity"] == "ok" and bak_manifest["tableCounts"]["exam_sessions"] == 5
         assert bak_manifest["tableCounts"]["personal_reminders"] == 1
 
+        # Accidental backup overwrite MUST be refused without --overwrite!
+        bak_over_refused = subprocess.run(
+            [sys.executable, str(BACKUP_SCRIPT), "backup", "--source", str(db_path), "--dest", str(backup_path)],
+            capture_output=True, text=True,
+        )
+        assert bak_over_refused.returncode != 0, "Backup MUST refuse accidental overwrite without --overwrite"
+
         subprocess.run(
             [sys.executable, str(BACKUP_SCRIPT), "verify", "--db", str(backup_path)],
             capture_output=True, text=True, check=True,
         )
 
-        # Restore into fresh isolated target
+        # FIX-01: Attempting restore onto live target while server/WAL connection is active MUST be refused!
+        live_refused = subprocess.run(
+            [sys.executable, str(BACKUP_SCRIPT), "restore", "--backup", str(backup_path), "--target", str(db_path), "--force-overwrite"],
+            capture_output=True, text=True,
+        )
+        assert live_refused.returncode != 0, (
+            f"FIX-01 VIOLATION: Restore succeeded while server held active DB connection! out={live_refused.stdout}"
+        )
+
+        # Also test direct active SQLite WAL connection (idle read + active write transaction) on isolated copy!
+        import sqlite3
+        wal_test_db = temp_dir / "wal-active-test.db"
+        wal_bak_db = temp_dir / "wal-active-bak.db"
+        wc = sqlite3.connect(wal_test_db)
+        wc.execute("PRAGMA journal_mode=WAL;")
+        wc.execute("CREATE TABLE items(id INTEGER PRIMARY KEY, val TEXT);")
+        wc.execute("INSERT INTO items VALUES (1, 'v1');")
+        wc.commit()
+        subprocess.run(
+            [sys.executable, str(BACKUP_SCRIPT), "backup", "--source", str(wal_test_db), "--dest", str(wal_bak_db)],
+            capture_output=True, text=True, check=True,
+        )
+        wc.execute("INSERT INTO items VALUES (2, 'v2_after_backup');")
+        wc.commit()
+        assert wc.execute("SELECT COUNT(*) FROM items;").fetchone()[0] == 2
+        # Active idle WAL connection -> restore MUST refuse without unlinking WAL/SHM!
+        idle_refused = subprocess.run(
+            [sys.executable, str(BACKUP_SCRIPT), "restore", "--backup", str(wal_bak_db), "--target", str(wal_test_db), "--force-overwrite"],
+            capture_output=True, text=True,
+        )
+        assert idle_refused.returncode != 0, f"FIX-01 VIOLATION: Restore succeeded over open WAL connection! {idle_refused.stdout}"
+        # Active write transaction -> restore MUST refuse and transaction write MUST still commit cleanly!
+        wc.execute("BEGIN IMMEDIATE;")
+        wc.execute("INSERT INTO items VALUES (3, 'v3_in_tx');")
+        tx_refused = subprocess.run(
+            [sys.executable, str(BACKUP_SCRIPT), "restore", "--backup", str(wal_bak_db), "--target", str(wal_test_db), "--force-overwrite"],
+            capture_output=True, text=True,
+        )
+        assert tx_refused.returncode != 0, "FIX-01 VIOLATION: Restore succeeded during active WAL write transaction!"
+        wc.commit()
+        wc.close()
+        # Verify v3 persisted cleanly because refused restore did NOT unlink WAL/SHM
+        chk = sqlite3.connect(wal_test_db)
+        assert chk.execute("SELECT COUNT(*) FROM items;").fetchone()[0] == 3
+        chk.close()
+        # Now that ALL connections are closed (offline boundary), restore succeeds cleanly!
+        off_ok = subprocess.run(
+            [sys.executable, str(BACKUP_SCRIPT), "restore", "--backup", str(wal_bak_db), "--target", str(wal_test_db), "--force-overwrite"],
+            capture_output=True, text=True, check=True,
+        )
+        off_info = json.loads(off_ok.stdout)
+        assert off_info["verified"] is True and off_info["tableCounts"]["items"] == 1
+
+        # Restore main backup into fresh isolated target
         subprocess.run(
             [sys.executable, str(BACKUP_SCRIPT), "restore", "--backup", str(backup_path), "--target", str(restored_path)],
             capture_output=True, text=True, check=True,
@@ -264,14 +324,18 @@ def main():
         )
         assert refused.returncode != 0, "Restore MUST refuse overwriting existing DB without --force-overwrite"
 
-        # With --force-overwrite -> succeeds and creates automatic pre-restore safety snapshot!
-        forced = subprocess.run(
+        # Two rapid back-to-back --force-overwrite restores MUST produce unique non-colliding safety snapshots!
+        forced1 = json.loads(subprocess.run(
             [sys.executable, str(BACKUP_SCRIPT), "restore", "--backup", str(backup_path), "--target", str(restored_path), "--force-overwrite"],
             capture_output=True, text=True, check=True,
-        )
-        forced_info = json.loads(forced.stdout)
-        assert forced_info["verified"] is True and forced_info["preRestoreSnapshot"] is not None
-        assert Path(forced_info["preRestoreSnapshot"]).is_file()
+        ).stdout)
+        forced2 = json.loads(subprocess.run(
+            [sys.executable, str(BACKUP_SCRIPT), "restore", "--backup", str(backup_path), "--target", str(restored_path), "--force-overwrite"],
+            capture_output=True, text=True, check=True,
+        ).stdout)
+        assert forced1["verified"] is True and forced2["verified"] is True
+        assert forced1["preRestoreSnapshot"] != forced2["preRestoreSnapshot"], "Safety snapshot filenames must never collide!"
+        assert Path(forced1["preRestoreSnapshot"]).is_file() and Path(forced2["preRestoreSnapshot"]).is_file()
 
         # Start fresh server against the RESTORED database and confirm 100% of sessions, readings & reminders survived!
         stop_server(proc)
@@ -285,7 +349,7 @@ def main():
         st, rems = p1_restored.req("GET", "/api/v1/reminders")
         assert st == 200 and len(rems["items"]) == 1 and rems["items"][0]["title"] == "تذكير P26 معدّل"
         assert rems["items"][0]["status"] == "snoozed"
-        print("[PASS] 3. P26-G4 online WAL-safe SQLite backup, SHA-256 verification, overwrite guard, restore & restart continuity verified")
+        print("[PASS] 3. P26-G4/R01 online WAL-safe backup, overwrite guard, offline exclusive restore enforcement, unique snapshots & restart continuity verified")
         print("PASS: P26 System Reliability, Capacity & Recovery smoke suite verified")
     finally:
         stop_server(proc)

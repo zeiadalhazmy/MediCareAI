@@ -3099,3 +3099,176 @@ test('P26 (G0 & G3): authoritative conversation busy state (thinking + processin
   assert.equal(g.progress().results.heartRateBpm, 75);
   assert.equal(g.progress().results.spo2Percent, 98);
 });
+
+test('P26-R01 (FIX-02): reminder delivery acknowledges ONLY after actual audio playback starts and releases on decode/suspend/cancel/disconnect/stale callbacks', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { createCloudSpeechPlayer } = await import('../../src/MediCareAI.Api/wwwroot/js/cloudSpeech.js');
+  const { createReminderDeliveryTracker } = await import('../../src/MediCareAI.Api/wwwroot/js/reminderDelivery.js');
+
+  // Static invariant: onAudioChunk in app.js MUST NEVER acknowledge reminder delivery upon chunk arrival.
+  const appSrc = readFileSync(new URL('../../src/MediCareAI.Api/wwwroot/js/app.js', import.meta.url), 'utf8');
+  const chunkBlock = appSrc.match(/onAudioChunk:\s*\([^)]*\)\s*=>\s*\{[\s\S]*?\n\s*\},/);
+  assert.ok(chunkBlock, 'Expected onAudioChunk handler in app.js');
+  assert.equal(/confirmPlaybackStarted|ackReminderDelivery|pendingReminderDelivery/.test(chunkBlock[0]), false,
+    'FIX-02 VIOLATION: onAudioChunk must not acknowledge reminder delivery before audio decoding/playback');
+
+  // 1. Invalid WAV bytes -> decode fails -> { acks: 0, starts: 0, errors: 1, releases: 1 }!
+  {
+    let acks = 0, starts = 0, errors = 0, releases = 0;
+    const tracker = createReminderDeliveryTracker();
+    const fakeHost = {
+      AudioContext: class {
+        constructor() { this.state = 'running'; this.currentTime = 0; }
+        resume() { return Promise.resolve(); }
+        createAnalyser() { return { fftSize: 512, connect() {} }; }
+        decodeAudioData() { return Promise.reject(new Error('invalid_wav_bytes')); }
+      },
+      setTimeout, clearTimeout,
+    };
+    const player = createCloudSpeechPlayer(async () => new ArrayBuffer(0), fakeHost);
+    tracker.arm({
+      reservationToken: 'tok-invalid-wav',
+      reminderIds: ['rem-1'],
+      speakToken: 10,
+      authEpoch: 1,
+      onAck: () => { acks++; },
+      onRelease: () => { releases++; },
+    });
+    tracker.bindTurn({ speakToken: 10, authEpoch: 1, turnId: 99 });
+    const streamTok = player.beginStream({
+      onStart: () => { starts++; tracker.confirmPlaybackStarted({ speakToken: 10, authEpoch: 1, turnId: 99 }); },
+      onError: (e) => { errors++; tracker.abort({ speakToken: 10, authEpoch: 1, turnId: 99, reason: e.message }); },
+    });
+    // Use >=44-byte invalid WAV payload so enqueueWavBuffer enters decodeAudioData() and fails decoding.
+    player.enqueueWavBuffer(new Uint8Array(64).buffer, streamTok, { index: 0, text: 'تذكير' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual({ acks, starts, errors, releases }, { acks: 0, starts: 0, errors: 1, releases: 1 });
+  }
+
+  // 2. Suspended AudioContext -> cannot resume -> { acks: 0, starts: 0, errors: 1, releases: 1 }!
+  {
+    let acks = 0, starts = 0, errors = 0, releases = 0;
+    const tracker = createReminderDeliveryTracker();
+    const fakeHost = {
+      AudioContext: class {
+        constructor() { this.state = 'suspended'; this.currentTime = 0; }
+        resume() { return Promise.resolve(); } // stays suspended (autoplay blocked)
+        createAnalyser() { return { fftSize: 512, connect() {} }; }
+        decodeAudioData() { return Promise.resolve({ duration: 0.5 }); }
+      },
+      setTimeout, clearTimeout,
+    };
+    const player = createCloudSpeechPlayer(async () => new ArrayBuffer(0), fakeHost);
+    tracker.arm({
+      reservationToken: 'tok-suspended',
+      reminderIds: ['rem-2'],
+      speakToken: 11,
+      authEpoch: 1,
+      onAck: () => { acks++; },
+      onRelease: () => { releases++; },
+    });
+    tracker.bindTurn({ speakToken: 11, authEpoch: 1, turnId: 100 });
+    const streamTok = player.beginStream({
+      onStart: () => { starts++; tracker.confirmPlaybackStarted({ speakToken: 11, authEpoch: 1, turnId: 100 }); },
+      onError: (e) => { errors++; tracker.abort({ speakToken: 11, authEpoch: 1, turnId: 100, reason: e.message }); },
+    });
+    player.enqueueWavBuffer(new Uint8Array(64).buffer, streamTok, { index: 0, text: 'تذكير' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual({ acks, starts, errors, releases }, { acks: 0, starts: 0, errors: 1, releases: 1 });
+  }
+
+  // 3. Interrupted playback / connection loss before decode finishes -> { acks: 0, releases: 1 }!
+  {
+    let acks = 0, releases = 0;
+    let resolveDecode;
+    const tracker = createReminderDeliveryTracker();
+    const fakeHost = {
+      AudioContext: class {
+        constructor() { this.state = 'running'; this.currentTime = 0; }
+        resume() { return Promise.resolve(); }
+        createAnalyser() { return { fftSize: 512, connect() {} }; }
+        decodeAudioData() { return new Promise((res) => { resolveDecode = res; }); }
+        createBufferSource() { return { connect() {}, start() {} }; }
+      },
+      setTimeout, clearTimeout,
+    };
+    const player = createCloudSpeechPlayer(async () => new ArrayBuffer(0), fakeHost);
+    tracker.arm({
+      reservationToken: 'tok-interrupted',
+      reminderIds: ['rem-3'],
+      speakToken: 12,
+      authEpoch: 2,
+      onAck: () => { acks++; },
+      onRelease: () => { releases++; },
+    });
+    tracker.bindTurn({ speakToken: 12, authEpoch: 2, turnId: 101 });
+    const streamTok = player.beginStream({
+      onStart: () => { tracker.confirmPlaybackStarted({ speakToken: 12, authEpoch: 2, turnId: 101 }); },
+      onError: () => { tracker.abort({ speakToken: 12, authEpoch: 2, turnId: 101, reason: 'err' }); },
+    });
+    player.enqueueWavBuffer(new Uint8Array(64).buffer, streamTok);
+    // Simulate emergency preemption / WS connection loss BEFORE decodeAudioData resolves!
+    player.stop();
+    tracker.abort({ force: true, reason: 'ws_closed' });
+    resolveDecode?.({ duration: 0.5 });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepEqual({ acks, releases }, { acks: 0, releases: 1 });
+  }
+
+  // 4. Normal valid playback + duplicate & stale callbacks (wrong turn/token/epoch) -> acks ONCE and never touches newer reminder!
+  {
+    const ackedTokens = [];
+    const releasedTokens = [];
+    const tracker = createReminderDeliveryTracker();
+    const fakeHost = {
+      AudioContext: class {
+        constructor() { this.state = 'running'; this.currentTime = 0; }
+        resume() { return Promise.resolve(); }
+        createAnalyser() { return { fftSize: 512, connect() {} }; }
+        decodeAudioData() { return Promise.resolve({ duration: 0.25 }); }
+        createBufferSource() { return { connect() {}, start() {} }; }
+      },
+      setTimeout, clearTimeout,
+    };
+    const player = createCloudSpeechPlayer(async () => new ArrayBuffer(0), fakeHost);
+    tracker.arm({
+      reservationToken: 'tok-ok-1',
+      reminderIds: ['rem-4'],
+      speakToken: 20,
+      authEpoch: 3,
+      onAck: (t) => ackedTokens.push(t),
+      onRelease: (t) => releasedTokens.push(t),
+    });
+    tracker.bindTurn({ speakToken: 20, authEpoch: 3, turnId: 200 });
+
+    // Stale callbacks from wrong epoch, wrong speakToken, or wrong turnId MUST be ignored
+    assert.equal(tracker.confirmPlaybackStarted({ speakToken: 20, authEpoch: 2, turnId: 200 }), false);
+    assert.equal(tracker.confirmPlaybackStarted({ speakToken: 19, authEpoch: 3, turnId: 200 }), false);
+    assert.equal(tracker.confirmPlaybackStarted({ speakToken: 20, authEpoch: 3, turnId: 199 }), false);
+    assert.equal(ackedTokens.length, 0);
+
+    const streamTok = player.beginStream({
+      onStart: () => { tracker.confirmPlaybackStarted({ speakToken: 20, authEpoch: 3, turnId: 200 }); },
+      onError: () => { tracker.abort({ speakToken: 20, authEpoch: 3, turnId: 200 }); },
+    });
+    player.enqueueWavBuffer(new Uint8Array(64).buffer, streamTok);
+    await new Promise((r) => setTimeout(r, 30));
+    // Duplicate start callback after ack MUST be ignored
+    assert.equal(tracker.confirmPlaybackStarted({ speakToken: 20, authEpoch: 3, turnId: 200 }), false);
+    assert.deepEqual(ackedTokens, ['tok-ok-1']);
+    assert.deepEqual(releasedTokens, []);
+
+    // Arm a brand-new reminder for next authEpoch; stale abort from old turn MUST NOT release it!
+    tracker.arm({
+      reservationToken: 'tok-ok-2',
+      reminderIds: ['rem-5'],
+      speakToken: 21,
+      authEpoch: 4,
+      onAck: (t) => ackedTokens.push(t),
+      onRelease: (t) => releasedTokens.push(t),
+    });
+    assert.equal(tracker.abort({ speakToken: 20, authEpoch: 3, turnId: 200, reason: 'stale_err' }), false);
+    assert.equal(tracker.getActive()?.reservationToken, 'tok-ok-2');
+    assert.deepEqual(releasedTokens, []);
+  }
+});

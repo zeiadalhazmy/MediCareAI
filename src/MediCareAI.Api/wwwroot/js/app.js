@@ -71,6 +71,7 @@ import {
   formatDueRemindersAnnouncementAr,
   parseReminderVoiceCommand,
 } from './reminderVoiceCommands.js';
+import { createReminderDeliveryTracker } from './reminderDelivery.js';
 
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_MESSAGE_LENGTH = 1000;
@@ -297,7 +298,7 @@ export function mountApp(root, deps = {}) {
   let examSpeakWatchdogId = null;
   let lastSpokenAssistantText = '';
   let examOfferExpiresAtMs = 0;
-  let pendingReminderDelivery = null; // { token, ids, settled }
+  const reminderDelivery = createReminderDeliveryTracker();
   let realtimeRecoveredUntilMs = 0;
   let hadRealtimeInterruption = false;
   let autoFinishInFlightSessionId = null;
@@ -570,6 +571,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function stopTtsOps() {
+    reminderDelivery.abort({ force: true, reason: 'tts_stopped' });
     bargeIn.stop();
     cloudSpeech.stop();
     localSpeech.stop();
@@ -1621,32 +1623,41 @@ export function mountApp(root, deps = {}) {
       priority = SPEECH_PRIORITY.USER_REPLY,
       cacheable = false,
       examRole = null,
-      onPlaybackStarted = null,
-      onPlaybackAborted = null,
+      reminderReservation = null,
     } = {},
   ) {
+    const releaseReservation = (reservation, reason) => {
+      if (!reservation?.token) return;
+      void api.releaseReminderReservation?.(reservation.token, reservation.ids).catch(() => undefined);
+    };
     if (!state.voiceAssistantActive || destroyed) {
-      onPlaybackAborted?.('inactive');
+      releaseReservation(reminderReservation, 'inactive');
       return;
     }
     const opEpoch = authEpoch;
     const modeSeq = ++voiceModeSeq;
     const speakToken = ++speakCycleSeq;
-    let playbackNotified = false;
-    const notifyPlaybackStarted = () => {
-      if (playbackNotified) return;
-      playbackNotified = true;
-      onPlaybackStarted?.();
-    };
-    const notifyPlaybackAborted = (reason) => {
-      if (playbackNotified) return;
-      playbackNotified = true;
-      onPlaybackAborted?.(reason);
-    };
     clearExamSpeakWatchdog();
     clearVoiceResumeTimer();
     if (activeSttOp) cancelListeningOps(false);
     stopTtsOps();
+    if (reminderReservation?.token && Array.isArray(reminderReservation.ids) && reminderReservation.ids.length > 0) {
+      reminderDelivery.arm({
+        reservationToken: reminderReservation.token,
+        reminderIds: reminderReservation.ids,
+        speakToken,
+        authEpoch: opEpoch,
+        onAck: (token, ids) => {
+          if (destroyed || opEpoch !== authEpoch) return;
+          void api.ackReminderDelivery?.(token, ids)
+            .then(() => loadRemindersAndFollowUp(opEpoch))
+            .catch(() => undefined);
+        },
+        onRelease: (token, ids) => {
+          void api.releaseReminderReservation?.(token, ids).catch(() => undefined);
+        },
+      });
+    }
     lastSpokenAssistantText = String(text ?? '');
     pendingWsSpeakToken = null;
     activeExamSpeak = examRole
@@ -1657,7 +1668,7 @@ export function mountApp(root, deps = {}) {
     }
 
     if (state.voiceAssistantMuted) {
-      notifyPlaybackAborted('muted');
+      reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: 'muted' });
       state.voiceCaption = text;
       activeExamSpeak = null;
       if (examRole === 'step_instruction') examGuidance.setInstructionSpeaking?.(false, serverNowMs());
@@ -1685,9 +1696,6 @@ export function mountApp(root, deps = {}) {
       if (examRole) {
         armExamSpeakWatchdog(opEpoch, modeSeq, speakToken, resumeAfter, 25000);
       }
-      if (onPlaybackStarted) {
-        pendingReminderDelivery = { onStart: notifyPlaybackStarted, onAbort: notifyPlaybackAborted, speakToken };
-      }
       voiceSocket.speakLocal(text, allowCloud);
       return;
     }
@@ -1697,7 +1705,7 @@ export function mountApp(root, deps = {}) {
     const useCloud = !useLocalWorkerTts && productExperience && allowCloud && state.cloudSpeechConsent &&
       state.capabilities?.cloudSpeechAvailable && isArabic;
     if (!voiceCaps.ttsSupported && !useCloud && !useLocalWorkerTts) {
-      notifyPlaybackAborted('tts_unsupported');
+      reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: 'tts_unsupported' });
       state.voiceCaption = text;
       state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا.';
       finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
@@ -1715,20 +1723,21 @@ export function mountApp(root, deps = {}) {
 
     const finishSpeaking = () => {
       if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
-      notifyPlaybackStarted();
+      // If TTS ended without ever starting audible playback, release instead of falsely acknowledging!
+      reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: 'ended_without_playback' });
       finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
     };
 
     const callbacks = {
       onStart: () => {
         if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
-        notifyPlaybackStarted();
+        reminderDelivery.confirmPlaybackStarted({ speakToken, authEpoch: opEpoch });
         state.voiceAssistantStatus = 'speaking';
         render();
       },
       onSegmentStart: (_idx, segText) => {
         if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
-        notifyPlaybackStarted();
+        reminderDelivery.confirmPlaybackStarted({ speakToken, authEpoch: opEpoch });
         if (segText) {
           state.voiceCaption = segText;
           updateProductRobot();
@@ -1737,7 +1746,7 @@ export function mountApp(root, deps = {}) {
       onEnd: finishSpeaking,
       onError: (err) => {
         if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
-        notifyPlaybackAborted(err?.code ?? 'tts_error');
+        reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: err?.code ?? 'tts_error' });
         state.voiceAssistantError = err?.message ?? 'تعذر تشغيل الصوت حاليًا.';
         recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, speakToken, err?.code ?? 'tts_error');
       },
@@ -2449,10 +2458,13 @@ export function mountApp(root, deps = {}) {
             ? activeExamSpeak.resumeAfter
             : true;
           pendingWsSpeakToken = null;
+          reminderDelivery.bindTurn({ speakToken: mySpeakToken, authEpoch: opEpoch, turnId: myTurn });
           refreshSpeechDiagnostics({ ttsEngine: msg.provider ?? state.speechDiagnostics.ttsEngine, lastFallbackReason: null });
           wsStreamToken = localSpeech.beginStream({
             onStart: () => {
               if (destroyed || opEpoch !== authEpoch || activeWsTurnId !== myTurn) return;
+              // P26-R01 (FIX-02): Acknowledge reminder delivery ONLY when Web Audio decoding succeeded & playback actually started.
+              reminderDelivery.confirmPlaybackStarted({ speakToken: mySpeakToken, authEpoch: opEpoch, turnId: myTurn });
               voiceSocket.setRobotSpeaking(true);
               state.voiceAssistantStatus = 'speaking';
               coordinator.setState('speaking', SPEECH_PRIORITY.USER_REPLY);
@@ -2467,6 +2479,8 @@ export function mountApp(root, deps = {}) {
             },
             onEnd: () => {
               if (destroyed || opEpoch !== authEpoch) return;
+              // If the stream ended without ever decoding/starting audio playback, release any unsettled reminder reservation.
+              reminderDelivery.abort({ speakToken: mySpeakToken, authEpoch: opEpoch, turnId: myTurn, reason: 'stream_ended_without_playback' });
               const trailingUnsent = activeWsTurnId === myTurn ? pendingWsUnsentText : null;
               if (activeWsTurnId === myTurn) activeWsTurnId = null;
               lastFinishedWsTurnId = myTurn;
@@ -2498,6 +2512,7 @@ export function mountApp(root, deps = {}) {
             },
             onError: (err) => {
               if (destroyed || opEpoch !== authEpoch) return;
+              reminderDelivery.abort({ speakToken: mySpeakToken, authEpoch: opEpoch, turnId: myTurn, reason: err?.message ?? 'ws_audio_error' });
               if (activeWsTurnId === myTurn) activeWsTurnId = null;
               lastFinishedWsTurnId = myTurn;
               pendingWsUnsentText = null;
@@ -2518,11 +2533,6 @@ export function mountApp(root, deps = {}) {
         },
         onAudioChunk: (buf, turnId) => {
           if (destroyed || opEpoch !== authEpoch || turnId !== activeWsTurnId || wsStreamToken === null) return;
-          if (pendingReminderDelivery) {
-            const cb = pendingReminderDelivery;
-            pendingReminderDelivery = null;
-            cb.onStart?.();
-          }
           const meta = pendingSegmentMeta.length > 0 ? pendingSegmentMeta.shift() : null;
           localSpeech.enqueueWavBuffer(buf, wsStreamToken, meta);
         },
@@ -2534,11 +2544,7 @@ export function mountApp(root, deps = {}) {
           localSpeech.endStream(wsStreamToken);
         },
         onAudioStop: () => {
-          if (pendingReminderDelivery) {
-            const cb = pendingReminderDelivery;
-            pendingReminderDelivery = null;
-            cb.onAbort?.('audio_stopped');
-          }
+          reminderDelivery.abort({ force: true, reason: 'audio_stopped' });
           localSpeech.stop();
           cloudSpeech.stop();
           voiceSocket.setRobotSpeaking(false);
@@ -2567,29 +2573,27 @@ export function mountApp(root, deps = {}) {
             ? activeExamSpeak.resumeAfter
             : true;
           pendingWsSpeakToken = null;
-          const fallbackDelivery = pendingReminderDelivery;
-          pendingReminderDelivery = null;
           handleSafeTtsFallback(
             text,
             {
               onStart: () => {
-                fallbackDelivery?.onStart?.();
+                reminderDelivery.confirmPlaybackStarted({ speakToken: mySpeakToken, authEpoch: opEpoch });
                 state.voiceAssistantStatus = 'speaking';
                 render();
               },
               onSegmentStart: (_idx, segText) => {
-                fallbackDelivery?.onStart?.();
+                reminderDelivery.confirmPlaybackStarted({ speakToken: mySpeakToken, authEpoch: opEpoch });
                 if (segText) {
                   state.voiceCaption = segText;
                   updateProductRobot();
                 }
               },
               onEnd: () => {
-                fallbackDelivery?.onStart?.();
+                reminderDelivery.abort({ speakToken: mySpeakToken, authEpoch: opEpoch, reason: 'fallback_ended_without_playback' });
                 finishVoiceSpeakingCycle(opEpoch, mySeq, myResumeAfter, mySpeakToken);
               },
               onError: () => {
-                fallbackDelivery?.onAbort?.('tts_fallback_error');
+                reminderDelivery.abort({ speakToken: mySpeakToken, authEpoch: opEpoch, reason: 'tts_fallback_error' });
                 recoverActiveExamSpeakOnFailure(opEpoch, mySeq, mySpeakToken, 'tts_fallback_error');
               },
             },
@@ -2599,11 +2603,7 @@ export function mountApp(root, deps = {}) {
         },
         onError: (msg) => {
           if (destroyed || opEpoch !== authEpoch) return;
-          if (pendingReminderDelivery) {
-            const cb = pendingReminderDelivery;
-            pendingReminderDelivery = null;
-            cb.onAbort?.(msg?.code ?? 'ws_error');
-          }
+          reminderDelivery.abort({ force: true, reason: msg?.code ?? 'ws_error' });
           clearExamSpeakWatchdog();
           voiceSocket.setRobotSpeaking(false);
           voiceSocket.setRobotBusy?.(false);
@@ -2635,6 +2635,7 @@ export function mountApp(root, deps = {}) {
         },
         onClose: () => {
           if (destroyed || opEpoch !== authEpoch) return;
+          reminderDelivery.abort({ force: true, reason: 'ws_closed' });
           refreshSpeechDiagnostics({ wssConnected: false });
           if (activeExamSpeak) {
             recoverActiveExamSpeakOnFailure(opEpoch, voiceModeSeq, activeExamSpeak.token, 'ws_closed');
@@ -3254,15 +3255,7 @@ export function mountApp(root, deps = {}) {
           resumeAfter: true,
           allowCloud: productExperience,
           priority: SPEECH_PRIORITY.REMINDER,
-          onPlaybackStarted: () => {
-            if (destroyed || opEpoch !== authEpoch) return;
-            void api.ackReminderDelivery?.(token, reservedIds)
-              .then(() => loadRemindersAndFollowUp(opEpoch))
-              .catch(() => undefined);
-          },
-          onPlaybackAborted: () => {
-            void api.releaseReminderReservation?.(token, reservedIds).catch(() => undefined);
-          },
+          reminderReservation: { token, ids: reservedIds },
         });
         return;
       }

@@ -40,15 +40,16 @@ Replaced the hardcoded global `100`-session ceiling with `SessionCapacityPolicy`
   - Checks TCP port conflicts (`LoopbackPort`, `SpeechPort`, `5443`, `8883`), LAN IPv4/CIDR assignment, OpenSSL + TLS certificate expiry (`-checkend 86400`), local speech venv/model cache presence, and read-only GPU/VRAM status without ever modifying or terminating external processes (e.g., Ollama).
   - Never prints secrets, keys, passwords, or medical data; summarizes readiness explicitly as `READY`, `DEGRADED`, `RECOVERING`, or `UNAVAILABLE`.
   - Verified locally via `start_yaraani.ps1 -CheckOnly -AiProvider Fake -SkipSpeechWorker` -> `READY (errors=0, warnings=0)`.
-- **Safe Online Backup & Restoration (`scripts/backup_restore_sqlite.py`):**
-  - Uses SQLite's online backup API (`sqlite3.Connection.backup`), safe for live WAL databases.
+- **Safe Online Backup & Offline-Enforced Restoration (`scripts/backup_restore_sqlite.py`):**
+  - Uses SQLite's online backup API (`sqlite3.Connection.backup`), safe for live WAL databases, and refuses accidental overwrites of existing backup files unless `--overwrite` is explicitly passed.
   - Runs `PRAGMA integrity_check` and `PRAGMA foreign_key_check`, generates a `.manifest.json` with SHA-256 hash and per-table row counts.
-  - Restore verifies SHA-256 + integrity, refuses to overwrite an existing target DB without `--force-overwrite`, and automatically creates a `.pre-restore-<UTC>.db` safety snapshot before replacing.
-  - Standard rollback/restore procedure:
+  - **Offline restoration boundary (enforced in P26-R01):** Restore requires stopping Yaraani first, acquires exclusive SQLite ownership (`PRAGMA busy_timeout = 0`, `PRAGMA locking_mode = EXCLUSIVE`, `BEGIN EXCLUSIVE`, `PRAGMA wal_checkpoint(TRUNCATE)` with `busy == 0`, and `PRAGMA journal_mode = DELETE`), refuses immediately if ANY active connection holds a WAL/SHM lock, NEVER manually unlinks active WAL/SHM sidecars, saves a unique microsecond+random pre-restore safety snapshot, restores in-place under the exclusive lock, and verifies SHA-256 + integrity + table counts.
+  - Standard backup & offline restore procedure:
     ```powershell
+    # Online backup (safe while Yaraani is running; refuses accidental overwrite without --overwrite):
     python scripts/backup_restore_sqlite.py backup  --source data/medicare.db --dest backups/medicare-20261227.db
     python scripts/backup_restore_sqlite.py verify  --db backups/medicare-20261227.db
-    # Stop server before replacing live DB:
+    # Offline restore (REQUIRED: stop Yaraani server first; tool enforces exclusive ownership):
     python scripts/backup_restore_sqlite.py restore --backup backups/medicare-20261227.db --target data/medicare.db --force-overwrite
     ```
 - **Device & Exam Resilience + Operational UX (G3 & G6):**
