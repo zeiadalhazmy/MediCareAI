@@ -104,4 +104,7 @@ Replaced the hardcoded global `100`-session ceiling with `SessionCapacityPolicy`
 
 ## 6. CI Verification Links
 
-- Recorded upon completion of GitHub Actions CI for this commit.
+- **Verified Code Commit:** `73dcdd17616fe0b0b311e06e3a3119b347af4f27` (**3/3 GitHub Actions workflows green**):
+  - **Backend CI (`pull_request`):** [Run #52122503387](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52122503387) — **success** (17/17 steps incl. `check_architecture.py`, Release build `0 warnings`, `wwwroot.test.mjs` `60/60`, `tests/MediCareAI.Tests`, `p26_reliability_capacity_smoke.py`, `p25`–`p16` smokes, R05 SQLite compat, P09-A TLS/RBAC, and Chromium Playwright E2E verifying `/due/reserve` -> `/due/ack` & reload dedup)
+  - **Backend CI (`push`):** [Run #52122498371](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52122498371) — **success**
+  - **P13 prototype UX (`pull_request`):** [Run #52122503373](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52122503373) — **success**
