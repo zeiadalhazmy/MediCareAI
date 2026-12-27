@@ -547,6 +547,8 @@ def main():
         )
         a_diag = recv_signalr_event(ws_admin, "ReadingReceived")
         assert a_diag["deviceId"] == dev_id and a_diag["heartRateBpm"] == 77 and a_diag.get("sessionId") is None
+        u_diag = recv_signalr_event(ws_user, "ReadingReceived")
+        assert u_diag["deviceId"] == dev_id and u_diag["heartRateBpm"] == 77 and u_diag.get("sessionId") is None
 
         # 8. Logout while WSS is open: invalidates user cookie & aborts ws_user immediately,
         # while the other valid user's open WSS (ws_admin) continues receiving authorized events!
