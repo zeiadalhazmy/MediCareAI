@@ -2043,7 +2043,7 @@ def main() -> int:
         view.locator(".product-nav-home").click()
         view.locator(".product-home").wait_for(state="visible")
         # P27-B01: Verify Weight examination card on Home and kg-only presentation (no pounds)
-        assert view.locator("[data-action='start-scoped-exam'][data-exam-scope='weight']").is_visible(), "Weight examination card must be visible on Home"
+        assert view.locator(".product-home [data-action='start-scoped-exam'][data-exam-scope='weight']").is_visible(), "Weight examination card must be visible on Home"
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Home horizontal overflow"
         # P22-R01 (FIX-03): Exam services must be reachable above the fold on 390x844 mobile
         mobile_services_top = view.evaluate("() => document.querySelector('.product-service-grid')?.getBoundingClientRect().top ?? 9999")
