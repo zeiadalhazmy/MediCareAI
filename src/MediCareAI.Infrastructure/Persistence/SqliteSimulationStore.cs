@@ -350,13 +350,13 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 touch.ExecuteNonQuery();
             }
             tx.Commit();
+            _events?.PublishReading(reading, sessionOwner);
             if (reading.SessionId is null && lastSeenAdvanced)
             {
                 // Preserve non-sensitive device connectivity visibility without broadcasting unattached physiological readings.
                 var status = DeviceConnectionRule.Evaluate(true, effectiveLastSeen, effectiveLastSeen, _deviceOnlineWindow);
                 _events?.PublishDevice(new DeviceInfo(reading.DeviceId, true, effectiveLastSeen, status));
             }
-            _events?.PublishReading(reading, sessionOwner);
             return new IngestAttempt(IngestResult.Accepted, reading);
         }
     }
