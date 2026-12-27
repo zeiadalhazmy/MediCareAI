@@ -13,15 +13,28 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
     private readonly object _gate = new();
     private readonly IRealtimeEventBus? _events;
     private readonly TimeSpan _deviceOnlineWindow;
+    private readonly SessionCapacityPolicy _sessionCapacityPolicy;
 
-    public SqliteSimulationStore(string path, IRealtimeEventBus? events = null, TimeSpan? deviceOnlineWindow = null)
+    public SessionCapacityPolicy SessionCapacityPolicy => _sessionCapacityPolicy;
+
+    public SqliteSimulationStore(
+        string path,
+        IRealtimeEventBus? events = null,
+        TimeSpan? deviceOnlineWindow = null,
+        SessionCapacityPolicy? sessionCapacityPolicy = null)
     {
         _events = events;
         _deviceOnlineWindow = deviceOnlineWindow ?? DeviceConnectionRule.DefaultOnlineWindow;
+        _sessionCapacityPolicy = sessionCapacityPolicy ?? new SessionCapacityPolicy();
         var fullPath = Path.GetFullPath(path);
         Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
         _connectionString = new SqliteConnectionStringBuilder { DataSource = fullPath, ForeignKeys = true }.ToString();
         using var connection = Open();
+        using (var pragmaCmd = connection.CreateCommand())
+        {
+            pragmaCmd.CommandText = "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA busy_timeout = 5000;";
+            pragmaCmd.ExecuteNonQuery();
+        }
         using var cmd = connection.CreateCommand();
         cmd.CommandText = """
             CREATE TABLE IF NOT EXISTS devices (
@@ -87,6 +100,9 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
     {
         var connection = new SqliteConnection(_connectionString);
         connection.Open();
+        using var busy = connection.CreateCommand();
+        busy.CommandText = "PRAGMA busy_timeout = 5000;";
+        busy.ExecuteNonQuery();
         return connection;
     }
 

@@ -3031,3 +3031,71 @@ test('P25 (G0, G3 & G5): shared safety fixtures, reminder voice parser, priority
   const optInNotif = buildSafeBrowserNotificationPayload({ title: 'قياس الحرارة' }, { sensitivePreview: true });
   assert.equal(optInNotif.body.includes('قياس الحرارة'), true);
 });
+
+test('P26 (G0 & G3): authoritative conversation busy state (thinking + processing) and disconnect recovery across every exam phase', async () => {
+  const { canAnnounceProactiveReminders, isConversationActive } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/reminderVoiceCommands.js'
+  );
+  const { createGuidedExamController } = await import('../../src/MediCareAI.Api/wwwroot/js/guidedExam.js');
+
+  // G0-4: Both 'thinking' AND 'processing' (plus active WS turn / TTS / chat request) MUST suppress routine reminders!
+  for (const busyStatus of ['thinking', 'processing', 'speaking', 'confirming', 'listening_user']) {
+    assert.equal(isConversationActive({ voiceStatus: busyStatus }), true, `Expected conversation active for status=${busyStatus}`);
+    assert.equal(
+      canAnnounceProactiveReminders({ proactiveEnabled: true, voiceActive: true, voiceStatus: busyStatus }),
+      false,
+      `Proactive reminders MUST be suppressed during voiceStatus=${busyStatus}`,
+    );
+  }
+  assert.equal(
+    canAnnounceProactiveReminders({ proactiveEnabled: true, voiceActive: true, voiceStatus: 'listening', activeWsTurnId: 42 }),
+    false,
+    'Active WSS turn must suppress routine reminders',
+  );
+  assert.equal(
+    canAnnounceProactiveReminders({ proactiveEnabled: true, voiceActive: true, voiceStatus: 'ready' }),
+    true,
+    'Idle ready state allows proactive reminder reservation',
+  );
+
+  // G3: Disconnect during EVERY examination phase (Step 0 presence, Step 1 temp, Step 2 pulse) preserves accepted measurements & recovers cleanly!
+  const g = createGuidedExamController({ cooldownMs: 15000, stepTimeoutMs: 30000 });
+  const devOn = { deviceId: 'esp-p26', active: true, connectionStatus: 'online' };
+  const devOff = { deviceId: 'esp-p26', active: true, connectionStatus: 'offline' };
+  const sess = { id: 'sess-p26-disc', deviceId: 'esp-p26', status: 'active' };
+  const mk = (sec, fields = {}) => ({
+    id: `p26-r-${sec}`,
+    receivedAtUtc: new Date(sec * 1000).toISOString(),
+    deviceId: 'esp-p26',
+    sessionId: 'sess-p26-disc',
+    objectDetected: true,
+    temperatureC: null,
+    heartRateBpm: null,
+    spo2Percent: null,
+    ...fields,
+  });
+
+  // Phase 0 (presence): disconnect -> reconnect -> presence completes to temperature
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 1000 })?.key, 'presence');
+  assert.equal(g.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 2000 })?.key, 'offline');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 3000 })?.key, 'presence');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(4), nowMs: 4000 }), null);
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(5), nowMs: 5000 })?.key, 'temperature');
+
+  // Phase 1 (temperature): disconnect mid-step -> reconnect -> locks temperature
+  assert.equal(g.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 6000 })?.key, 'offline');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 7000 })?.key, 'temperature');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(8, { temperatureC: 36.5 }), nowMs: 8000 }), null);
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(9, { temperatureC: 36.6 }), nowMs: 9000 })?.key, 'pulse');
+  assert.equal(g.progress().results.temperatureC, 36.6);
+
+  // Phase 2 (pulse): disconnect mid-step -> reconnect -> accepted temperature preserved & pulse/SpO2 completes!
+  assert.equal(g.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 10000 })?.key, 'offline');
+  assert.equal(g.progress().results.temperatureC, 36.6, 'Disconnect during pulse must preserve accepted temperature');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 11000 })?.key, 'pulse');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(12, { heartRateBpm: 74, spo2Percent: 98 }), nowMs: 12000 }), null);
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(13, { heartRateBpm: 75, spo2Percent: 98 }), nowMs: 13000 })?.key, 'complete');
+  assert.equal(g.progress().results.temperatureC, 36.6);
+  assert.equal(g.progress().results.heartRateBpm, 75);
+  assert.equal(g.progress().results.spo2Percent, 98);
+});

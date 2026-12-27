@@ -1956,23 +1956,26 @@ def main() -> int:
             view.locator("#product-avatar").wait_for(state="visible", timeout=10000)
             wait_until(view, lambda: view.evaluate("window.__fakeUtterances.length > 0"), 8.0)
             utts_before_pro = view.evaluate("window.__fakeUtterances.length")
-            with view.expect_response(lambda r: "/api/v1/reminders/due/claim" in r.url and r.request.method == "POST") as claim1_resp:
-                finish_product_tts()
-            assert claim1_resp.value.status == 200
-            assert len(claim1_resp.value.json().get("claimed", [])) == 1
+            with view.expect_response(lambda r: "/api/v1/reminders/due/reserve" in r.url and r.request.method == "POST") as resv1_resp:
+                with view.expect_response(lambda r: "/api/v1/reminders/due/ack" in r.url and r.request.method == "POST") as ack1_resp:
+                    finish_product_tts()
+            assert resv1_resp.value.status == 200
+            assert len(resv1_resp.value.json().get("reserved", [])) == 1
+            assert ack1_resp.value.status == 200
+            assert pro_rem_id in ack1_resp.value.json().get("acknowledgedIds", [])
             wait_until(view, lambda: view.evaluate(f"window.__fakeUtterances.length > {utts_before_pro}"), 6.0)
             assert "تذكير صوتي استباقي للفحص" in view.evaluate("window.__fakeUtterances.at(-1).text")
             finish_product_tts()
 
-            # Reload again -> greeting finishes -> claim MUST return [] and NEVER repeat the due reminder!
+            # Reload again -> greeting finishes -> reserve MUST return [] and NEVER repeat the acknowledged occurrence!
             view.evaluate("sessionStorage.removeItem('medicare_voice_session_greeted')")
             view.reload(wait_until="networkidle")
             view.locator("#product-avatar").wait_for(state="visible", timeout=10000)
             wait_until(view, lambda: view.evaluate("window.__fakeUtterances.length > 0"), 8.0)
-            with view.expect_response(lambda r: "/api/v1/reminders/due/claim" in r.url and r.request.method == "POST") as claim2_resp:
+            with view.expect_response(lambda r: "/api/v1/reminders/due/reserve" in r.url and r.request.method == "POST") as resv2_resp:
                 finish_product_tts()
-            assert claim2_resp.value.status == 200
-            assert len(claim2_resp.value.json().get("claimed", [])) == 0, "Proactive due reminder MUST NOT repeat after reload!"
+            assert resv2_resp.value.status == 200
+            assert len(resv2_resp.value.json().get("reserved", [])) == 0, "Proactive due reminder MUST NOT repeat after reload!"
             wait_until(view, lambda: view.evaluate("window.__fakeRecognitions.length > 0"), 8.0)
             all_utts_after_reload = view.evaluate("window.__fakeUtterances.map((u) => u.text)")
             assert not any("تذكير صوتي استباقي للفحص" in t for t in all_utts_after_reload), (

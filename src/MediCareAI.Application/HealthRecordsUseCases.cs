@@ -18,11 +18,14 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
     public const string EducationalReportDisclaimerAr =
         "تنبيه تعليمي مهم: هذا التقرير صادر عن النموذج الجامعي «يرعاني — نرعاك بين أهلك» لأغراض التوعية والمتابعة الأولية فقط. جميع القياسات تجريبية من حساسات غير معايرة طبيًا، وحرارة السطح لا تعادل حرارة الجسم الأساسية، ولا يُعد هذا التقرير تشخيصًا طبيًا أو بديلًا عن مراجعة الطبيب المختص.";
 
+    public SessionCapacitySnapshot GetSessionCapacity(string ownerUsername) =>
+        store.GetSessionCapacity(OwnershipRule.NormalizeUsername(ownerUsername));
+
     public LatestConfirmedExamResult GetLatestConfirmedExam(string ownerUsername, string? deviceId = null)
     {
         var owner = OwnershipRule.NormalizeUsername(ownerUsername);
         var nowUtc = DateTimeOffset.UtcNow;
-        var ownedSessions = store.Sessions(deviceId, owner, includeUnownedLegacy: false)
+        var ownedSessions = store.Sessions(deviceId, owner, includeUnownedLegacy: false, limit: SessionCapacityPolicy.DefaultHistoryScanLimit)
             .Where(s => string.Equals(s.Status, "completed", StringComparison.OrdinalIgnoreCase) && s.EndedAtUtc.HasValue)
             .OrderByDescending(s => s.EndedAtUtc!.Value)
             .ThenByDescending(s => s.StartedAtUtc)
@@ -69,22 +72,42 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
         var safePage = Math.Max(1, page);
         var safePageSize = Math.Clamp(pageSize, 1, 50);
 
-        var ownedSessions = store.Sessions(deviceId, owner, includeUnownedLegacy: false);
+        var ownedSessions = store.Sessions(deviceId, owner, includeUnownedLegacy: false, limit: SessionCapacityPolicy.DefaultHistoryScanLimit);
         var summaries = store.ListConversationSummaries(owner, null, 100);
         var summariesByExam = BuildSummariesByExam(summaries);
 
-        var projected = new List<HealthExamRecordSummary>(ownedSessions.Count);
-        foreach (var session in ownedSessions)
+        // Pre-filter purely on session metadata before hydrating per-session readings (avoids N+1 on paginated reads).
+        var prefiltered = ownedSessions
+            .Where(session =>
+                (!fromUtc.HasValue || (session.EndedAtUtc ?? session.StartedAtUtc) >= fromUtc.Value) &&
+                (!toUtc.HasValue || session.StartedAtUtc <= toUtc.Value) &&
+                (normalizedType == "all" || string.Equals(ExamScopeRule.Normalize(session.ExamScope), normalizedType, StringComparison.Ordinal)))
+            .OrderByDescending(s => s.EndedAtUtc ?? s.StartedAtUtc)
+            .ThenByDescending(s => s.StartedAtUtc)
+            .ToArray();
+
+        // Fast paginated path: when no status/text filter requires reading-level inspection, slice the page BEFORE loading SessionDetails!
+        if (normalizedStatus == "all" && !hasQuery)
         {
-            if (fromUtc.HasValue && (session.EndedAtUtc ?? session.StartedAtUtc) < fromUtc.Value)
-                continue;
-            if (toUtc.HasValue && session.StartedAtUtc > toUtc.Value)
-                continue;
+            var fastTotal = prefiltered.Length;
+            var fastSkip = (safePage - 1) * safePageSize;
+            var fastSlice = fastSkip >= fastTotal ? [] : prefiltered.Skip(fastSkip).Take(safePageSize).ToArray();
+            var fastItems = new List<HealthExamRecordSummary>(fastSlice.Length);
+            foreach (var session in fastSlice)
+            {
+                var details = store.SessionDetails(session.Id);
+                if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, owner, allowLegacyUnowned: false))
+                    continue;
+                var snapshot = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+                var linked = summariesByExam.GetValueOrDefault(session.Id);
+                fastItems.Add(ProjectSummary(details.Session, snapshot, linked?.Count ?? 0));
+            }
+            return new HealthExamPage(fastItems, fastTotal, safePage, safePageSize, fastSkip + fastItems.Count < fastTotal, nowUtc);
+        }
 
-            var scope = ExamScopeRule.Normalize(session.ExamScope);
-            if (normalizedType != "all" && !string.Equals(scope, normalizedType, StringComparison.Ordinal))
-                continue;
-
+        var projected = new List<HealthExamRecordSummary>(prefiltered.Length);
+        foreach (var session in prefiltered)
+        {
             var details = store.SessionDetails(session.Id);
             if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, owner, allowLegacyUnowned: false))
                 continue;
@@ -102,10 +125,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             projected.Add(item);
         }
 
-        var ordered = projected
-            .OrderByDescending(i => i.EndedAtUtc ?? i.StartedAtUtc)
-            .ThenByDescending(i => i.StartedAtUtc)
-            .ToArray();
+        var ordered = projected.ToArray();
 
         var totalCount = ordered.Length;
         var skip = (safePage - 1) * safePageSize;
@@ -170,7 +190,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             _ => null
         };
 
-        var ownedCompleted = store.Sessions(deviceId, owner, includeUnownedLegacy: false)
+        var ownedCompleted = store.Sessions(deviceId, owner, includeUnownedLegacy: false, limit: SessionCapacityPolicy.DefaultHistoryScanLimit)
             .Where(s => string.Equals(s.Status, "completed", StringComparison.OrdinalIgnoreCase) && s.EndedAtUtc.HasValue)
             .Where(s => cutoffUtc is null || s.EndedAtUtc!.Value >= cutoffUtc.Value)
             .Where(s => normalizedType == "all" || string.Equals(ExamScopeRule.Normalize(s.ExamScope), normalizedType, StringComparison.Ordinal))
@@ -356,7 +376,7 @@ public sealed class HealthRecordsUseCases(ISimulationStore store, TimeSpan stale
             return null;
 
         var anchorTime = current.EndedAtUtc ?? current.StartedAtUtc;
-        var earlierCompleted = store.Sessions(null, owner, includeUnownedLegacy: false)
+        var earlierCompleted = store.Sessions(null, owner, includeUnownedLegacy: false, limit: 200)
             .Where(s => s.Id != current.SessionId &&
                         string.Equals(s.Status, "completed", StringComparison.OrdinalIgnoreCase) &&
                         s.EndedAtUtc.HasValue &&

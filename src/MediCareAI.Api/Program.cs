@@ -42,9 +42,12 @@ builder.WebHost.ConfigureKestrel(o =>
 
 var deviceOnlineSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDICARE_DEVICE_ONLINE_SECONDS") ?? 60, 5, 3600);
 var deviceOnlineWindow = TimeSpan.FromSeconds(deviceOnlineSeconds);
+var sessionCapacityPolicy = SessionCapacityPolicy.CreateClamped(
+    builder.Configuration.GetValue<int?>("MEDICARE_MAX_SESSIONS_PER_OWNER"),
+    builder.Configuration.GetValue<int?>("MEDICARE_MAX_SESSIONS_GLOBAL"));
 
 var realtime = new RealtimeEventBus();
-ISimulationStore store = new SqliteSimulationStore(dbPath, realtime, deviceOnlineWindow);
+ISimulationStore store = new SqliteSimulationStore(dbPath, realtime, deviceOnlineWindow, sessionCapacityPolicy);
 var aiProviderName = builder.Configuration["MEDICARE_AI_PROVIDER"]?.Trim();
 IAiProvider aiProvider;
 if (string.IsNullOrWhiteSpace(aiProviderName) || string.Equals(aiProviderName, "Fake", StringComparison.OrdinalIgnoreCase))
@@ -379,7 +382,22 @@ operatorGroup.MapPost("/simulation/sessions", (HttpContext context, SessionStart
     return result.Status switch
     {
         SessionChange.NotFound => Results.NotFound(),
-        SessionChange.Conflict => Results.Conflict(new { error = "Device inactive, already examining, or simulation session limit reached." }),
+        SessionChange.OwnerCapacityExceeded => Results.Json(
+            new
+            {
+                error = $"Personal examination session limit reached ({store.SessionCapacityPolicy.MaxSessionsPerOwner}). Existing records are preserved.",
+                code = "owner_session_capacity_exceeded",
+                maxSessionsPerOwner = store.SessionCapacityPolicy.MaxSessionsPerOwner
+            },
+            statusCode: StatusCodes.Status429TooManyRequests),
+        SessionChange.GlobalCapacityExceeded => Results.Json(
+            new
+            {
+                error = "Global examination storage safety ceiling reached. Existing records are preserved.",
+                code = "global_session_capacity_exceeded"
+            },
+            statusCode: StatusCodes.Status429TooManyRequests),
+        SessionChange.Conflict => Results.Conflict(new { error = "Device is inactive or already has an active examination session." }),
         _ => Results.Created("/api/v1/simulation/sessions/" + result.Session!.Id, result.Session)
     };
 });
@@ -424,6 +442,12 @@ operatorGroup.MapGet("/health-records/latest-confirmed", (HttpContext context, s
         return Results.BadRequest(new { error = "Invalid deviceId." });
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     return Results.Ok(records.GetLatestConfirmedExam(actor.Username, deviceId));
+});
+
+operatorGroup.MapGet("/health-records/capacity", (HttpContext context, HealthRecordsUseCases records) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(records.GetSessionCapacity(actor.Username));
 });
 
 operatorGroup.MapGet("/health-records/exams", (
@@ -524,6 +548,24 @@ operatorGroup.MapPost("/reminders/due/claim", (HttpContext context, ClaimDueRemi
     return Results.Ok(reminders.ClaimDueReminders(actor.Username, input?.ReminderIds));
 });
 
+operatorGroup.MapPost("/reminders/due/reserve", (HttpContext context, ReserveDueRemindersRequest? input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(reminders.ReserveDueReminders(actor.Username, input?.ReminderIds, input?.ReservationSeconds));
+});
+
+operatorGroup.MapPost("/reminders/due/ack", (HttpContext context, AckReminderDeliveryRequest input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(reminders.AcknowledgeReminderDelivery(actor.Username, input.ReservationToken, input.ReminderIds));
+});
+
+operatorGroup.MapPost("/reminders/due/release", (HttpContext context, ReleaseReminderReservationRequest input, RemindersAndFollowUpUseCases reminders) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(reminders.ReleaseReminderReservation(actor.Username, input.ReservationToken, input.ReminderIds));
+});
+
 operatorGroup.MapPost("/reminders", (HttpContext context, CreateReminderRequest input, RemindersAndFollowUpUseCases reminders) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
@@ -544,6 +586,7 @@ operatorGroup.MapPut("/reminders/{id:guid}", (HttpContext context, Guid id, Upda
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     var outcome = reminders.UpdateReminder(actor.Username, id, input);
     if (outcome.NotFound) return Results.NotFound(new { error = "Reminder not found." });
+    if (outcome.VersionConflict) return Results.Conflict(new { error = "Reminder was modified concurrently. Refresh and retry.", code = "reminder_version_conflict" });
     if (!outcome.Success) return Results.ValidationProblem(outcome.ValidationErrors!);
     return Results.Ok(outcome.Reminder);
 });

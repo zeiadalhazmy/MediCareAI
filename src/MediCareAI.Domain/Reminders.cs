@@ -27,7 +27,11 @@ public sealed record PersonalReminder(
     string? LinkedSymptom,
     string? IdempotencyKey,
     DateTimeOffset CreatedAtUtc,
-    DateTimeOffset UpdatedAtUtc);
+    DateTimeOffset UpdatedAtUtc,
+    int Version = 1,
+    DateTimeOffset? ReservedUntilUtc = null,
+    string? ReservedToken = null,
+    string? AnnouncedOccurrenceKey = null);
 
 public sealed record ReminderListResponse(
     IReadOnlyList<PersonalReminder> Items,
@@ -38,6 +42,17 @@ public sealed record ReminderListResponse(
 public sealed record ReminderDueClaimResult(
     IReadOnlyList<PersonalReminder> Claimed,
     int TotalDueCount,
+    DateTimeOffset ServerTimeUtc);
+
+public sealed record ReminderReservationResult(
+    string? ReservationToken,
+    DateTimeOffset? ExpiresAtUtc,
+    IReadOnlyList<PersonalReminder> Reserved,
+    int TotalDueCount,
+    DateTimeOffset ServerTimeUtc);
+
+public sealed record ReminderDeliveryAckResult(
+    IReadOnlyList<Guid> AcknowledgedIds,
     DateTimeOffset ServerTimeUtc);
 
 public sealed record SymptomFollowUpCheckIn(
@@ -226,6 +241,9 @@ public static class ReminderScheduleRule
     public static DateTimeOffset EffectiveDueAtUtc(PersonalReminder reminder) =>
         reminder.SnoozedUntilUtc ?? reminder.NextDueAtUtc;
 
+    public static string BuildOccurrenceKey(PersonalReminder reminder) =>
+        EffectiveDueAtUtc(reminder).ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
+
     public static bool IsDueAt(PersonalReminder reminder, DateTimeOffset nowUtc)
     {
         if (!reminder.Enabled) return false;
@@ -236,8 +254,17 @@ public static class ReminderScheduleRule
     public static bool IsUnannouncedDueAt(PersonalReminder reminder, DateTimeOffset nowUtc)
     {
         if (!IsDueAt(reminder, nowUtc)) return false;
+        var occurrenceKey = BuildOccurrenceKey(reminder);
+        if (string.Equals(reminder.AnnouncedOccurrenceKey, occurrenceKey, StringComparison.Ordinal))
+            return false;
         var effectiveDue = EffectiveDueAtUtc(reminder);
         return !reminder.LastAnnouncedAtUtc.HasValue || reminder.LastAnnouncedAtUtc.Value < effectiveDue;
+    }
+
+    public static bool IsReservableDueAt(PersonalReminder reminder, DateTimeOffset nowUtc)
+    {
+        if (!IsUnannouncedDueAt(reminder, nowUtc)) return false;
+        return !reminder.ReservedUntilUtc.HasValue || reminder.ReservedUntilUtc.Value <= nowUtc;
     }
 
     /// <summary>

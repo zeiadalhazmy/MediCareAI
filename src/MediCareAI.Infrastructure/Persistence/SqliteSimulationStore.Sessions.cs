@@ -32,7 +32,11 @@ public sealed partial class SqliteSimulationStore
         cmd.ExecuteNonQuery();
         EnsureSessionOwnershipColumns(connection);
         using var idxCmd = connection.CreateCommand();
-        idxCmd.CommandText = "CREATE INDEX IF NOT EXISTS ix_exam_sessions_owner_started ON exam_sessions(owner_username, started_utc DESC);";
+        idxCmd.CommandText = """
+            CREATE INDEX IF NOT EXISTS ix_exam_sessions_owner_started ON exam_sessions(owner_username, started_utc DESC);
+            CREATE INDEX IF NOT EXISTS ix_exam_sessions_owner_status_ended ON exam_sessions(owner_username, status, ended_utc DESC);
+            CREATE INDEX IF NOT EXISTS ix_exam_sessions_device_status ON exam_sessions(device_id, status);
+            """;
         idxCmd.ExecuteNonQuery();
     }
 
@@ -105,14 +109,45 @@ public sealed partial class SqliteSimulationStore
                 if (active is null) return (SessionChange.NotFound, null);
                 if (Convert.ToInt64(active) != 1) return (SessionChange.Conflict, null);
             }
+
+            // Prevent duplicate active sessions AND cross-user conflicts on a shared ESP32 device.
+            using (var activeCmd = Command(connection,
+                "SELECT 1 FROM exam_sessions WHERE device_id=$device AND status='active' LIMIT 1;",
+                ("$device", deviceId)))
+            {
+                activeCmd.Transaction = tx;
+                if (activeCmd.ExecuteScalar() is not null)
+                    return (SessionChange.Conflict, null);
+            }
+
             var normalizedOwner = ownerUsername is null ? null : OwnershipRule.NormalizeUsername(ownerUsername);
+
+            // Atomic per-owner capacity check (never silently deletes old records).
+            if (normalizedOwner is not null)
+            {
+                using var ownerCountCmd = Command(connection,
+                    "SELECT COUNT(*) FROM exam_sessions WHERE owner_username=$owner;",
+                    ("$owner", normalizedOwner));
+                ownerCountCmd.Transaction = tx;
+                var ownerCount = Convert.ToInt64(ownerCountCmd.ExecuteScalar());
+                if (ownerCount >= _sessionCapacityPolicy.MaxSessionsPerOwner)
+                    return (SessionChange.OwnerCapacityExceeded, null);
+            }
+
+            // Atomic global resource safety ceiling (includes legacy unattributed sessions).
+            using (var globalCountCmd = Command(connection, "SELECT COUNT(*) FROM exam_sessions;"))
+            {
+                globalCountCmd.Transaction = tx;
+                var globalCount = Convert.ToInt64(globalCountCmd.ExecuteScalar());
+                if (globalCount >= _sessionCapacityPolicy.MaxSessionsGlobal)
+                    return (SessionChange.GlobalCapacityExceeded, null);
+            }
+
             var normalizedScope = ExamScopeRule.Normalize(examScope);
             var session = new ExamSession(Guid.NewGuid(), deviceId, "active", DateTimeOffset.UtcNow, null, "simulation", normalizedOwner, normalizedScope);
             using var cmd = Command(connection, """
                 INSERT INTO exam_sessions(id,device_id,status,started_utc,owner_username,exam_scope)
-                SELECT $id,$device,'active',$now,$owner,$scope
-                WHERE (SELECT COUNT(*) FROM exam_sessions) < 100
-                AND NOT EXISTS(SELECT 1 FROM exam_sessions WHERE device_id=$device AND status='active');
+                VALUES($id,$device,'active',$now,$owner,$scope);
                 """,
                 ("$id", session.Id.ToString("D")),
                 ("$device", deviceId),
@@ -125,6 +160,23 @@ public sealed partial class SqliteSimulationStore
             _events?.PublishSession(session);
             return (SessionChange.Success, session);
         }
+    }
+
+    public SessionCapacitySnapshot GetSessionCapacity(string ownerUsername)
+    {
+        var normalized = OwnershipRule.NormalizeUsername(ownerUsername);
+        using var connection = Open();
+        using var ownerCmd = Command(connection,
+            "SELECT COUNT(*) FROM exam_sessions WHERE owner_username=$owner;",
+            ("$owner", normalized));
+        var ownerCount = (int)Convert.ToInt64(ownerCmd.ExecuteScalar());
+
+        using var globalCmd = Command(connection, "SELECT COUNT(*) FROM exam_sessions;");
+        var globalCount = (int)Convert.ToInt64(globalCmd.ExecuteScalar());
+
+        var remaining = Math.Max(0, _sessionCapacityPolicy.MaxSessionsPerOwner - ownerCount);
+        var globalReached = globalCount >= _sessionCapacityPolicy.MaxSessionsGlobal;
+        return new SessionCapacitySnapshot(ownerCount, _sessionCapacityPolicy.MaxSessionsPerOwner, remaining, globalReached);
     }
 
     public (SessionChange Status, ExamSession? Session) EndSession(Guid id, string outcome)
@@ -180,7 +232,7 @@ public sealed partial class SqliteSimulationStore
         return cmd.ExecuteNonQuery() == 1;
     }
 
-    public IReadOnlyList<ExamSession> Sessions(string? deviceId, string? ownerUsername = null, bool includeUnownedLegacy = false)
+    public IReadOnlyList<ExamSession> Sessions(string? deviceId, string? ownerUsername = null, bool includeUnownedLegacy = false, int? limit = null)
     {
         using var connection = Open();
         var conditions = new List<string>();
@@ -201,7 +253,13 @@ public sealed partial class SqliteSimulationStore
         }
 
         var where = conditions.Count > 0 ? " WHERE " + string.Join(" AND ", conditions) : "";
-        var sql = $"SELECT id,device_id,status,started_utc,ended_utc,owner_username,exam_scope FROM exam_sessions{where} ORDER BY started_utc DESC,id;";
+        var limitClause = "";
+        if (limit.HasValue)
+        {
+            limitClause = " LIMIT $limit";
+            parameters.Add(("$limit", Math.Clamp(limit.Value, 1, 10_000)));
+        }
+        var sql = $"SELECT id,device_id,status,started_utc,ended_utc,owner_username,exam_scope FROM exam_sessions{where} ORDER BY started_utc DESC,id{limitClause};";
         using var cmd = Command(connection, sql, parameters.ToArray());
         using var reader = cmd.ExecuteReader();
         var sessions = new List<ExamSession>();

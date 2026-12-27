@@ -297,6 +297,9 @@ export function mountApp(root, deps = {}) {
   let examSpeakWatchdogId = null;
   let lastSpokenAssistantText = '';
   let examOfferExpiresAtMs = 0;
+  let pendingReminderDelivery = null; // { token, ids, settled }
+  let realtimeRecoveredUntilMs = 0;
+  let hadRealtimeInterruption = false;
   let autoFinishInFlightSessionId = null;
   const autoFinishedSessionIds = new Set();
   const deviceOnlineStateById = new Map();
@@ -1618,12 +1621,28 @@ export function mountApp(root, deps = {}) {
       priority = SPEECH_PRIORITY.USER_REPLY,
       cacheable = false,
       examRole = null,
+      onPlaybackStarted = null,
+      onPlaybackAborted = null,
     } = {},
   ) {
-    if (!state.voiceAssistantActive || destroyed) return;
+    if (!state.voiceAssistantActive || destroyed) {
+      onPlaybackAborted?.('inactive');
+      return;
+    }
     const opEpoch = authEpoch;
     const modeSeq = ++voiceModeSeq;
     const speakToken = ++speakCycleSeq;
+    let playbackNotified = false;
+    const notifyPlaybackStarted = () => {
+      if (playbackNotified) return;
+      playbackNotified = true;
+      onPlaybackStarted?.();
+    };
+    const notifyPlaybackAborted = (reason) => {
+      if (playbackNotified) return;
+      playbackNotified = true;
+      onPlaybackAborted?.(reason);
+    };
     clearExamSpeakWatchdog();
     clearVoiceResumeTimer();
     if (activeSttOp) cancelListeningOps(false);
@@ -1638,6 +1657,7 @@ export function mountApp(root, deps = {}) {
     }
 
     if (state.voiceAssistantMuted) {
+      notifyPlaybackAborted('muted');
       state.voiceCaption = text;
       activeExamSpeak = null;
       if (examRole === 'step_instruction') examGuidance.setInstructionSpeaking?.(false, serverNowMs());
@@ -1665,6 +1685,9 @@ export function mountApp(root, deps = {}) {
       if (examRole) {
         armExamSpeakWatchdog(opEpoch, modeSeq, speakToken, resumeAfter, 25000);
       }
+      if (onPlaybackStarted) {
+        pendingReminderDelivery = { onStart: notifyPlaybackStarted, onAbort: notifyPlaybackAborted, speakToken };
+      }
       voiceSocket.speakLocal(text, allowCloud);
       return;
     }
@@ -1674,6 +1697,7 @@ export function mountApp(root, deps = {}) {
     const useCloud = !useLocalWorkerTts && productExperience && allowCloud && state.cloudSpeechConsent &&
       state.capabilities?.cloudSpeechAvailable && isArabic;
     if (!voiceCaps.ttsSupported && !useCloud && !useLocalWorkerTts) {
+      notifyPlaybackAborted('tts_unsupported');
       state.voiceCaption = text;
       state.voiceAssistantError = 'المتصفح لا يدعم النطق الصوتي؛ يظهر الرد نصيًا.';
       finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
@@ -1691,17 +1715,20 @@ export function mountApp(root, deps = {}) {
 
     const finishSpeaking = () => {
       if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
+      notifyPlaybackStarted();
       finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
     };
 
     const callbacks = {
       onStart: () => {
         if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
+        notifyPlaybackStarted();
         state.voiceAssistantStatus = 'speaking';
         render();
       },
       onSegmentStart: (_idx, segText) => {
         if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
+        notifyPlaybackStarted();
         if (segText) {
           state.voiceCaption = segText;
           updateProductRobot();
@@ -1710,6 +1737,7 @@ export function mountApp(root, deps = {}) {
       onEnd: finishSpeaking,
       onError: (err) => {
         if (destroyed || opEpoch !== authEpoch || activeTtsOp?.opId !== opId || speakToken !== speakCycleSeq) return;
+        notifyPlaybackAborted(err?.code ?? 'tts_error');
         state.voiceAssistantError = err?.message ?? 'تعذر تشغيل الصوت حاليًا.';
         recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, speakToken, err?.code ?? 'tts_error');
       },
@@ -2490,6 +2518,11 @@ export function mountApp(root, deps = {}) {
         },
         onAudioChunk: (buf, turnId) => {
           if (destroyed || opEpoch !== authEpoch || turnId !== activeWsTurnId || wsStreamToken === null) return;
+          if (pendingReminderDelivery) {
+            const cb = pendingReminderDelivery;
+            pendingReminderDelivery = null;
+            cb.onStart?.();
+          }
           const meta = pendingSegmentMeta.length > 0 ? pendingSegmentMeta.shift() : null;
           localSpeech.enqueueWavBuffer(buf, wsStreamToken, meta);
         },
@@ -2501,6 +2534,11 @@ export function mountApp(root, deps = {}) {
           localSpeech.endStream(wsStreamToken);
         },
         onAudioStop: () => {
+          if (pendingReminderDelivery) {
+            const cb = pendingReminderDelivery;
+            pendingReminderDelivery = null;
+            cb.onAbort?.('audio_stopped');
+          }
           localSpeech.stop();
           cloudSpeech.stop();
           voiceSocket.setRobotSpeaking(false);
@@ -2529,18 +2567,31 @@ export function mountApp(root, deps = {}) {
             ? activeExamSpeak.resumeAfter
             : true;
           pendingWsSpeakToken = null;
+          const fallbackDelivery = pendingReminderDelivery;
+          pendingReminderDelivery = null;
           handleSafeTtsFallback(
             text,
             {
-              onStart: () => { state.voiceAssistantStatus = 'speaking'; render(); },
+              onStart: () => {
+                fallbackDelivery?.onStart?.();
+                state.voiceAssistantStatus = 'speaking';
+                render();
+              },
               onSegmentStart: (_idx, segText) => {
+                fallbackDelivery?.onStart?.();
                 if (segText) {
                   state.voiceCaption = segText;
                   updateProductRobot();
                 }
               },
-              onEnd: () => finishVoiceSpeakingCycle(opEpoch, mySeq, myResumeAfter, mySpeakToken),
-              onError: () => recoverActiveExamSpeakOnFailure(opEpoch, mySeq, mySpeakToken, 'tts_fallback_error'),
+              onEnd: () => {
+                fallbackDelivery?.onStart?.();
+                finishVoiceSpeakingCycle(opEpoch, mySeq, myResumeAfter, mySpeakToken);
+              },
+              onError: () => {
+                fallbackDelivery?.onAbort?.('tts_fallback_error');
+                recoverActiveExamSpeakOnFailure(opEpoch, mySeq, mySpeakToken, 'tts_fallback_error');
+              },
             },
             reason,
             voiceCaps,
@@ -2548,6 +2599,11 @@ export function mountApp(root, deps = {}) {
         },
         onError: (msg) => {
           if (destroyed || opEpoch !== authEpoch) return;
+          if (pendingReminderDelivery) {
+            const cb = pendingReminderDelivery;
+            pendingReminderDelivery = null;
+            cb.onAbort?.(msg?.code ?? 'ws_error');
+          }
           clearExamSpeakWatchdog();
           voiceSocket.setRobotSpeaking(false);
           voiceSocket.setRobotBusy?.(false);
@@ -2925,6 +2981,13 @@ export function mountApp(root, deps = {}) {
     void realtime.start({
       onStatusChange: (status, detail) => {
         if (destroyed || hubEpoch !== authEpoch) return;
+        if (status === 'reconnecting' || status === 'disconnected') {
+          hadRealtimeInterruption = true;
+        } else if (status === 'connected' && hadRealtimeInterruption) {
+          hadRealtimeInterruption = false;
+          realtimeRecoveredUntilMs = Date.now() + 4500;
+          setTimeout(() => { if (!destroyed) render(); }, 4600);
+        }
         state.realtimeStatus = status;
         state.realtimeDetail = detail ?? '';
         render();
@@ -3141,44 +3204,74 @@ export function mountApp(root, deps = {}) {
     }
   }
 
-  async function maybeAnnounceProactiveReminders(opEpoch = authEpoch, reminderIds = null) {
-    if (destroyed || opEpoch !== authEpoch || proactiveClaimInFlight) return;
-    if (typeof api.claimDueReminders !== 'function') return;
-
-    const allowed = canAnnounceProactiveReminders({
+  function checkProactiveReminderPriority() {
+    return canAnnounceProactiveReminders({
       proactiveEnabled: Boolean(state.userPreferences?.proactiveRemindersEnabled),
       voiceActive: Boolean(state.voiceAssistantActive),
       voiceMuted: Boolean(state.voiceAssistantMuted),
       emergencyActive: Boolean(state.voiceEmergencyActive),
       activeExam: Boolean(activeSession()),
       micExamSuspended: micSuspension.isExamSuspended(),
-      voiceThinking: state.voiceAssistantStatus === 'thinking',
-      voiceSpeaking: state.voiceAssistantStatus === 'speaking',
+      voiceStatus: state.voiceAssistantStatus,
       hasActiveRequest: Boolean(state.sendingSessionId || examStartInFlight),
+      activeWsTurnId,
+      activeTtsOp,
+      pendingWsSpeakToken,
     });
-    if (!allowed) return;
+  }
+
+  async function maybeAnnounceProactiveReminders(opEpoch = authEpoch, reminderIds = null) {
+    if (destroyed || opEpoch !== authEpoch || proactiveClaimInFlight) return;
+    if (typeof api.reserveDueReminders !== 'function' && typeof api.claimDueReminders !== 'function') return;
+    if (!checkProactiveReminderPriority()) return;
 
     proactiveClaimInFlight = true;
     try {
+      // P26-G0: Recoverable delivery lifecycle:
+      // 1. Reserve due reminders atomically with a bounded TTL token (45s).
+      // 2. Re-verify authoritative priority right before speaking; if preempted, release immediately!
+      // 3. Acknowledge delivery ONLY when playback actually starts (or release if TTS fails before start).
+      if (typeof api.reserveDueReminders === 'function') {
+        const res = await api.reserveDueReminders(reminderIds, 45);
+        if (destroyed || opEpoch !== authEpoch) return;
+        const reserved = Array.isArray(res?.reserved) ? res.reserved : [];
+        const token = res?.reservationToken;
+        if (reserved.length === 0 || !token) return;
+        const reservedIds = reserved.map((r) => r.id);
+
+        if (!checkProactiveReminderPriority()) {
+          void api.releaseReminderReservation?.(token, reservedIds).catch(() => undefined);
+          return;
+        }
+
+        const text = formatDueRemindersAnnouncementAr(reserved);
+        if (!text) {
+          void api.releaseReminderReservation?.(token, reservedIds).catch(() => undefined);
+          return;
+        }
+
+        speakVoiceAssistant(text, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.REMINDER,
+          onPlaybackStarted: () => {
+            if (destroyed || opEpoch !== authEpoch) return;
+            void api.ackReminderDelivery?.(token, reservedIds)
+              .then(() => loadRemindersAndFollowUp(opEpoch))
+              .catch(() => undefined);
+          },
+          onPlaybackAborted: () => {
+            void api.releaseReminderReservation?.(token, reservedIds).catch(() => undefined);
+          },
+        });
+        return;
+      }
+
+      // Legacy fallback if mock apiClient only exposes claimDueReminders
       const res = await api.claimDueReminders(reminderIds);
       if (destroyed || opEpoch !== authEpoch) return;
       const claimed = Array.isArray(res?.claimed) ? res.claimed : [];
-      if (claimed.length === 0) return;
-
-      // Re-verify priority right before speaking in case an exam or emergency started while awaiting claim!
-      const stillAllowed = canAnnounceProactiveReminders({
-        proactiveEnabled: Boolean(state.userPreferences?.proactiveRemindersEnabled),
-        voiceActive: Boolean(state.voiceAssistantActive),
-        voiceMuted: Boolean(state.voiceAssistantMuted),
-        emergencyActive: Boolean(state.voiceEmergencyActive),
-        activeExam: Boolean(activeSession()),
-        micExamSuspended: micSuspension.isExamSuspended(),
-        voiceThinking: state.voiceAssistantStatus === 'thinking',
-        voiceSpeaking: state.voiceAssistantStatus === 'speaking',
-        hasActiveRequest: Boolean(state.sendingSessionId || examStartInFlight),
-      });
-      if (!stillAllowed) return;
-
+      if (claimed.length === 0 || !checkProactiveReminderPriority()) return;
       const text = formatDueRemindersAnnouncementAr(claimed);
       if (text) {
         speakVoiceAssistant(text, {
@@ -4346,6 +4439,17 @@ export function mountApp(root, deps = {}) {
 
   function renderTopBanner() {
     if (productExperience && state.auth) {
+      const connBanner =
+        state.realtimeStatus === 'reconnecting'
+          ? `<div class="product-ops-banner product-ops-warn" role="status">جارٍ استعادة الاتصال اللحظي بالخادم... بياناتك محفوظة.</div>`
+          : state.realtimeStatus === 'disconnected'
+            ? `<div class="product-ops-banner product-ops-danger" role="alert">
+                <span>انقطع الاتصال بالخادم مؤقتًا.</span>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="resync">إعادة المحاولة</button>
+              </div>`
+            : realtimeRecoveredUntilMs > Date.now()
+              ? `<div class="product-ops-banner product-ops-ok" role="status">تمت استعادة الاتصال بالخادم بنجاح.</div>`
+              : '';
       return `<header class="top-header"><div class="product-header-main">
         <div class="product-brand-lockup">
           ${productBrandMark()}
@@ -4358,7 +4462,7 @@ export function mountApp(root, deps = {}) {
           <span class="product-legal-pill">${PRODUCT_IDENTITY.educationalBadgeAr}</span>
           <button type="button" class="btn btn-secondary" data-action="logout">خروج</button>
         </div>
-      </div></header>`;
+      </div>${connBanner}</header>`;
     }
     const serverReady = state.health?.status === 'ready';
     const aiAvailable = state.capabilities?.ai ?? false;

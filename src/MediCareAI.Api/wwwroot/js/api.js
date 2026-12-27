@@ -302,6 +302,31 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
         method: 'POST',
         body: JSON.stringify(reminderIds ? { reminderIds } : {}),
       }),
+    reserveDueReminders: (reminderIds = null, reservationSeconds = 45) =>
+      request('/api/v1/reminders/due/reserve', {
+        method: 'POST',
+        body: JSON.stringify({
+          ...(reminderIds ? { reminderIds } : {}),
+          reservationSeconds,
+        }),
+      }),
+    ackReminderDelivery: (reservationToken, reminderIds = null) =>
+      request('/api/v1/reminders/due/ack', {
+        method: 'POST',
+        body: JSON.stringify({
+          reservationToken,
+          ...(reminderIds ? { reminderIds } : {}),
+        }),
+      }),
+    releaseReminderReservation: (reservationToken, reminderIds = null) =>
+      request('/api/v1/reminders/due/release', {
+        method: 'POST',
+        body: JSON.stringify({
+          reservationToken,
+          ...(reminderIds ? { reminderIds } : {}),
+        }),
+      }),
+    getSessionCapacity: () => request('/api/v1/health-records/capacity'),
     createReminder: (payload) =>
       request('/api/v1/reminders', {
         method: 'POST',

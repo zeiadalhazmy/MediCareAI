@@ -323,9 +323,37 @@ export function parseReminderVoiceCommand(rawTranscript, { nowMs = Date.now(), t
   };
 }
 
+export const ACTIVE_CONVERSATION_STATUSES = Object.freeze([
+  'thinking',
+  'processing',
+  'speaking',
+  'confirming',
+  'listening_user',
+]);
+
 /**
- * Deterministic priority gate for proactive due-reminder voice announcements (P25 G3).
- * Emergency, active examination, suspended exam microphone, active conversation turn,
+ * Single authoritative conversation-activity predicate (P26-G0).
+ * Covers BOTH 'thinking' and 'processing' states plus in-flight voice WS turns,
+ * active TTS playback, chat submissions, and pending exam launches.
+ */
+export function isConversationActive({
+  voiceStatus = null,
+  voiceThinking = false,
+  voiceSpeaking = false,
+  hasActiveRequest = false,
+  activeWsTurnId = null,
+  activeTtsOp = null,
+  pendingWsSpeakToken = null,
+} = {}) {
+  if (voiceThinking || voiceSpeaking || hasActiveRequest) return true;
+  if (activeWsTurnId != null || activeTtsOp != null || pendingWsSpeakToken != null) return true;
+  if (typeof voiceStatus === 'string' && ACTIVE_CONVERSATION_STATUSES.includes(voiceStatus)) return true;
+  return false;
+}
+
+/**
+ * Deterministic priority gate for proactive due-reminder voice announcements (P25 G3 + P26 G0).
+ * Emergency, active examination, suspended exam microphone, active conversation (thinking OR processing),
  * mute, or disabled preference ALWAYS suppress routine reminder announcements.
  */
 export function canAnnounceProactiveReminders({
@@ -335,15 +363,31 @@ export function canAnnounceProactiveReminders({
   emergencyActive = false,
   activeExam = false,
   micExamSuspended = false,
+  voiceStatus = null,
   voiceThinking = false,
   voiceSpeaking = false,
   hasActiveRequest = false,
+  activeWsTurnId = null,
+  activeTtsOp = null,
+  pendingWsSpeakToken = null,
 } = {}) {
   if (!proactiveEnabled) return false;
   if (!voiceActive || voiceMuted) return false;
   if (emergencyActive) return false;
   if (activeExam || micExamSuspended) return false;
-  if (voiceThinking || voiceSpeaking || hasActiveRequest) return false;
+  if (
+    isConversationActive({
+      voiceStatus,
+      voiceThinking,
+      voiceSpeaking,
+      hasActiveRequest,
+      activeWsTurnId,
+      activeTtsOp,
+      pendingWsSpeakToken,
+    })
+  ) {
+    return false;
+  }
   return true;
 }
 

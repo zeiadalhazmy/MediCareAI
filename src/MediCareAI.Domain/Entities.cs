@@ -20,8 +20,32 @@ public enum SessionChange
 {
     Success,
     NotFound,
-    Conflict
+    Conflict,
+    OwnerCapacityExceeded,
+    GlobalCapacityExceeded
 }
+
+public sealed record SessionCapacityPolicy(
+    int MaxSessionsPerOwner = SessionCapacityPolicy.DefaultMaxSessionsPerOwner,
+    int MaxSessionsGlobal = SessionCapacityPolicy.DefaultMaxSessionsGlobal)
+{
+    public const int DefaultMaxSessionsPerOwner = 500;
+    public const int DefaultMaxSessionsGlobal = 5000;
+    public const int DefaultHistoryScanLimit = 500;
+
+    public static SessionCapacityPolicy CreateClamped(int? maxPerOwner, int? maxGlobal)
+    {
+        var perOwner = Math.Clamp(maxPerOwner ?? DefaultMaxSessionsPerOwner, 1, 10_000);
+        var global = Math.Clamp(maxGlobal ?? DefaultMaxSessionsGlobal, 1, 100_000);
+        return new SessionCapacityPolicy(perOwner, global);
+    }
+}
+
+public sealed record SessionCapacitySnapshot(
+    int OwnerSessionCount,
+    int MaxSessionsPerOwner,
+    int RemainingForOwner,
+    bool GlobalCeilingReached);
 
 public enum AssistantStoreResult
 {

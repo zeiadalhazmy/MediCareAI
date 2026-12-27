@@ -102,11 +102,21 @@ public sealed record UpdateReminderRequest(
     string? LocalTime = null,
     IReadOnlyList<int>? DaysOfWeek = null,
     int? IntervalMinutes = null,
-    bool? Enabled = null);
+    bool? Enabled = null,
+    int? ExpectedVersion = null);
 
 public sealed record SnoozeReminderRequest(int? Minutes = 15);
 public sealed record SetReminderEnabledRequest(bool Enabled);
 public sealed record ClaimDueRemindersRequest(IReadOnlyList<Guid>? ReminderIds = null);
+public sealed record ReserveDueRemindersRequest(IReadOnlyList<Guid>? ReminderIds = null, int? ReservationSeconds = 45);
+public sealed record AckReminderDeliveryRequest(string? ReservationToken, IReadOnlyList<Guid>? ReminderIds = null);
+public sealed record ReleaseReminderReservationRequest(string? ReservationToken, IReadOnlyList<Guid>? ReminderIds = null);
+
+public sealed record ReminderStoreMutationResult(
+    bool Found,
+    bool VersionConflict,
+    bool Changed,
+    PersonalReminder? Reminder);
 
 public sealed record SymptomFollowUpCheckInRequest(
     string? SymptomKey,
@@ -251,8 +261,10 @@ public interface ISimulationStore
 
     (SessionChange Status, ExamSession? Session) StartSession(string deviceId, string? ownerUsername = null, string examScope = "full");
     (SessionChange Status, ExamSession? Session) EndSession(Guid id, string outcome);
-    IReadOnlyList<ExamSession> Sessions(string? deviceId, string? ownerUsername = null, bool includeUnownedLegacy = false);
+    IReadOnlyList<ExamSession> Sessions(string? deviceId, string? ownerUsername = null, bool includeUnownedLegacy = false, int? limit = null);
     ExamDetails? SessionDetails(Guid id);
+    SessionCapacitySnapshot GetSessionCapacity(string ownerUsername);
+    SessionCapacityPolicy SessionCapacityPolicy { get; }
 
     int CountAssistantUserTurns(Guid sessionId, string channel = "text");
     AssistantStoreResult TryAppendAssistantTurn(
@@ -274,12 +286,15 @@ public interface ISimulationStore
     VoiceConversationSummary? GetConversationSummary(string ownerUsername, Guid id);
     bool DeleteConversationSummary(string ownerUsername, Guid id);
 
-    (PersonalReminder Reminder, bool Created) CreateReminder(PersonalReminder reminder);
-    PersonalReminder? UpdateReminder(PersonalReminder reminder);
+    (PersonalReminder? Reminder, bool Created, bool CapacityExceeded) CreateReminder(PersonalReminder reminder, int maxPerUser = ReminderScheduleRule.MaxRemindersPerUser);
+    ReminderStoreMutationResult MutateReminder(string ownerUsername, Guid id, Func<PersonalReminder, PersonalReminder?> transform, int? expectedVersion = null);
     PersonalReminder? GetReminder(string ownerUsername, Guid id);
     IReadOnlyList<PersonalReminder> ListReminders(string ownerUsername);
     IReadOnlyList<PersonalReminder> ListAllEnabledReminders();
     IReadOnlyList<PersonalReminder> ClaimUnannouncedDueReminders(string ownerUsername, DateTimeOffset nowUtc, IReadOnlyList<Guid>? filterIds);
+    ReminderReservationResult ReserveDueReminders(string ownerUsername, DateTimeOffset nowUtc, TimeSpan ttl, IReadOnlyList<Guid>? filterIds = null);
+    IReadOnlyList<Guid> AcknowledgeReminderDelivery(string ownerUsername, string reservationToken, DateTimeOffset nowUtc, IReadOnlyList<Guid>? filterIds = null);
+    IReadOnlyList<Guid> ReleaseReminderReservation(string ownerUsername, string reservationToken, DateTimeOffset nowUtc, IReadOnlyList<Guid>? filterIds = null);
     bool DeleteReminder(string ownerUsername, Guid id);
 
     SymptomFollowUpCheckIn AddFollowUpCheckIn(SymptomFollowUpCheckIn checkIn);

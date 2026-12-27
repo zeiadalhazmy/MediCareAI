@@ -29,7 +29,9 @@ internal static class Program
             TestG0SharedFixtures();
             TestTimeZoneConversionAndDst();
             TestDeterministicSchedulesAndRestart(Path.Combine(tempDir, "reminders.db"));
-            Console.WriteLine("PASS: P25 deterministic clock, timezone/DST, SQLite restart, and G0 backend fixture tests verified");
+            TestP26ReminderCapacityConcurrencyAndReservation(Path.Combine(tempDir, "p26-rem.db"));
+            TestP26ExamCapacityPolicyAndConcurrency(Path.Combine(tempDir, "p26-cap.db"));
+            Console.WriteLine("PASS: P25/P26 deterministic clock, timezone/DST, concurrency, capacity, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -219,5 +221,179 @@ internal static class Program
         Assert(useCases2.DeleteReminder("alice", custom.Reminder!.Id), "Delete custom reminder");
 
         Console.WriteLine("[PASS] Deterministic schedules (once/daily/weekly/custom), snooze, dedup claim, restart recovery, missed-count, and isolation verified");
+    }
+
+    private static void TestP26ReminderCapacityConcurrencyAndReservation(string dbPath)
+    {
+        var clock = new FakeClock(new DateTimeOffset(2026, 7, 1, 8, 0, 0, TimeSpan.Zero));
+        var store = new SqliteSimulationStore(dbPath);
+        var records = new HealthRecordsUseCases(store, TimeSpan.FromMinutes(5));
+        var useCases = new RemindersAndFollowUpUseCases(store, records, events: null, clock: clock);
+
+        // 1. G0-1: Atomic capacity enforcement WITH idempotency key (fills to 100; replay succeeds; 101st fails atomically)
+        for (int i = 0; i < ReminderScheduleRule.MaxRemindersPerUser; i++)
+        {
+            var res = useCases.CreateReminder("capuser", new CreateReminderRequest(
+                Title: $"تذكير {i}",
+                Category: "custom",
+                ScheduleType: "once",
+                TimeZoneId: "UTC",
+                ScheduledAtUtc: clock.GetUtcNow().AddHours(i + 1),
+                IdempotencyKey: $"idem-{i}"));
+            Assert(res.Success && res.Created, $"Expected reminder {i} to succeed");
+        }
+        // Legitimate replay of existing idempotency key MUST succeed even at full capacity!
+        var replay = useCases.CreateReminder("capuser", new CreateReminderRequest(
+            Title: "تذكير 0",
+            Category: "custom",
+            ScheduleType: "once",
+            TimeZoneId: "UTC",
+            ScheduledAtUtc: clock.GetUtcNow().AddHours(1),
+            IdempotencyKey: "idem-0"));
+        Assert(replay.Success && !replay.Created && !replay.CapacityExceeded, "Existing idempotency key replay must succeed at capacity");
+
+        // Brand-new idempotency key at capacity MUST fail atomically with CapacityExceeded!
+        var overflowWithIdem = useCases.CreateReminder("capuser", new CreateReminderRequest(
+            Title: "تذكير 101",
+            Category: "custom",
+            ScheduleType: "once",
+            TimeZoneId: "UTC",
+            ScheduledAtUtc: clock.GetUtcNow().AddHours(200),
+            IdempotencyKey: "idem-overflow-101"));
+        Assert(!overflowWithIdem.Success && overflowWithIdem.CapacityExceeded,
+            "P26-G0 VIOLATION: Idempotency key must NOT bypass per-user reminder capacity");
+        Assert(store.ListReminders("capuser").Count == ReminderScheduleRule.MaxRemindersPerUser, "Row count must stay strictly at cap");
+
+        // 2. G0-5: Metadata-only edits MUST preserve completed, dismissed, disabled, and snoozed states!
+        var baseUtc = clock.GetUtcNow().AddMinutes(-5);
+        var rComp = useCases.CreateReminder("metauser", new CreateReminderRequest("أ", ScheduleType: "once", ScheduledAtUtc: baseUtc)).Reminder!;
+        useCases.CompleteReminder("metauser", rComp.Id);
+        var rCompEdit = useCases.UpdateReminder("metauser", rComp.Id, new UpdateReminderRequest(Title: "أ معدّل", Notes: "ملاحظة"));
+        Assert(rCompEdit.Success && rCompEdit.Reminder!.Status == "completed" && !rCompEdit.Reminder.Enabled,
+            $"Metadata-only edit must preserve completed state, got {rCompEdit.Reminder?.Status}");
+
+        var rDism = useCases.CreateReminder("metauser", new CreateReminderRequest("ب", ScheduleType: "once", ScheduledAtUtc: baseUtc)).Reminder!;
+        useCases.DismissReminder("metauser", rDism.Id);
+        var rDismEdit = useCases.UpdateReminder("metauser", rDism.Id, new UpdateReminderRequest(Title: "ب معدّل"));
+        Assert(rDismEdit.Success && rDismEdit.Reminder!.Status == "dismissed" && !rDismEdit.Reminder.Enabled,
+            $"Metadata-only edit must preserve dismissed state, got {rDismEdit.Reminder?.Status}");
+
+        var rDis = useCases.CreateReminder("metauser", new CreateReminderRequest("ج", ScheduleType: "daily", LocalTime: "10:00", TimeZoneId: "UTC")).Reminder!;
+        useCases.SetEnabled("metauser", rDis.Id, false);
+        var rDisEdit = useCases.UpdateReminder("metauser", rDis.Id, new UpdateReminderRequest(Title: "ج معدّل"));
+        Assert(rDisEdit.Success && rDisEdit.Reminder!.Status == "disabled" && !rDisEdit.Reminder.Enabled,
+            $"Metadata-only edit must preserve disabled state, got {rDisEdit.Reminder?.Status}");
+
+        var rSnz = useCases.CreateReminder("metauser", new CreateReminderRequest("د", ScheduleType: "daily", LocalTime: "10:00", TimeZoneId: "UTC")).Reminder!;
+        var snzObj = useCases.SnoozeReminder("metauser", rSnz.Id, 20).Reminder!;
+        var rSnzEdit = useCases.UpdateReminder("metauser", rSnz.Id, new UpdateReminderRequest(Title: "د معدّل"));
+        Assert(rSnzEdit.Success && rSnzEdit.Reminder!.Status == "snoozed" && rSnzEdit.Reminder.SnoozedUntilUtc == snzObj.SnoozedUntilUtc,
+            $"Metadata-only edit must preserve snoozed state, got {rSnzEdit.Reminder?.Status}");
+
+        // 3. G0-2: Optimistic concurrency version conflict prevents stale writes
+        var staleEdit = useCases.UpdateReminder("metauser", rSnz.Id, new UpdateReminderRequest(Title: "كتابة قديمة", ExpectedVersion: 1));
+        Assert(!staleEdit.Success && staleEdit.VersionConflict, "Stale expectedVersion must return VersionConflict");
+        Assert(store.GetReminder("metauser", rSnz.Id)!.Title == "د معدّل", "Stale write must not overwrite latest state");
+
+        // Concurrent sweep vs snooze: background due sweep must NEVER overwrite a concurrent snooze!
+        var rRace = useCases.CreateReminder("raceuser", new CreateReminderRequest("سباق", ScheduleType: "once", ScheduledAtUtc: baseUtc)).Reminder!;
+        var raceTasks = Enumerable.Range(0, 8).Select(idx => Task.Run(() =>
+        {
+            if (idx % 2 == 0) useCases.EvaluateAllDueReminders();
+            else useCases.SnoozeReminder("raceuser", rRace.Id, 30);
+        })).ToArray();
+        Task.WaitAll(raceTasks);
+        var afterRace = store.GetReminder("raceuser", rRace.Id)!;
+        Assert(afterRace.Status == "snoozed" && afterRace.SnoozedUntilUtc is not null,
+            $"Concurrent sweep must never clobber snooze, got status={afterRace.Status}");
+
+        // 4. G0-3: Recoverable reservation -> concurrent dedup -> release -> TTL expiry retry -> ack -> restart dedup
+        var rDeliv = useCases.CreateReminder("delivuser", new CreateReminderRequest("تذكير توصيل", ScheduleType: "once", ScheduledAtUtc: baseUtc)).Reminder!;
+        var res1 = useCases.ReserveDueReminders("delivuser", null, reservationSeconds: 30);
+        Assert(res1.Reserved.Count == 1 && !string.IsNullOrEmpty(res1.ReservationToken), "First reserve claims reminder");
+        var resConcurrent = useCases.ReserveDueReminders("delivuser", null, reservationSeconds: 30);
+        Assert(resConcurrent.Reserved.Count == 0, "Second concurrent tab must NOT double-reserve within TTL");
+
+        // Immediate release on priority change -> immediately reservable again!
+        var released = useCases.ReleaseReminderReservation("delivuser", res1.ReservationToken);
+        Assert(released.AcknowledgedIds.Count == 1, "Release frees reservation immediately");
+        var res2 = useCases.ReserveDueReminders("delivuser", null, reservationSeconds: 30);
+        Assert(res2.Reserved.Count == 1 && res2.ReservationToken != res1.ReservationToken, "Released reminder is safely retryable");
+
+        // Simulated browser crash: advance clock past 30s TTL -> becomes reservable again!
+        clock.Advance(TimeSpan.FromSeconds(35));
+        var res3 = useCases.ReserveDueReminders("delivuser", null, reservationSeconds: 30);
+        Assert(res3.Reserved.Count == 1, "Expired reservation safely retries after TTL");
+
+        // Acknowledge actual playback start -> permanent for this occurrence (survives TTL & SQLite restart!)
+        var acked = useCases.AcknowledgeReminderDelivery("delivuser", res3.ReservationToken);
+        Assert(acked.AcknowledgedIds.Count == 1 && acked.AcknowledgedIds[0] == rDeliv.Id, "Ack succeeds for active token");
+        clock.Advance(TimeSpan.FromMinutes(5));
+        var storeRestarted = new SqliteSimulationStore(dbPath);
+        var ucRestarted = new RemindersAndFollowUpUseCases(storeRestarted, new HealthRecordsUseCases(storeRestarted, TimeSpan.FromMinutes(5)), null, clock);
+        Assert(ucRestarted.ReserveDueReminders("delivuser").Reserved.Count == 0, "Acked occurrence never repeats after restart");
+
+        Console.WriteLine("[PASS] P26-G0 atomic reminder capacity, metadata state preservation, optimistic concurrency, and recoverable reserve/release/ack verified");
+    }
+
+    private static void TestP26ExamCapacityPolicyAndConcurrency(string dbPath)
+    {
+        var policy = new SessionCapacityPolicy(MaxSessionsPerOwner: 3, MaxSessionsGlobal: 5);
+        var store = new SqliteSimulationStore(dbPath, events: null, deviceOnlineWindow: TimeSpan.FromSeconds(60), sessionCapacityPolicy: policy);
+        var keyHash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes("test-esp32-key"));
+        Assert(store.Register("esp-cap-01", keyHash), "Register shared device");
+        Assert(store.Register("esp-cap-02", keyHash), "Register second device");
+
+        // 1. Legacy unattributed session counts toward global ceiling without being attributed to alice
+        var (legSt, legSess) = store.StartSession("esp-cap-01", ownerUsername: null, examScope: "full");
+        Assert(legSt == SessionChange.Success && legSess is not null, "Start legacy unattributed session");
+        store.EndSession(legSess!.Id, "completed");
+
+        // 2. Concurrent session start on same ESP32 by alice & bob -> exactly ONE succeeds, others get Conflict!
+        var concurrentResults = new SessionChange[6];
+        var tasks = Enumerable.Range(0, 6).Select(i => Task.Run(() =>
+        {
+            var owner = i % 2 == 0 ? "alice" : "bob";
+            var (st, _) = store.StartSession("esp-cap-01", owner, "full");
+            concurrentResults[i] = st;
+        })).ToArray();
+        Task.WaitAll(tasks);
+        Assert(concurrentResults.Count(s => s == SessionChange.Success) == 1,
+            $"Exactly 1 concurrent StartSession may win on shared device, got {concurrentResults.Count(s => s == SessionChange.Success)}");
+        Assert(concurrentResults.Count(s => s == SessionChange.Conflict) == 5, "Losers must receive Conflict");
+
+        // Close active session
+        var active = store.Sessions("esp-cap-01").Single(s => s.Status == "active");
+        store.EndSession(active.Id, "completed");
+
+        // 3. Fill alice to per-owner cap (3) -> 4th returns OwnerCapacityExceeded & preserves all 3 old sessions!
+        var aliceCount = store.Sessions(null, "alice").Count;
+        while (aliceCount < 3)
+        {
+            var (st, s) = store.StartSession("esp-cap-01", "alice", "temperature");
+            Assert(st == SessionChange.Success && s is not null, "Alice session within owner cap");
+            store.EndSession(s!.Id, "completed");
+            aliceCount++;
+        }
+        var (aliceOverflow, _) = store.StartSession("esp-cap-01", "alice", "temperature");
+        Assert(aliceOverflow == SessionChange.OwnerCapacityExceeded, $"Expected OwnerCapacityExceeded, got {aliceOverflow}");
+        Assert(store.Sessions(null, "alice").Count == 3, "Old sessions must NEVER be silently deleted");
+
+        // 4. Fill remaining global ceiling (5 total: 1 legacy + 3 alice + 1 bob = 5) -> next user hits GlobalCapacityExceeded!
+        while (store.Sessions(null).Count < 5)
+        {
+            var (st, s) = store.StartSession("esp-cap-02", "bob", "pulse");
+            Assert(st == SessionChange.Success && s is not null, "Bob session within global cap");
+            store.EndSession(s!.Id, "completed");
+        }
+        var (globalOverflow, _) = store.StartSession("esp-cap-02", "charlie", "full");
+        Assert(globalOverflow == SessionChange.GlobalCapacityExceeded, $"Expected GlobalCapacityExceeded, got {globalOverflow}");
+        Assert(store.Sessions(null).Count == 5, "Global session count preserved at ceiling with zero silent deletion");
+
+        var snap = store.GetSessionCapacity("alice");
+        Assert(snap.OwnerSessionCount == 3 && snap.MaxSessionsPerOwner == 3 && snap.RemainingForOwner == 0 && snap.GlobalCeilingReached,
+            "SessionCapacitySnapshot reflects accurate owner and global ceiling state");
+
+        Console.WriteLine("[PASS] P26-G1 configurable atomic exam capacity (per-owner + global + legacy + shared ESP32 concurrency) verified");
     }
 }

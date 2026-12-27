@@ -3,18 +3,23 @@
 Unified, secret-safe pre-flight checker and launcher for Yaraani (MediCareAI).
 
 .DESCRIPTION
-Checks required runtimes (.NET 10, OpenSSL for LAN TLS, local speech Python environment),
-network configuration, local speech worker readiness (http://127.0.0.1:5109/health),
-GPU/VRAM status (without stopping external processes), and safe presence of environment
-variables (never prints secrets, keys, or passwords).
+P26 Operational Resilience Launcher:
+- Checks .NET 10 SDK, OpenSSL, LAN IPv4/CIDR, TLS certificate expiry/presence, and TCP port conflicts.
+- Detects stale backend Release binaries and stale speech worker scripts before launch.
+- Validates local speech venv, cached Faster-Whisper/SILMA model directories, and speech worker readiness.
+- Inspects GPU/VRAM status read-only (NEVER stops or alters external processes such as Ollama).
+- Reports clear overall state: READY, DEGRADED, RECOVERING, or UNAVAILABLE.
+- Never prints secrets, keys, passwords, or medical information.
 
-Use -CheckOnly to run the full pre-flight diagnostics without starting servers.
+Use -CheckOnly to run full pre-flight diagnostics without starting servers.
 #>
 param(
     [ValidateSet('loopback', 'lan-demo')][string]$Mode = 'loopback',
     [string]$ServerIp = '',
     [string]$AllowedCidr = '',
     [int]$LoopbackPort = 5100,
+    [int]$LanHttpsPort = 5443,
+    [int]$LanMqttPort = 8883,
     [string]$SpeechBaseDir = 'D:\IoT Project\MediCareAI-Speech',
     [int]$SpeechPort = 5109,
     [ValidateSet('Fake', 'Groq')][string]$AiProvider = 'Groq',
@@ -30,16 +35,34 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 $speechWorkerUrl = "http://127.0.0.1:$SpeechPort"
 $speechPython = Join-Path $SpeechBaseDir '.venv\Scripts\python.exe'
 $startSpeechScript = Join-Path $PSScriptRoot 'speech\start_speech_worker.ps1'
+$workerSourceScript = Join-Path $PSScriptRoot 'speech\worker.py'
 $startLanScript = Join-Path $PSScriptRoot 'start_lan_demo.ps1'
+$releaseDll = Join-Path $repoRoot 'src\MediCareAI.Api\bin\Release\net10.0\MediCareAI.Api.dll'
 
 function Write-Check([string]$Status, [string]$Label, [string]$Detail) {
     Write-Host ("[{0}] {1}: {2}" -f $Status, $Label, $Detail)
 }
 
-Write-Host '=== Yaraani (MediCareAI) Pre-Flight Readiness Check ==='
+function Test-TcpPortInUse([int]$Port) {
+    try {
+        $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+        if ($conns) { return $true }
+    } catch {}
+    try {
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, $Port)
+        $listener.Start()
+        $listener.Stop()
+        return $false
+    } catch {
+        return $true
+    }
+}
+
+Write-Host '=== Yaraani (MediCareAI) Operational Pre-Flight Check (P26) ==='
 Write-Host ("Mode: {0} | AI Provider: {1} | Speech Worker: {2}" -f $Mode, $AiProvider, $(if ($SkipSpeechWorker) { 'skipped' } else { $speechWorkerUrl }))
 
 $errors = New-Object System.Collections.Generic.List[string]
+$warnings = New-Object System.Collections.Generic.List[string]
 
 # 1. .NET SDK
 $dotnetCmd = Get-Command dotnet -ErrorAction SilentlyContinue
@@ -51,7 +74,24 @@ if ($dotnetCmd) {
     $errors.Add('Missing .NET SDK')
 }
 
-# 2. LAN mode parameters & OpenSSL
+# 2. Stale backend binary detection
+if (Test-Path -LiteralPath $releaseDll) {
+    $dllWriteUtc = (Get-Item -LiteralPath $releaseDll).LastWriteTimeUtc
+    $newestSrc = Get-ChildItem -Path (Join-Path $repoRoot 'src') -Recurse -File -Include '*.cs','*.js','*.css','*.html' -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\(bin|obj)\\' } |
+        Sort-Object LastWriteTimeUtc -Descending |
+        Select-Object -First 1
+    if ($newestSrc -and $newestSrc.LastWriteTimeUtc -gt $dllWriteUtc) {
+        Write-Check 'WARN' 'Backend Build' "Release DLL is older than source ($($newestSrc.Name)); rebuild recommended."
+        $warnings.Add('Stale Release DLL')
+    } else {
+        Write-Check 'PASS' 'Backend Build' 'Release binary is up to date with source files'
+    }
+} else {
+    Write-Check 'INFO' 'Backend Build' 'Release DLL not built yet (dotnet run/build will compile fresh binary)'
+}
+
+# 3. Network mode, port conflicts & TLS verification
 if ($Mode -eq 'lan-demo') {
     if ([string]::IsNullOrWhiteSpace($ServerIp) -or [string]::IsNullOrWhiteSpace($AllowedCidr)) {
         Write-Check 'FAIL' 'LAN Config' 'Specify -ServerIp <private-ip> and -AllowedCidr <subnet/24>.'
@@ -69,11 +109,25 @@ if ($Mode -eq 'lan-demo') {
                 $errors.Add('Non-private ServerIp')
             } else {
                 Write-Check 'WARN' 'LAN IPv4' "$ServerIp is not currently assigned on a local NIC."
+                $warnings.Add('ServerIp not currently assigned')
             }
         } else {
             Write-Check 'FAIL' 'LAN IPv4' "Invalid IPv4 '$ServerIp'."
             $errors.Add('Invalid ServerIp')
         }
+    }
+
+    if (Test-TcpPortInUse -Port $LanHttpsPort) {
+        Write-Check 'WARN' 'Port Check' "HTTPS port $LanHttpsPort is already listening (check for stale backend instance)."
+        $warnings.Add("Port $LanHttpsPort in use")
+    } else {
+        Write-Check 'PASS' 'Port Check' "HTTPS port $LanHttpsPort is free"
+    }
+    if (Test-TcpPortInUse -Port $LanMqttPort) {
+        Write-Check 'WARN' 'Port Check' "MQTT TLS port $LanMqttPort is already listening."
+        $warnings.Add("Port $LanMqttPort in use")
+    } else {
+        Write-Check 'PASS' 'Port Check' "MQTT TLS port $LanMqttPort is free"
     }
 
     $openssl = Get-Command openssl.exe -ErrorAction SilentlyContinue
@@ -83,33 +137,59 @@ if ($Mode -eq 'lan-demo') {
     }
     if ($openssl) {
         Write-Check 'PASS' 'OpenSSL' 'Available for LAN TLS certificate verification'
+        $certPath = $env:MEDICARE_TLS_CERT_PATH
+        if (-not [string]::IsNullOrWhiteSpace($certPath) -and (Test-Path -LiteralPath $certPath)) {
+            $certCheck = (& $openssl x509 -in $certPath -noout -checkend 86400 2>&1)
+            if ($LASTEXITCODE -eq 0) {
+                Write-Check 'PASS' 'TLS Certificate' 'Configured certificate valid for >24h'
+            } else {
+                Write-Check 'WARN' 'TLS Certificate' 'Configured certificate is expired or expires within 24h'
+                $warnings.Add('TLS certificate expiring/expired')
+            }
+        }
     } else {
         Write-Check 'FAIL' 'OpenSSL' 'Not found (install OpenSSL or Git for Windows).'
         $errors.Add('Missing OpenSSL')
     }
 } else {
-    Write-Check 'PASS' 'Network Mode' "Loopback-only http://127.0.0.1:$LoopbackPort"
+    if (Test-TcpPortInUse -Port $LoopbackPort) {
+        Write-Check 'WARN' 'Port Check' "Loopback port $LoopbackPort is already listening (check for running backend)."
+        $warnings.Add("Port $LoopbackPort in use")
+    } else {
+        Write-Check 'PASS' 'Network Mode' "Loopback-only http://127.0.0.1:$LoopbackPort (port free)"
+    }
 }
 
-# 3. AI provider credential presence (boolean only — NEVER print secret values)
+# 4. AI provider credential presence (boolean only — NEVER print secret values)
 if ($AiProvider -eq 'Groq') {
     $hasGroq = -not [string]::IsNullOrWhiteSpace($env:GROQ_API_KEY)
     if ($hasGroq) {
         Write-Check 'PASS' 'GROQ_API_KEY' 'Configured in environment (value hidden)'
     } else {
         Write-Check 'WARN' 'GROQ_API_KEY' 'Not set — Groq provider will report unavailable; set $env:GROQ_API_KEY or use -AiProvider Fake.'
+        $warnings.Add('GROQ_API_KEY unset')
     }
 } else {
     Write-Check 'PASS' 'AI Provider' 'Deterministic offline FakeAiProvider selected'
 }
 
-# 4. Local Speech Worker environment & health
+# 5. Local Speech Worker environment, model cache, staleness & GPU readiness
 $speechHealthy = $false
 if (-not $SkipSpeechWorker) {
     if (Test-Path -LiteralPath $speechPython) {
         Write-Check 'PASS' 'Speech Python' "Found venv under $SpeechBaseDir"
     } else {
         Write-Check 'WARN' 'Speech Python' "Not found at $speechPython (run .\scripts\speech\install_speech_env.ps1)."
+        $warnings.Add('Speech Python venv missing')
+    }
+
+    $cacheDir = Join-Path $SpeechBaseDir 'cache'
+    $modelsDir = Join-Path $SpeechBaseDir 'models'
+    if ((Test-Path -LiteralPath $cacheDir) -or (Test-Path -LiteralPath $modelsDir)) {
+        Write-Check 'PASS' 'Local Speech Cache' "Local speech model directory present under $SpeechBaseDir"
+    } else {
+        Write-Check 'WARN' 'Local Speech Cache' "Model cache directory not found under $SpeechBaseDir"
+        $warnings.Add('Speech model cache directory missing')
     }
 
     try {
@@ -117,14 +197,32 @@ if (-not $SkipSpeechWorker) {
         if ($health.status -eq 'ready') {
             $speechHealthy = $true
             Write-Check 'PASS' 'Speech Worker' "Already ready ($($health.stt) | $($health.tts) | $($health.device))"
+            # Detect potentially stale running worker process vs updated worker.py source
+            if (Test-Path -LiteralPath $workerSourceScript) {
+                $srcUtc = (Get-Item -LiteralPath $workerSourceScript).LastWriteTimeUtc
+                $pyProcs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+                    Where-Object { $_.CommandLine -like '*worker.py*' }
+                foreach ($p in $pyProcs) {
+                    if ($p.CreationDate -and $p.CreationDate.ToUniversalTime() -lt $srcUtc) {
+                        Write-Check 'WARN' 'Speech Worker Version' 'Running speech worker predates latest worker.py; restart worker to apply updates.'
+                        $warnings.Add('Stale speech worker process')
+                    }
+                }
+            }
         } else {
-            Write-Check 'WARN' 'Speech Worker' "Reachable but status=$($health.status)"
+            Write-Check 'WARN' 'Speech Worker' "Reachable but status=$($health.status) (RECOVERING/LOADING)"
+            $warnings.Add("Speech worker status=$($health.status)")
         }
     } catch {
-        Write-Check 'INFO' 'Speech Worker' "Not running yet on $speechWorkerUrl"
+        if (Test-TcpPortInUse -Port $SpeechPort) {
+            Write-Check 'WARN' 'Speech Worker' "Port $SpeechPort is occupied but /health failed (possible port conflict or hung worker)."
+            $warnings.Add("Speech port $SpeechPort occupied without healthy /health")
+        } else {
+            Write-Check 'INFO' 'Speech Worker' "Not running yet on $speechWorkerUrl"
+        }
     }
 
-    # Advisory GPU/VRAM check (read-only; never stops or modifies external processes)
+    # Advisory GPU/VRAM check (STRICTLY read-only; NEVER stops or modifies external processes like Ollama)
     $nvidiaSmi = Get-Command nvidia-smi -ErrorAction SilentlyContinue
     if ($nvidiaSmi) {
         $gpuLine = (& nvidia-smi --query-gpu=name,memory.used,memory.free,memory.total --format=csv,noheader 2>$null | Select-Object -First 1)
@@ -133,12 +231,13 @@ if (-not $SkipSpeechWorker) {
         }
         $ollamaProc = Get-Process -Name 'ollama*' -ErrorAction SilentlyContinue
         if ($ollamaProc) {
-            Write-Check 'WARN' 'GPU Contention' 'External Ollama process detected; concurrent VRAM usage may increase STT/TTS latency (not modified).'
+            Write-Check 'WARN' 'GPU Contention' 'External Ollama process detected; concurrent VRAM usage may increase STT/TTS latency (left untouched).'
+            $warnings.Add('External Ollama GPU contention')
         }
     }
 }
 
-# 5. Core static assets check
+# 6. Core static assets check
 $requiredAssets = @(
     'src\MediCareAI.Api\wwwroot\index.html',
     'src\MediCareAI.Api\wwwroot\vendor\signalr.min.js',
@@ -155,12 +254,15 @@ if ($errors.Count -eq 0) {
     Write-Check 'PASS' 'Web & 3D Assets' 'index.html, local SignalR, and yaraani-character.glb verified'
 }
 
+$overallState = if ($errors.Count -gt 0) { 'UNAVAILABLE' } elseif ($warnings.Count -gt 0) { 'DEGRADED' } else { 'READY' }
+Write-Host ("=== Overall Readiness State: {0} (errors={1}, warnings={2}) ===" -f $overallState, $errors.Count, $warnings.Count)
+
 if ($CheckOnly) {
     if ($errors.Count -gt 0) {
         Write-Host ("Pre-flight FAILED ({0} error(s))." -f $errors.Count) -ForegroundColor Red
         exit 1
     }
-    Write-Host 'Pre-flight PASSED (CheckOnly mode — no processes started).' -ForegroundColor Green
+    Write-Host ("Pre-flight PASSED ({0} — CheckOnly mode, no processes started)." -f $overallState) -ForegroundColor Green
     exit 0
 }
 
@@ -195,7 +297,7 @@ if (-not $SkipSpeechWorker -and -not $speechHealthy) {
         Start-Sleep -Seconds 2
     }
     if (-not $speechHealthy) {
-        Write-Check 'WARN' 'Speech Worker' 'Still loading after 90s; backend will start and detect worker automatically once ready.'
+        Write-Check 'WARN' 'Speech Worker' 'Still loading after 90s (RECOVERING); backend will start and detect worker automatically once ready.'
     }
 }
 

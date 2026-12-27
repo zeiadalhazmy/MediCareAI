@@ -2157,3 +2157,31 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* P26-G6: Calm operational connectivity states */
+.product-ops-banner {
+  margin-top: 0.45rem;
+  border-radius: 10px;
+  padding: 0.45rem 0.85rem;
+  font-size: 0.86rem;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.product-ops-warn {
+  background: #fffbeb;
+  border: 1px solid #f59e0b;
+  color: #92400e;
+}
+.product-ops-danger {
+  background: #fef2f2;
+  border: 1px solid #ef4444;
+  color: #991b1b;
+}
+.product-ops-ok {
+  background: #ecfdf5;
+  border: 1px solid #10b981;
+  color: #065f46;
+}
