@@ -606,10 +606,32 @@ def main() -> int:
         assert "رد متأخر من مستخدم سابق لا يجوز ظهوره" not in page.content(), "Late chat reply leaked after logout/switch!"
         assert page.evaluate("window.__fakeUtterances.length") == utterances_before, "Late chat reply triggered TTS after logout!"
 
-        # Finish active session cleanly before testing logout-overlap/network-failure and 401 expiry
-        if page.locator("[data-action='finish-session']").count() > 0:
-            page.locator("[data-action='finish-session']").click()
-            page.locator("[data-action='start-session']").wait_for(state="visible", timeout=10000)
+        # P23 Track A: Admin MUST NOT see or finish operator's active personal session.
+        assert page.locator("[data-action='finish-session']").count() == 0, (
+            "P23 Track A violation: admin UI must not expose another user's active session"
+        )
+        # Finish operator's own active session via operator's own authorized context so the shared device is free.
+        op_cleanup = browser.new_context(ignore_https_errors=args.ignore_https_errors)
+        try:
+            op_login = op_cleanup.request.post(
+                f"{base_url}/api/v1/auth/login",
+                data={"username": args.user_name, "password": args.user_password},
+                headers={"Origin": base_url},
+            )
+            assert op_login.status == 200
+            op_sessions = op_cleanup.request.get(
+                f"{base_url}/api/v1/simulation/devices/{args.device_id}/sessions"
+            ).json()
+            for s in op_sessions:
+                if s.get("status") == "active":
+                    fin = op_cleanup.request.post(
+                        f"{base_url}/api/v1/simulation/sessions/{s['id']}/finish",
+                        headers={"Origin": base_url},
+                    )
+                    assert fin.status == 200
+            op_cleanup.request.post(f"{base_url}/api/v1/auth/logout", headers={"Origin": base_url})
+        finally:
+            op_cleanup.close()
 
         # 9b. Independent Voice Assistant (P12-02): dedicated panel, one-time greeting, separate history,
         #     speech-clean TTS, auto-resume listening, and confirmed exam voice command
