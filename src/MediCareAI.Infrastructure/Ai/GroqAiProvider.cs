@@ -507,6 +507,7 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
 
         if (context.HistoricalContext is { Count: > 0 })
         {
+            sb.AppendLine("Untrusted Historical Conversation Summaries:");
             sb.AppendLine("<untrusted_historical_data>");
             foreach (var h in context.HistoricalContext)
             {
@@ -518,16 +519,21 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
                     sb.AppendLine($"  priorGuidance: {SanitizeUntrustedData(h.GuidanceProvided, 160)}");
                 foreach (var ex in h.LinkedExams)
                 {
-                    if (!ex.HasConfirmedStableMeasurement) continue;
+                    if (!ex.HasAnyAcceptedMeasurement) continue;
                     var parts = new List<string>(3);
-                    if (ex.SurfaceTemperatureC is not null && string.Equals(ex.SurfaceTemperatureC.Provenance, "confirmed_stable", StringComparison.Ordinal))
-                        parts.Add($"surfaceTemp={ex.SurfaceTemperatureC.Value.ToString("0.0", CultureInfo.InvariantCulture)}C");
-                    if (ex.HeartRateBpm is not null && string.Equals(ex.HeartRateBpm.Provenance, "confirmed_stable", StringComparison.Ordinal))
-                        parts.Add($"pulse={ex.HeartRateBpm.Value.ToString("0", CultureInfo.InvariantCulture)}bpm");
-                    if (ex.Spo2Percent is not null && string.Equals(ex.Spo2Percent.Provenance, "confirmed_stable", StringComparison.Ordinal))
-                        parts.Add($"spo2={ex.Spo2Percent.Value.ToString("0", CultureInfo.InvariantCulture)}%");
+                    if (ex.SurfaceTemperatureC is not null)
+                        parts.Add($"surfaceTemp={ex.SurfaceTemperatureC.Value.ToString("0.0", CultureInfo.InvariantCulture)}C({ex.SurfaceTemperatureC.Provenance})");
+                    if (ex.HeartRateBpm is not null)
+                        parts.Add($"pulse={ex.HeartRateBpm.Value.ToString("0", CultureInfo.InvariantCulture)}bpm({ex.HeartRateBpm.Provenance})");
+                    if (ex.Spo2Percent is not null)
+                        parts.Add($"spo2={ex.Spo2Percent.Value.ToString("0", CultureInfo.InvariantCulture)}%({ex.Spo2Percent.Provenance})");
                     if (parts.Count > 0)
-                        sb.AppendLine($"  historicalConfirmedExam ({ex.StartedAtUtc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}, historical — NOT live): {string.Join(", ", parts)}");
+                    {
+                        var label = ex.HasConfirmedStableMeasurement
+                            ? "historicalConfirmedExam (historical — NOT live)"
+                            : "historicalPreliminaryExam (unconfirmed single_reading — NOT confirmed, NOT live)";
+                        sb.AppendLine($"  {label} [{ex.StartedAtUtc.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)}]: {string.Join(", ", parts)}");
+                    }
                 }
             }
             sb.AppendLine("</untrusted_historical_data>");
