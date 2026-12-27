@@ -99,7 +99,10 @@
 - `python scripts/groq_mock_smoke.py` — **PASS**
 
 ### Automated GitHub Actions CI Verification (Linux + Chromium Playwright E2E + MQTT + Security + DB Compatibility)
-- Pending push & CI run verification (updated upon green CI completion).
+- Verified code commit: `106b8d2fc24bf2bce92682ae5f710e7ac163e892` (**3/3 workflows green**):
+  - **Backend CI (`pull_request`):** [Run #52099053310](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52099053310) — **success** (all 17/17 steps, including `wwwroot.test.mjs` 58/58, `p24_companion_acceptance_smoke.py`, R05 SQLite compatibility, P09-A TLS/RBAC, and Chromium Playwright E2E for FIX-01 & FIX-02)
+  - **Backend CI (`push`):** [Run #52099047940](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52099047940) — **success**
+  - **P13 prototype UX (`pull_request`):** [Run #52099053304](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52099053304) — **success**
 
 ### Pending Physical / Field Verification (Requires Owner + Hardware)
 - Live spoken Yemeni/Arabic utterances on physical microphone/speakers for mixed urgent commands (`ابدأ الفحص وضيق نفس`) and scoped exam offers with real Groq + SILMA TTS + Faster-Whisper STT.
