@@ -69,11 +69,14 @@ Two additional audit findings were reproduced and fixed across both frontend (`v
 
 ## 4. Screenshots & CI Verification
 
-- **Playwright CI Screenshots (uploaded in `r04-vanilla-ui-screenshots` GitHub Actions artifact):**
-  - `p25-dashboard-desktop.png` (Arabic RTL personal health dashboard with due reminder banner, personal reminders, follow-up section, latest confirmed results, and exam services)
-  - `p25-dashboard-mobile.png` (`390×844` responsive mobile dashboard with zero horizontal overflow)
-  - `p25-settings-reminders-desktop.png` (privacy-by-default reminder & notification preferences with graceful permission-denied state)
-- **GitHub Actions CI:** Recorded after push verification below.
+- **Playwright CI Screenshots (uploaded in `r04-wwwroot-ui-screenshots` GitHub Actions artifact):**
+  - `p25-dashboard-desktop.png` (Arabic RTL personal health dashboard showing hero with active/due reminder summary `التذكيرات النشطة: 2 (1 مستحق)`, exam services, due reminder banner, personal reminders, follow-up section, and latest confirmed results)
+  - `p25-dashboard-mobile.png` (`390×844` responsive mobile dashboard with zero horizontal overflow and exam services above the fold)
+  - `p25-settings-reminders-desktop.png` (privacy-by-default reminder & notification preferences with graceful permission-denied state and honest LAN-only operational disclaimer)
+- **Verified Code Commit:** `0a6603de90da7914c766238477c7a430d0b65223` (**3/3 GitHub Actions workflows green**):
+  - **Backend CI (`pull_request`):** [Run #52104360256](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52104360256) — **success** (17/17 steps incl. Clean Architecture check, Release build `0 warnings`, `wwwroot.test.mjs` `59/59`, `tests/MediCareAI.Tests` deterministic clock/DST/SQLite suite, `p25_reminders_followup_smoke.py` incl. live SignalR WSS two-user isolation, `p24`/`p23`/`p20`/`p18`/`p17`/`p16` smokes, R05 SQLite compatibility from R01, P09-A HTTPS/WSS/MQTT TLS/RBAC, and Chromium Playwright E2E)
+  - **Backend CI (`push`):** [Run #52104354416](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52104354416) — **success**
+  - **P13 prototype UX (`pull_request`):** [Run #52104360193](https://github.com/zeiadalhazmy/MediCareAI/actions/runs/52104360193) — **success**
 
 ---
 
