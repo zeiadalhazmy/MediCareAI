@@ -213,41 +213,67 @@ void testR01FreshCycleReconnectReplayAndDedup() {
   assert(!tracker.isFreshStable(15000, 2, 5000));  // stale after 5s
 }
 
-// P27-B01-R01 Regression #2: Never mix weight and body composition across measurement cycles.
+// P27-B01-R01/R02 Regression #2: Never mix weight and body composition across cycles or epochs,
+// never emit unprovable standalone body composition, and never re-emit duplicate body composition.
 void testR01NoCrossCycleBodyCompositionLeakage() {
   BleScale::MeasurementTracker tracker;
   tracker.onConnected(100);
   tracker.setExamContext(1, true, 100);
 
-  // Cycle 1: standard 0x181B with weight 70.0 kg + body fat 21.4%
-  const uint8_t sigBcWithWeight[10] = {0x28, 0x04, 0xD6, 0x00, 0x26, 0x1A, 0x64, 0x19, 0xB0, 0x36};
+  // Cycle 1: standard 0x181B with embedded weight 70.0 kg + body fat 21.4% + valid SIG timestamp (2026-12-28 10:00:01)
+  // Flags: bit0=0 (SI), bit1=1 (timestamp), bit3=1 (muscle%), bit5=1 (BMR), bit10=1 (weight) -> 0x042A
+  // Wait: simpler verified layout: flags = 0x0402 (SI + timestamp + embedded weight)
+  //   bodyFat = 214 (21.4%), timestamp = 2026-12-28 10:00:01 (EA 07 0C 1C 0A 00 01), weight = 14000 (70.00 kg -> B0 36)
+  const uint8_t sigBcWithWeight[13] = {
+      0x02, 0x04,
+      0xD6, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0A, 0x00, 0x01,
+      0xB0, 0x36
+  };
   const auto fBc1 = BleScale::decodeStandardBodyComp2A9C(sigBcWithWeight, sizeof(sigBcWithWeight));
+  assert(fBc1.valid && fBc1.hasWeight && fBc1.sigTimestamp.valid);
   bool newlyStable = false;
-  assert(tracker.observe(fBc1, 500, newlyStable));
+  assert(tracker.observe(fBc1, 2500, newlyStable));
   assert(newlyStable && tracker.state().hasVerifiedBodyComp);
   assert(approx(tracker.state().stableWeightKg, 70.0f, 0.01f));
   assert(approx(tracker.state().bodyComp.bodyFatPercent, 21.4f, 0.05f));
 
   // Cycle 2: new stable weight 72.50 kg from 0x2A9D WITHOUT body composition MUST clear Cycle 1's body fat!
-  const uint8_t sigW2[3] = {0x00, 0xA4, 0x38}; // 72.50 kg
+  const uint8_t sigW2[3] = {0x00, 0xA4, 0x38}; // 72.50 kg, no timestamp
   const auto fW2 = BleScale::decodeStandardWeight2A9D(sigW2, sizeof(sigW2));
   assert(tracker.observe(fW2, 5000, newlyStable));
   assert(newlyStable && approx(tracker.state().stableWeightKg, 72.50f, 0.01f));
   assert(!tracker.state().hasVerifiedBodyComp && !tracker.state().bodyComp.hasAny());
 
-  // Paired 0x2A9C (body fat only, no embedded weight) arriving >4000ms later MUST be rejected (stale)!
-  const uint8_t sigBcOnly[4] = {0x00, 0x00, 0xE6, 0x00}; // bodyFat=23.0%
-  const auto fBcOnly = BleScale::decodeStandardBodyComp2A9C(sigBcOnly, sizeof(sigBcOnly));
-  assert(!tracker.observe(fBcOnly, 9500, newlyStable));
+  // Standalone 0x2A9C WITHOUT provable timestamp linkage MUST be rejected (leave bodyComp unavailable!),
+  // even when arriving within 4000 ms of 0x2A9D on the same connection!
+  const uint8_t sigBcOnlyNoTs[4] = {0x00, 0x00, 0xE6, 0x00}; // bodyFat=23.0%, no weight, no timestamp
+  const auto fBcOnlyNoTs = BleScale::decodeStandardBodyComp2A9C(sigBcOnlyNoTs, sizeof(sigBcOnlyNoTs));
+  assert(fBcOnlyNoTs.valid && !fBcOnlyNoTs.hasWeight && !fBcOnlyNoTs.sigTimestamp.valid);
+  assert(!tracker.observe(fBcOnlyNoTs, 5500, newlyStable));
   assert(!tracker.state().hasVerifiedBodyComp);
 
-  // Paired 0x2A9C arriving WITHIN 4000ms of same-cycle 0x2A9D weight on same connection attaches cleanly!
-  const uint8_t sigW3[3] = {0x00, 0x90, 0x3A}; // 74.96 kg (14992 * 0.005)
-  const auto fW3 = BleScale::decodeStandardWeight2A9D(sigW3, sizeof(sigW3));
+  // Cycle 3: 0x2A9D weight WITH SIG timestamp 2026-12-28 10:01:05 + standalone 0x2A9C WITH IDENTICAL timestamp
+  // on the SAME connectionEpoch within 4000 ms -> provably linked -> attaches ONCE!
+  // 0x2A9D flags=0x02 (SI + timestamp), weight=14992 (74.96 kg -> 90 3A), ts=2026-12-28 10:01:05
+  const uint8_t sigW3Ts[10] = {
+      0x02, 0x90, 0x3A,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0A, 0x01, 0x05
+  };
+  const uint8_t sigBc3Ts[11] = {
+      0x02, 0x00,
+      0xE6, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0A, 0x01, 0x05
+  };
+  const auto fW3 = BleScale::decodeStandardWeight2A9D(sigW3Ts, sizeof(sigW3Ts));
+  const auto fBc3 = BleScale::decodeStandardBodyComp2A9C(sigBc3Ts, sizeof(sigBc3Ts));
+  assert(fW3.valid && fW3.sigTimestamp.valid && fBc3.valid && fBc3.sigTimestamp.valid);
   assert(tracker.observe(fW3, 12000, newlyStable));
   assert(!tracker.state().hasVerifiedBodyComp);
-  assert(tracker.observe(fBcOnly, 13200, newlyStable));
+  const uint32_t seqBeforeBc = tracker.state().stableEmitSequence;
+  assert(tracker.observe(fBc3, 13200, newlyStable));
   assert(newlyStable && tracker.state().hasVerifiedBodyComp);
+  assert(tracker.state().stableEmitSequence == seqBeforeBc + 1);
   assert(approx(tracker.state().bodyComp.bodyFatPercent, 23.0f, 0.05f));
 
   // Unverified IF 0xFFF0 cycle MUST clear bodyComp and reject any stray 0x2A9C attachment
@@ -257,8 +283,246 @@ void testR01NoCrossCycleBodyCompositionLeakage() {
   tracker.observe(BleScale::decodeIfVendorWeightFrame(liveBuf, 14), 15000, newlyStable);
   assert(tracker.observe(BleScale::decodeIfVendorWeightFrame(stable59, 14), 15500, newlyStable));
   assert(!tracker.state().hasVerifiedBodyComp && !tracker.state().bodyComp.hasAny());
-  assert(!tracker.observe(fBcOnly, 15800, newlyStable));
+  assert(!tracker.observe(fBc3, 15800, newlyStable));
   assert(!tracker.state().hasVerifiedBodyComp);
+}
+
+// P27-B01-R02 Regression #1: NEVER accept an IF 0xAA stable frame without proof of a new
+// measurement cycle, even long after StaleReplayGuardMs has elapsed! Passage of time is NOT freshness.
+void testR02IfNeverAcceptsElapsedTimeWithoutFreshCycleProof() {
+  BleScale::MeasurementTracker tracker;
+  uint8_t zeroBuf[14], liveBuf[14], stable18[14], stable59[14];
+  buildIfFrame(zeroBuf, 0, 0, 0x12, 0xA0);
+  buildIfFrame(liveBuf, 1805, 398, 0x12, 0xA0);
+  buildIfFrame(stable18, 1815, 400, 0x12, 0xAA);
+  buildIfFrame(stable59, 5945, 1311, 0x12, 0xAA);
+
+  const auto fZero = BleScale::decodeIfVendorWeightFrame(zeroBuf, 14);
+  const auto fLive = BleScale::decodeIfVendorWeightFrame(liveBuf, 14);
+  const auto fStable18 = BleScale::decodeIfVendorWeightFrame(stable18, 14);
+  const auto fStable59 = BleScale::decodeIfVendorWeightFrame(stable59, 14);
+
+  bool newlyStable = false;
+
+  // Connect at t=100, start Exam 1 at t=100. Wait 15,000 ms (7.5x StaleReplayGuardMs!).
+  // A brand-new IF 0xAA (18.15 kg) arrives with NO prior 0xA0 live ramp or 0.00 kg unload -> MUST BE REJECTED!
+  tracker.onConnected(100);
+  tracker.setExamContext(1, true, 100);
+  assert(!tracker.observe(fStable18, 15100, newlyStable));
+  assert(!newlyStable && !tracker.state().hasStableWeight);
+
+  // Even 60 seconds later, another IF 0xAA (59.45 kg) with NO live/unload proof -> STILL REJECTED!
+  assert(!tracker.observe(fStable59, 60000, newlyStable));
+  assert(!newlyStable && !tracker.state().hasStableWeight);
+
+  // Reconnect at t=61000, wait 10s, send IF 0xAA without fresh activity in the new connection -> REJECTED!
+  tracker.onDisconnected();
+  tracker.onConnected(61000);
+  assert(!tracker.observe(fStable18, 71000, newlyStable));
+  assert(!newlyStable && !tracker.state().hasStableWeight);
+
+  // Now send a real live 0xA0 frame in Exam 1 on this connection -> then 0xAA (18.15 kg) IS ACCEPTED!
+  assert(!tracker.observe(fLive, 72000, newlyStable));
+  assert(tracker.observe(fStable18, 72500, newlyStable));
+  assert(newlyStable && tracker.state().hasStableWeight);
+  assert(approx(tracker.state().stableWeightKg, 18.15f, 0.001f));
+  assert(tracker.state().stableEmitSequence == 1);
+
+  // Another DIFFERENT IF 0xAA (59.45 kg) arriving 20s later WITHOUT fresh 0xA0 or 0.00 kg unload -> REJECTED!
+  assert(!tracker.observe(fStable59, 92500, newlyStable));
+  assert(approx(tracker.state().stableWeightKg, 18.15f, 0.001f));
+  assert(tracker.state().stableEmitSequence == 1);
+
+  // User steps off (0.00 kg unload) -> proves fresh cycle -> next 0xAA (59.45 kg) IS ACCEPTED!
+  assert(!tracker.observe(fZero, 93000, newlyStable));
+  assert(tracker.observe(fStable59, 93500, newlyStable));
+  assert(newlyStable && approx(tracker.state().stableWeightKg, 59.45f, 0.001f));
+  assert(tracker.state().stableEmitSequence == 2);
+
+  // Standard SIG cached replay check: Exam 2 starts with cached SIG weight from Exam 1 (same timestamp):
+  // even after 30s elapsed time, cached replay MUST be rejected!
+  const uint8_t sigW1Ts[10] = {
+      0x02, 0xA4, 0x38, // 72.50 kg
+      0xEA, 0x07, 0x0C, 0x1C, 0x0B, 0x00, 0x00
+  };
+  const auto fSigW1 = BleScale::decodeStandardWeight2A9D(sigW1Ts, sizeof(sigW1Ts));
+  tracker.setExamContext(2, true, 100000);
+  assert(tracker.observe(fSigW1, 100500, newlyStable));
+  assert(newlyStable && approx(tracker.state().stableWeightKg, 72.50f, 0.01f));
+
+  // Exam 3 starts -> same cached 72.50 kg + same timestamp arrives 30s later -> REJECTED!
+  tracker.setExamContext(3, true, 110000);
+  assert(!tracker.observe(fSigW1, 140000, newlyStable));
+  assert(!tracker.state().hasStableWeight);
+
+  // New timestamp (11:05:00) for same weight 72.50 kg proves a fresh measurement -> ACCEPTED!
+  const uint8_t sigW1NewTs[10] = {
+      0x02, 0xA4, 0x38,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0B, 0x05, 0x00
+  };
+  const auto fSigW1New = BleScale::decodeStandardWeight2A9D(sigW1NewTs, sizeof(sigW1NewTs));
+  assert(tracker.observe(fSigW1New, 141000, newlyStable));
+  assert(newlyStable && approx(tracker.state().stableWeightKg, 72.50f, 0.01f));
+}
+
+// P27-B01-R02 Regression #2: Cross-epoch body composition rejection, duplicate body-comp suppression,
+// timestamp-mismatch rejection, and leaving unproven body composition unavailable.
+void testR02BodyCompCrossEpochDuplicateAndUnprovenLinkage() {
+  BleScale::MeasurementTracker tracker;
+  bool newlyStable = false;
+
+  // 0x2A9D weight 74.96 kg with timestamp 2026-12-28 12:00:10
+  const uint8_t sigW[10] = {
+      0x02, 0x90, 0x3A,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x00, 0x0A
+  };
+  // Standalone 0x2A9C body fat 22.5% (225 = 0x00E1) with SAME timestamp
+  const uint8_t sigBcSameTs[11] = {
+      0x02, 0x00, 0xE1, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x00, 0x0A
+  };
+  // Standalone 0x2A9C with DIFFERENT timestamp (12:00:09)
+  const uint8_t sigBcDiffTs[11] = {
+      0x02, 0x00, 0xE1, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x00, 0x09
+  };
+  // 0x2A9C WITH embedded weight 74.96 kg + body fat 22.5% + SAME timestamp
+  const uint8_t sigBcEmbedded[13] = {
+      0x02, 0x04, 0xE1, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x00, 0x0A,
+      0x90, 0x3A
+  };
+  const auto fW = BleScale::decodeStandardWeight2A9D(sigW, sizeof(sigW));
+  const auto fBcSame = BleScale::decodeStandardBodyComp2A9C(sigBcSameTs, sizeof(sigBcSameTs));
+  const auto fBcDiff = BleScale::decodeStandardBodyComp2A9C(sigBcDiffTs, sizeof(sigBcDiffTs));
+  const auto fBcEmbedded = BleScale::decodeStandardBodyComp2A9C(sigBcEmbedded, sizeof(sigBcEmbedded));
+
+  // Case A: Cross-epoch rejection (0x2A9D on epoch 1 -> disconnect/reconnect to epoch 2 -> 0x2A9C arrives within 1s)
+  tracker.onConnected(1000);
+  tracker.setExamContext(1, true, 1000);
+  assert(tracker.observe(fW, 1200, newlyStable));
+  assert(!tracker.state().hasVerifiedBodyComp);
+  const uint32_t seqAfterW = tracker.state().stableEmitSequence;
+
+  tracker.onDisconnected();
+  tracker.onConnected(1500);
+  // Standalone 0x2A9C on new connectionEpoch MUST be rejected!
+  assert(!tracker.observe(fBcSame, 1800, newlyStable));
+  assert(!newlyStable && !tracker.state().hasVerifiedBodyComp);
+  assert(tracker.state().stableEmitSequence == seqAfterW);
+  // Embedded-weight 0x2A9C for same weight on new connectionEpoch MUST ALSO be rejected!
+  assert(!tracker.observe(fBcEmbedded, 1900, newlyStable));
+  assert(!newlyStable && !tracker.state().hasVerifiedBodyComp);
+  assert(tracker.state().stableEmitSequence == seqAfterW);
+
+  // Case B: Timestamp mismatch on same connectionEpoch -> rejected (left unavailable!)
+  tracker.setExamContext(2, true, 5000);
+  assert(tracker.observe(fW, 5200, newlyStable));
+  assert(!tracker.observe(fBcDiff, 5500, newlyStable));
+  assert(!tracker.state().hasVerifiedBodyComp);
+
+  // Case C: Exact matching timestamp on same connectionEpoch -> attaches ONCE, then duplicates suppressed!
+  const uint32_t seqBeforeAttach = tracker.state().stableEmitSequence;
+  assert(tracker.observe(fBcSame, 5700, newlyStable));
+  assert(newlyStable && tracker.state().hasVerifiedBodyComp);
+  assert(tracker.state().stableEmitSequence == seqBeforeAttach + 1);
+  // Duplicate standalone 0x2A9C MUST be suppressed (no re-emission!)
+  assert(!tracker.observe(fBcSame, 5900, newlyStable));
+  assert(!newlyStable && tracker.state().stableEmitSequence == seqBeforeAttach + 1);
+  // Duplicate embedded-weight 0x2A9C MUST ALSO be suppressed!
+  assert(!tracker.observe(fBcEmbedded, 6100, newlyStable));
+  assert(!newlyStable && tracker.state().stableEmitSequence == seqBeforeAttach + 1);
+
+  // Case D: Atomic 0x2A9C (with embedded weight) emitted once -> repeated identical 0x2A9C MUST be suppressed!
+  const uint8_t sigBcAtomic[13] = {
+      0x02, 0x04, 0xD6, 0x00,
+      0xEA, 0x07, 0x0C, 0x1C, 0x0C, 0x02, 0x00,
+      0xB0, 0x36 // 70.00 kg
+  };
+  const auto fBcAtomic = BleScale::decodeStandardBodyComp2A9C(sigBcAtomic, sizeof(sigBcAtomic));
+  tracker.setExamContext(3, true, 10000);
+  assert(tracker.observe(fBcAtomic, 10200, newlyStable));
+  assert(newlyStable && tracker.state().hasVerifiedBodyComp);
+  const uint32_t seqAtomic = tracker.state().stableEmitSequence;
+  assert(!tracker.observe(fBcAtomic, 10400, newlyStable));
+  assert(!newlyStable && tracker.state().stableEmitSequence == seqAtomic);
+}
+
+// P27-B01-R02 Regression #3: Durable stable-weight delivery buffer survives subsequent 1 Hz telemetry
+// samples, never marks sent before MQTT PUBACK==0x00, preserves exact measurementId across retries,
+// suppresses duplicates after acceptance, and respects exam-change & freshness bounds.
+void testR02StableDeliveryBufferDurabilityAndIdempotency() {
+  BleScale::StableDeliveryBuffer buf;
+  uint32_t seqCounter = 100;
+  BleScale::BodyCompositionReading emptyBc{};
+  BleScale::StableDeliveryItem item{};
+
+  // Start Exam generation 7
+  buf.onExamChanged(7);
+  assert(!buf.hasPending());
+
+  // 1. Confirmed stable weight 59.45 kg (emitSeq=1, cycle=1, captured at t=1000) is staged
+  assert(buf.stage(7, 1, 1, 1000, 59.45f, BleScale::ProtocolKind::VerifiedIfFff0,
+                   false, BleScale::ProtocolKind::Unknown, emptyBc,
+                   1050, 15000, seqCounter));
+  assert(buf.hasPending());
+  assert(seqCounter == 101);
+
+  // 2. Simulate 5 subsequent 1 Hz regular sensor telemetry ticks (separate queue) + re-staging
+  //    attempts while MQTT has NOT yet acknowledged -> stable reading is NEVER lost and keeps
+  //    the EXACT same measurementSeqId (101) for idempotent retry!
+  for (uint32_t t = 2000; t <= 6000; t += 1000) {
+    assert(!buf.stage(7, 1, 1, 1000, 59.45f, BleScale::ProtocolKind::VerifiedIfFff0,
+                      false, BleScale::ProtocolKind::Unknown, emptyBc,
+                      t, 15000, seqCounter));
+    assert(buf.peekReady(t, 15000, item));
+    assert(approx(item.weightKg, 59.45f, 0.001f));
+    assert(item.measurementSeqId == 101);  // idempotency ID preserved across every retry!
+    assert(item.emitSeq == 1 && item.generation == 7);
+  }
+  assert(seqCounter == 101);
+
+  // 3. MQTT PUBACK == 0x00 arrives -> marks acked; buffer empties; re-staging same emitSeq is blocked!
+  buf.onMqttAccepted(7, 1);
+  assert(!buf.hasPending());
+  assert(buf.ackedEmitSeq() == 1);
+  assert(!buf.peekReady(6500, 15000, item));
+  assert(!buf.stage(7, 1, 1, 1000, 59.45f, BleScale::ProtocolKind::VerifiedIfFff0,
+                    false, BleScale::ProtocolKind::Unknown, emptyBc,
+                    6600, 15000, seqCounter));
+  assert(seqCounter == 101);
+
+  // 4. Freshness expiry: a new stable weight (emitSeq=2, captured at t=10000) expires after 15000 ms
+  assert(buf.stage(7, 2, 2, 10000, 18.15f, BleScale::ProtocolKind::VerifiedIfFff0,
+                   false, BleScale::ProtocolKind::Unknown, emptyBc,
+                   10100, 15000, seqCounter));
+  assert(buf.peekReady(24999, 15000, item) && item.measurementSeqId == 102);
+  assert(!buf.peekReady(25000, 15000, item));  // expired at 15000 ms!
+  assert(!buf.hasPending());
+  assert(buf.ackedEmitSeq() == 1);  // expired item was NOT falsely marked accepted
+
+  // 5. Broker explicit non-zero PUBACK rejection drops emitSeq=3 and prevents infinite re-staging
+  assert(buf.stage(7, 3, 3, 26000, 14.15f, BleScale::ProtocolKind::VerifiedIfFff0,
+                   false, BleScale::ProtocolKind::Unknown, emptyBc,
+                   26100, 15000, seqCounter));
+  buf.onMqttRejected(7, 3);
+  assert(!buf.hasPending());
+  assert(!buf.stage(7, 3, 3, 26000, 14.15f, BleScale::ProtocolKind::VerifiedIfFff0,
+                    false, BleScale::ProtocolKind::Unknown, emptyBc,
+                    26200, 15000, seqCounter));
+
+  // 6. Exam change immediately drops any unacked prior-session stable weight (never leaks across sessions!)
+  assert(buf.stage(7, 4, 4, 30000, 11.20f, BleScale::ProtocolKind::VerifiedIfFff0,
+                   false, BleScale::ProtocolKind::Unknown, emptyBc,
+                   30100, 15000, seqCounter));
+  assert(buf.hasPending());
+  buf.onExamChanged(8);
+  assert(!buf.hasPending());
+  assert(!buf.peekReady(30200, 15000, item));
+  // Stale generation 7 snapshot cannot be staged into Exam generation 8
+  assert(!buf.stage(7, 4, 4, 30000, 11.20f, BleScale::ProtocolKind::VerifiedIfFff0,
+                    false, BleScale::ProtocolKind::Unknown, emptyBc,
+                    30300, 15000, seqCounter));
 }
 
 // P27-B01-R01 Regression #3: NVS binding preservation & multi-scale one-time selection.
@@ -359,8 +623,11 @@ int main() {
   testStandardWeight2A9DAndBodyComp2A9C();
   testR01FreshCycleReconnectReplayAndDedup();
   testR01NoCrossCycleBodyCompositionLeakage();
+  testR02IfNeverAcceptsElapsedTimeWithoutFreshCycleProof();
+  testR02BodyCompCrossEpochDuplicateAndUnprovenLinkage();
+  testR02StableDeliveryBufferDurabilityAndIdempotency();
   testR01NvsBindingPreservationAndMultiScaleSelection();
   testR01GattWatchdogTimeoutsAndBackoff();
-  printf("ble_scale_protocol_test: ALL PASS (including P27-B01-R01)\n");
+  printf("ble_scale_protocol_test: ALL PASS (including P27-B01-R01 and P27-B01-R02)\n");
   return 0;
 }

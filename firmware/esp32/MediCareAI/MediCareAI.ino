@@ -46,8 +46,6 @@ uint32_t lastDiagnosticAt = 0;
 uint32_t lastPulseServiceAt = 0;
 uint32_t maxPulseGap = 0;
 uint32_t sensorGeneration = 0;
-uint32_t lastSubmittedStableGen = 0;
-uint32_t lastSubmittedStableEmitSeq = 0;
 char serialCmdBuf[64] = {};
 size_t serialCmdLen = 0;
 bool pulseServiced = false;
@@ -152,6 +150,8 @@ void reportSensors(uint32_t now) {
   const bool surfaceCandidate = surfaceFilter.estimate(1.5f, filteredSurface);
 
   // Read latest non-blocking BLE scale snapshot (kg only; never blocks Core 1 MAX30100 loop).
+  // Confirmed stable weight delivery is owned durably by Lan::worker()'s StableDeliveryBuffer
+  // until MQTT PUBACK == 0x00, so regular 1 Hz xQueueOverwrite(samples) NEVER drops or loses it!
   const auto scaleSnap = BleScaleAdapter::snapshot();
   constexpr uint32_t ScaleFreshMs = 6000;
   const bool stableMatchesExam =
@@ -159,34 +159,22 @@ void reportSensors(uint32_t now) {
       scaleSnap.hasStableWeight &&
       scaleSnap.generation == sensorGeneration &&
       uint32_t(now - scaleSnap.stableCapturedAtMs) <= ScaleFreshMs;
-  // Emit each confirmed stable cycle AT MOST ONCE per exam generation (prevents 1 Hz duplicate MQTT frames).
-  const bool hasNewStableToSubmit =
-      stableMatchesExam &&
-      (scaleSnap.generation != lastSubmittedStableGen ||
-       scaleSnap.stableEmitSequence != lastSubmittedStableEmitSeq);
   const bool hasFreshLiveWeight =
       !stableMatchesExam &&
       scaleSnap.examActive &&
       scaleSnap.hasLiveWeight &&
       scaleSnap.generation == sensorGeneration &&
       uint32_t(now - scaleSnap.liveCapturedAtMs) <= ScaleFreshMs;
-  const bool hasWeightToSubmit = hasNewStableToSubmit || hasFreshLiveWeight;
-  const float reportedWeightKg = hasNewStableToSubmit ? scaleSnap.stableWeightKg : scaleSnap.liveWeightKg;
-  if (hasNewStableToSubmit) {
-    lastSubmittedStableGen = scaleSnap.generation;
-    lastSubmittedStableEmitSeq = scaleSnap.stableEmitSequence;
-  }
 
 #ifdef MEDICARE_LAN_ENABLED
   Lan::submit({millis(), sensorGeneration, filteredSurface, bpm, spo2,
                surfaceCandidate, hasBpm, hasSpo2, objectDetected,
-               reportedWeightKg, hasWeightToSubmit, hasNewStableToSubmit,
-               hasNewStableToSubmit ? scaleSnap.stableCycleId : 0u,
-               hasNewStableToSubmit ? scaleSnap.stableEmitSequence : 0u,
+               scaleSnap.liveWeightKg, hasFreshLiveWeight, false,
+               0u, 0u,
                scaleSnap.protocol,
-               hasNewStableToSubmit && scaleSnap.hasVerifiedBodyComp,
-               hasNewStableToSubmit ? scaleSnap.bodyCompProtocol : BleScale::ProtocolKind::Unknown,
-               hasNewStableToSubmit ? scaleSnap.bodyComp : BleScale::BodyCompositionReading{}});
+               false,
+               BleScale::ProtocolKind::Unknown,
+               BleScale::BodyCompositionReading{}});
 #else
   BleScaleAdapter::service(now);
 #endif
@@ -313,8 +301,6 @@ void loop() {
   const uint32_t currentGeneration = Lan::generation();
   if (sensorGeneration != currentGeneration) {
     sensorGeneration = currentGeneration;
-    lastSubmittedStableGen = 0;
-    lastSubmittedStableEmitSeq = 0;
     surfaceFilter.clear();
     pulseWindow.clear();
     objectFilter.reset(digitalRead(Pins::Object) == LOW, millis());

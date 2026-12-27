@@ -61,6 +61,7 @@ constexpr uint32_t PublishMs = 1000;
 constexpr uint32_t MqttIdleMs = 8000;
 constexpr uint32_t FreshSampleMs = 3000;
 constexpr uint32_t PendingMaxMs = 8000; // bounded live retry, not a historical backlog
+constexpr uint32_t StableWeightDeliveryMaxMs = 15000; // bounded retry window until MQTT PUBACK == 0x00
 constexpr uint32_t StartupGraceMs = 30000;
 constexpr uint32_t NtpRetryMs = 60000;
 constexpr time_t MinValidEpochUtc = 1700000000;
@@ -449,6 +450,38 @@ inline String makePayload(const Sample& s, const String& session, const String& 
   return json;
 }
 
+inline String makeStableWeightPayload(const BleScale::StableDeliveryItem& w,
+                                      const String& session,
+                                      const String& id) {
+  JsonDocument doc;
+  doc["deviceId"] = DEVICE_ID;
+  doc["sessionId"] = session;
+  doc["measurementId"] = id;
+  doc["weightKg"] = roundf(w.weightKg * 100.0f) / 100.0f;
+  doc["weightStable"] = true;
+  doc["weightSource"] = BleScale::protocolName(w.protocol);
+  if (w.cycleId > 0) {
+    doc["measurementCycleId"] = String("gen-") + String(w.generation) + "-c" + String(w.cycleId);
+  }
+  if (w.hasVerifiedBodyComp && BleScale::isVerifiedBodyCompProtocol(w.bodyCompProtocol) && w.bodyComp.hasAny()) {
+    JsonObject bc = doc["bodyComposition"].to<JsonObject>();
+    bc["source"] = BleScale::protocolName(w.bodyCompProtocol);
+    if (w.cycleId > 0) {
+      bc["measurementCycleId"] = String("gen-") + String(w.generation) + "-c" + String(w.cycleId);
+    }
+    if (w.bodyComp.hasBodyFatPercent) bc["bodyFatPercent"] = roundf(w.bodyComp.bodyFatPercent * 10.0f) / 10.0f;
+    if (w.bodyComp.hasMusclePercent) bc["musclePercent"] = roundf(w.bodyComp.musclePercent * 10.0f) / 10.0f;
+    if (w.bodyComp.hasMuscleMassKg) bc["muscleMassKg"] = roundf(w.bodyComp.muscleMassKg * 100.0f) / 100.0f;
+    if (w.bodyComp.hasBodyWaterMassKg) bc["bodyWaterMassKg"] = roundf(w.bodyComp.bodyWaterMassKg * 100.0f) / 100.0f;
+    if (w.bodyComp.hasFatFreeMassKg) bc["fatFreeMassKg"] = roundf(w.bodyComp.fatFreeMassKg * 100.0f) / 100.0f;
+    if (w.bodyComp.hasBasalMetabolicRateKcal) bc["basalMetabolicRateKcal"] = static_cast<int>(lroundf(w.bodyComp.basalMetabolicRateKcal));
+    if (w.bodyComp.hasImpedanceOhm) bc["impedanceOhm"] = roundf(w.bodyComp.impedanceOhm * 10.0f) / 10.0f;
+  }
+  String json;
+  serializeJson(doc, json);
+  return json;
+}
+
 inline void worker(void*) {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
@@ -464,6 +497,10 @@ inline void worker(void*) {
   bool everConnected = false;
   MqttLink mqtt;
   Indicators::SessionEventTracker sessionTracker;
+  BleScale::StableDeliveryBuffer stableDelivery;
+  bool pendingIsStableWeight = false;
+  uint32_t pendingStableGen = 0;
+  uint32_t pendingStableEmitSeq = 0;
   bool timeStarted = false;
   bool tlsBannerPrinted = false;
   String session, activeScope, pending, pendingId;
@@ -551,10 +588,14 @@ inline void worker(void*) {
           mqtt.close();
           pending = "";
           pendingId = "";
+          pendingIsStableWeight = false;
+          pendingStableGen = 0;
+          pendingStableEmitSeq = 0;
           observedAt = millis();
           session = current;
           activeScope = hb.activeExamScope;
           ++sampleGeneration; // require acquisition window reset for the new exam
+          stableDelivery.onExamChanged(sampleGeneration.load());
           BleScaleAdapter::setExamContext(sampleGeneration.load(), session.length() > 0, activeScope == "weight");
           publishAttempted = false;
         } else {
@@ -569,43 +610,87 @@ inline void worker(void*) {
                       ESP.getFreeHeap());
       }
     }
-    if (sessionKnown && session.length() &&
-        (!publishAttempted || due(millis(), publishAt, PublishMs))) {
-      // No catch-up burst: each new measurement uses the latest fresh sample.
-      if (pending.length() && due(millis(), pendingAt, PendingMaxMs)) {
-        Serial.println("MQTT pending expired; acceptance unknown");
-        pending = "";
+    if (sessionKnown && session.length()) {
+      // Stage any newly confirmed stable BLE scale reading directly from BleScaleAdapter so it is
+      // NEVER overwritten or dropped by 1 Hz regular sensor xQueueOverwrite(samples) updates.
+      const uint32_t nowStage = millis();
+      const auto scaleSnap = BleScaleAdapter::snapshot();
+      if (scaleSnap.examActive && scaleSnap.hasStableWeight && scaleSnap.generation == generation()) {
+        stableDelivery.stage(
+            scaleSnap.generation,
+            scaleSnap.stableEmitSequence,
+            scaleSnap.stableCycleId,
+            scaleSnap.stableCapturedAtMs,
+            scaleSnap.stableWeightKg,
+            scaleSnap.protocol,
+            scaleSnap.hasVerifiedBodyComp,
+            scaleSnap.bodyCompProtocol,
+            scaleSnap.bodyComp,
+            nowStage,
+            StableWeightDeliveryMaxMs,
+            sequence);
       }
-      if (!pending.length()) {
-        Sample sample;
-        if (xQueuePeek(samples, &sample, 0) == pdTRUE &&
-            sample.generation == generation() &&
-            !due(millis(), sample.capturedAt, FreshSampleMs) &&
-            int32_t(sample.capturedAt - observedAt) >= 0) {
-          pendingId = String(bootId) + "-" + String(++sequence);
-          pending = makePayload(sample, session, pendingId);
-          pendingAt = sample.capturedAt;
-          observedAt = sample.capturedAt + 1;
-        }
-      }
-      if (pending.length()) {
-        publishAttempted = true;
-        publishAt = millis();
-        uint8_t reason = 0xFF;
-        if (mqtt.publish(pending, reason)) {
-          if (reason == 0)
-            Serial.printf("MQTT accepted id=%s ageMs=%lu ackMs=%lu\n",
-                          pendingId.c_str(), (unsigned long)(millis() - pendingAt),
-                          (unsigned long)(millis() - publishAt));
-          else {
-            Serial.printf("MQTT non-success PUBACK=0x%02X id=%s\n", reason, pendingId.c_str());
-            // Reconfirm authorization/session before another submission.
-            sessionKnown = false;
-            heartbeatAttempted = false;
-          }
+
+      if (!publishAttempted || due(millis(), publishAt, PublishMs) ||
+          (!pending.length() && stableDelivery.hasPending())) {
+        // Bounded live retry: stable weight uses StableWeightDeliveryMaxMs, live telemetry uses PendingMaxMs.
+        const uint32_t activePendingMaxMs = pendingIsStableWeight ? StableWeightDeliveryMaxMs : PendingMaxMs;
+        if (pending.length() && due(millis(), pendingAt, activePendingMaxMs)) {
+          Serial.println("MQTT pending expired; acceptance unknown");
           pending = "";
-        } else {
-          Serial.println("MQTT delivery unknown; retry identical payload if still fresh");
+          pendingIsStableWeight = false;
+        }
+        if (!pending.length()) {
+          // Prioritize unacked confirmed stable weight ahead of regular 1 Hz samples (reusing exact measurementId).
+          BleScale::StableDeliveryItem stableItem{};
+          if (stableDelivery.peekReady(millis(), StableWeightDeliveryMaxMs, stableItem)) {
+            pendingId = String(bootId) + "-" + String(stableItem.measurementSeqId);
+            pending = makeStableWeightPayload(stableItem, session, pendingId);
+            pendingAt = stableItem.capturedAtMs;
+            pendingIsStableWeight = true;
+            pendingStableGen = stableItem.generation;
+            pendingStableEmitSeq = stableItem.emitSeq;
+          } else {
+            Sample sample;
+            if (xQueuePeek(samples, &sample, 0) == pdTRUE &&
+                sample.generation == generation() &&
+                !due(millis(), sample.capturedAt, FreshSampleMs) &&
+                int32_t(sample.capturedAt - observedAt) >= 0) {
+              pendingId = String(bootId) + "-" + String(++sequence);
+              pending = makePayload(sample, session, pendingId);
+              pendingAt = sample.capturedAt;
+              observedAt = sample.capturedAt + 1;
+              pendingIsStableWeight = false;
+            }
+          }
+        }
+        if (pending.length()) {
+          publishAttempted = true;
+          publishAt = millis();
+          uint8_t reason = 0xFF;
+          if (mqtt.publish(pending, reason)) {
+            if (reason == 0) {
+              if (pendingIsStableWeight) {
+                stableDelivery.onMqttAccepted(pendingStableGen, pendingStableEmitSeq);
+              }
+              Serial.printf("MQTT accepted id=%s ageMs=%lu ackMs=%lu%s\n",
+                            pendingId.c_str(), (unsigned long)(millis() - pendingAt),
+                            (unsigned long)(millis() - publishAt),
+                            pendingIsStableWeight ? " [stable-weight]" : "");
+            } else {
+              if (pendingIsStableWeight) {
+                stableDelivery.onMqttRejected(pendingStableGen, pendingStableEmitSeq);
+              }
+              Serial.printf("MQTT non-success PUBACK=0x%02X id=%s\n", reason, pendingId.c_str());
+              // Reconfirm authorization/session before another submission.
+              sessionKnown = false;
+              heartbeatAttempted = false;
+            }
+            pending = "";
+            pendingIsStableWeight = false;
+          } else {
+            Serial.println("MQTT delivery unknown; retry identical payload if still fresh");
+          }
         }
       }
     }

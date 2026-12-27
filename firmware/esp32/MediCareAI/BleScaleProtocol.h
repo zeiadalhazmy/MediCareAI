@@ -101,6 +101,22 @@ struct BodyCompositionReading {
   }
 };
 
+struct SigTimestamp {
+  bool valid = false;
+  uint16_t year = 0;
+  uint8_t month = 0;
+  uint8_t day = 0;
+  uint8_t hour = 0;
+  uint8_t minute = 0;
+  uint8_t second = 0;
+
+  bool equals(const SigTimestamp& other) const {
+    return valid && other.valid &&
+           year == other.year && month == other.month && day == other.day &&
+           hour == other.hour && minute == other.minute && second == other.second;
+  }
+};
+
 struct DecodedFrame {
   bool valid = false;
   bool isZeroUnload = false;  // Valid-checksum 0.00 kg IF frame: proves scale unloaded, NEVER a valid weight
@@ -109,6 +125,9 @@ struct DecodedFrame {
   float weightKg = NAN;
   bool isStable = false;
   uint8_t rawDisplayUnitByte = 0;  // diagnostic only (IF byte 11: 0x11 vs 0x12); NEVER alters weightKg
+  SigTimestamp sigTimestamp{};
+  bool hasUserId = false;
+  uint8_t userId = 0xFF;
   bool hasScaleBmi = false;
   float scaleBmi = NAN;
   bool hasScaleHeightCm = false;
@@ -122,6 +141,21 @@ inline uint16_t readU16LE(const uint8_t* p) {
 
 inline uint16_t readU16BE(const uint8_t* p) {
   return (static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]);
+}
+
+inline SigTimestamp readSigTimestamp(const uint8_t* p) {
+  SigTimestamp ts{};
+  ts.year = readU16LE(p);
+  ts.month = p[2];
+  ts.day = p[3];
+  ts.hour = p[4];
+  ts.minute = p[5];
+  ts.second = p[6];
+  ts.valid = (ts.year >= 2000 && ts.year <= 2100 &&
+              ts.month >= 1 && ts.month <= 12 &&
+              ts.day >= 1 && ts.day <= 31 &&
+              ts.hour <= 23 && ts.minute <= 59 && ts.second <= 59);
+  return ts;
 }
 
 inline bool elapsedMs(uint32_t nowMs, uint32_t sinceMs, uint32_t intervalMs) {
@@ -219,8 +253,15 @@ inline DecodedFrame decodeStandardWeight2A9D(const uint8_t* data, size_t len) {
   if (!plausibleWeight(kg)) return out;
 
   size_t offset = 3;
-  if (hasTimestamp) offset += 7;
-  if (hasUserId) offset += 1;
+  if (hasTimestamp) {
+    out.sigTimestamp = readSigTimestamp(data + offset);
+    offset += 7;
+  }
+  if (hasUserId) {
+    out.hasUserId = true;
+    out.userId = data[offset];
+    offset += 1;
+  }
   if (hasBmiHeight) {
     const uint16_t rawBmi = readU16LE(data + offset);
     const uint16_t rawHeight = readU16LE(data + offset + 2);
@@ -298,8 +339,15 @@ inline DecodedFrame decodeStandardBodyComp2A9C(const uint8_t* data, size_t len) 
     }
   }
 
-  if (hasTimestamp) cursor += 7;
-  if (hasUserId) cursor += 1;
+  if (hasTimestamp) {
+    out.sigTimestamp = readSigTimestamp(data + cursor);
+    cursor += 7;
+  }
+  if (hasUserId) {
+    out.hasUserId = true;
+    out.userId = data[cursor];
+    cursor += 1;
+  }
   if (hasBmr) {
     const uint16_t kj = readU16LE(data + cursor);
     cursor += 2;
@@ -804,8 +852,12 @@ struct ScaleMeasurementState {
   bool hasStableWeight = false;
   float stableWeightKg = NAN;
   uint32_t stableCapturedAtMs = 0;
+  uint32_t stableConnectionEpoch = 0;
   uint32_t stableCycleId = 0;
   uint32_t stableEmitSequence = 0;
+  SigTimestamp stableSigTimestamp{};
+  bool stableHasUserId = false;
+  uint8_t stableUserId = 0xFF;
   ProtocolKind protocol = ProtocolKind::Unknown;
   bool hasVerifiedBodyComp = false;
   ProtocolKind bodyCompProtocol = ProtocolKind::Unknown;
@@ -821,10 +873,11 @@ class MeasurementTracker {
     const bool becameInactive = (state_.examActive && !examActive);
 
     if (genChanged || becameActive || becameInactive) {
-      // Preserve last observed stable value as stale-replay fingerprint before wiping current-exam state.
+      // Preserve last observed stable value & SIG timestamp as stale-replay fingerprint before wiping current-exam state.
       if (state_.hasStableWeight && plausibleWeight(state_.stableWeightKg)) {
         hasPriorStableFingerprint_ = true;
         priorStableCentiKg_ = static_cast<int32_t>(lroundf(state_.stableWeightKg * 100.0f));
+        priorStableSigTimestamp_ = state_.stableSigTimestamp;
       }
       const uint32_t keptConnEpoch = state_.connectionEpoch;
       state_ = ScaleMeasurementState{};
@@ -858,9 +911,9 @@ class MeasurementTracker {
     setExamContext(generation, true, nowMs);
   }
 
-  // Observes a decoded BLE scale frame. Returns true ONLY when a fresh, verified,
+  // Observes a decoded BLE scale frame. Returns true ONLY when a fresh, proven,
   // deduplicated stable weight cycle for the active exam is accepted (or when a
-  // verified paired 0x181B body composition attaches atomically to the current cycle).
+  // provably linked verified 0x181B body composition attaches once to that exact cycle).
   bool observe(const DecodedFrame& frame, uint32_t nowMs, bool& newlyStabilized) {
     newlyStabilized = false;
 
@@ -869,6 +922,7 @@ class MeasurementTracker {
       state_.hasLiveWeight = false;
       state_.liveWeightKg = NAN;
       hasPriorStableFingerprint_ = false;
+      priorStableSigTimestamp_ = SigTimestamp{};
       if (state_.examActive) {
         sawActivityInExam_ = true;
         sawActivityInConn_ = true;
@@ -878,33 +932,49 @@ class MeasurementTracker {
 
     if (!frame.valid) return false;
 
-    // 2. Outside an active weight/examination session: remember stable fingerprint to
+    // 2. Outside an active examination session: remember stable fingerprint & SIG timestamp to
     //    reject cached replay once an exam starts, and NEVER publish or accept!
     if (!state_.examActive) {
       if (frame.hasWeight && frame.isStable) {
         hasPriorStableFingerprint_ = true;
         priorStableCentiKg_ = static_cast<int32_t>(lroundf(frame.weightKg * 100.0f));
+        priorStableSigTimestamp_ = frame.sigTimestamp;
       }
       return false;
     }
 
     // 3. Separate verified 0x181B body-composition packet (without embedded weight):
-    //    attach ONLY if a confirmed stable 0x181D weight from the SAME exam, SAME connection
-    //    epoch, and within PairedBodyCompWindowMs already exists — never mix across cycles!
+    //    Attach AT MOST ONCE and ONLY when provably linked to the exact current stable
+    //    0x181D weight: same exam generation, same connectionEpoch, within window,
+    //    not already attached (no duplicate re-emission), AND identical valid Bluetooth SIG
+    //    timestamp (and matching userId when present). If linkage cannot be proven, leave
+    //    body composition unavailable!
     if (!frame.hasWeight) {
-      if (isVerifiedBodyCompProtocol(frame.protocol) && frame.bodyComp.hasAny() &&
-          state_.hasStableWeight &&
-          state_.protocol == ProtocolKind::StandardWeight181D &&
-          !elapsedMs(nowMs, state_.stableCapturedAtMs, PairedBodyCompWindowMs)) {
-        state_.hasVerifiedBodyComp = true;
-        state_.bodyCompProtocol = frame.protocol;
-        state_.bodyCompCapturedAtMs = nowMs;
-        state_.bodyComp = frame.bodyComp;
-        state_.stableEmitSequence++;
-        newlyStabilized = true;
-        return true;
+      if (!isVerifiedBodyCompProtocol(frame.protocol) || !frame.bodyComp.hasAny()) {
+        return false;
       }
-      return false;
+      if (!state_.hasStableWeight ||
+          state_.protocol != ProtocolKind::StandardWeight181D ||
+          state_.stableConnectionEpoch != state_.connectionEpoch ||
+          state_.hasVerifiedBodyComp ||
+          elapsedMs(nowMs, state_.stableCapturedAtMs, PairedBodyCompWindowMs)) {
+        return false;
+      }
+      const bool timestampProven = state_.stableSigTimestamp.equals(frame.sigTimestamp);
+      const bool userCompatible = (!state_.stableHasUserId || !frame.hasUserId ||
+                                   state_.stableUserId == frame.userId);
+      if (!timestampProven || !userCompatible) {
+        // Cannot prove this standalone 0x2A9C belongs to the exact 0x2A9D weight -> leave unavailable!
+        return false;
+      }
+
+      state_.hasVerifiedBodyComp = true;
+      state_.bodyCompProtocol = frame.protocol;
+      state_.bodyCompCapturedAtMs = nowMs;
+      state_.bodyComp = frame.bodyComp;
+      state_.stableEmitSequence++;
+      newlyStabilized = true;
+      return true;
     }
 
     // 4. Live unstable frame (0xA0): marks fresh physical cycle activity; NEVER confirms weight
@@ -919,34 +989,65 @@ class MeasurementTracker {
       return false;
     }
 
-    // 5. Stable weight frame (0xAA or standard SIG 0x2A9D / 0x2A9C):
+    // 5. Stable weight frame (0xAA or standard SIG 0x2A9D / 0x2A9C with embedded weight):
     const int32_t centiKg = static_cast<int32_t>(lroundf(frame.weightKg * 100.0f));
 
-    // 5a. Deduplicate repeated stable notifications within the same exam generation.
+    // 5a. If a verified 0x181B packet WITH embedded weight matches the exact already-confirmed
+    //     0x181D weight on the SAME connectionEpoch & cycle window and bodyComp is not yet
+    //     attached, attach it ONCE (provably same weight, same epoch, never re-emitted).
     if (hasEmittedStableForGen_ && centiKg == lastEmittedStableCentiKg_) {
-      // Same weight burst repeated (or replayed after brief reconnect without new cycle):
-      // do NOT re-emit or bump timestamp!
+      if (isVerifiedBodyCompProtocol(frame.protocol) && frame.bodyComp.hasAny() &&
+          state_.hasStableWeight &&
+          state_.protocol == ProtocolKind::StandardWeight181D &&
+          state_.stableConnectionEpoch == state_.connectionEpoch &&
+          !state_.hasVerifiedBodyComp &&
+          !elapsedMs(nowMs, state_.stableCapturedAtMs, PairedBodyCompWindowMs)) {
+        const bool userCompatible = (!state_.stableHasUserId || !frame.hasUserId ||
+                                     state_.stableUserId == frame.userId);
+        const bool tsCompatible =
+            (state_.stableSigTimestamp.valid && frame.sigTimestamp.valid &&
+             state_.stableSigTimestamp.equals(frame.sigTimestamp)) ||
+            (!state_.stableSigTimestamp.valid && !frame.sigTimestamp.valid);
+        if (userCompatible && tsCompatible) {
+          state_.hasVerifiedBodyComp = true;
+          state_.bodyCompProtocol = frame.protocol;
+          state_.bodyCompCapturedAtMs = nowMs;
+          state_.bodyComp = frame.bodyComp;
+          state_.stableEmitSequence++;
+          newlyStabilized = true;
+          return true;
+        }
+      }
+      // Duplicate stable weight (or duplicate 0x181B body composition) -> strictly suppress!
       return false;
     }
 
-    // 5b. Guard against stale / pre-exam / post-reconnect cached stable frame replays:
-    const bool pastExamReplayWindow = elapsedMs(nowMs, examStartedAtMs_, StaleReplayGuardMs);
-    const bool pastConnReplayWindow = elapsedMs(nowMs, connectedAtMs_, StaleReplayGuardMs);
-    const bool matchesPriorCached = hasPriorStableFingerprint_ && (centiKg == priorStableCentiKg_);
-
+    // 5b. Strict fresh-cycle verification — NEVER treat mere passage of time as proof of freshness!
     if (frame.protocol == ProtocolKind::VerifiedIfFff0) {
-      // Verified IF scale streams live 0xA0 / 0.00 kg frames on every real weighing cycle.
-      // Reject any immediate 0xAA cached replay arriving without fresh cycle activity!
-      const bool hasFreshPhysicalCycle = sawActivityInExam_ && sawActivityInConn_;
-      if (!hasFreshPhysicalCycle) {
-        if (!pastExamReplayWindow || !pastConnReplayWindow || matchesPriorCached) {
+      // Verified IF scales emit 0.00 kg unload and/or 0xA0 live frames on every real weighing cycle.
+      // Reject ANY IF 0xAA frame lacking explicit fresh cycle activity in BOTH the current exam
+      // AND the current BLE connection epoch — even if StaleReplayGuardMs has long since passed!
+      if (!sawActivityInExam_ || !sawActivityInConn_) {
+        return false;
+      }
+    } else {
+      // Standard SIG 0x181D / 0x181B:
+      //  - Reject any cached replay of a prior weight fingerprint unless cleared by unload or distinct
+      //    valid SIG timestamp (elapsed time alone NEVER proves a cached weight is fresh!).
+      //  - Also reject timestamp-less notifications arriving inside the immediate post-connect or
+      //    post-exam-start replay guard window.
+      const bool matchesPriorCached = hasPriorStableFingerprint_ && (centiKg == priorStableCentiKg_);
+      if (matchesPriorCached) {
+        const bool hasDistinctTimestamp =
+            frame.sigTimestamp.valid &&
+            (!priorStableSigTimestamp_.valid || !priorStableSigTimestamp_.equals(frame.sigTimestamp));
+        if (!hasDistinctTimestamp) {
           return false;
         }
       }
-    } else {
-      // Standard SIG 0x181D / 0x181B: reject immediate post-connect/post-exam cached replays
-      // of a prior weight inside the guard window.
-      if (matchesPriorCached && (!pastExamReplayWindow || !pastConnReplayWindow)) {
+      if (!frame.sigTimestamp.valid &&
+          (!elapsedMs(nowMs, connectedAtMs_, StaleReplayGuardMs) ||
+           !elapsedMs(nowMs, examStartedAtMs_, StaleReplayGuardMs))) {
         return false;
       }
     }
@@ -961,10 +1062,15 @@ class MeasurementTracker {
     state_.hasStableWeight = true;
     state_.stableWeightKg = frame.weightKg;
     state_.stableCapturedAtMs = nowMs;
+    state_.stableConnectionEpoch = state_.connectionEpoch;
     state_.stableCycleId = nextCycleId_;
     state_.stableEmitSequence++;
+    state_.stableSigTimestamp = frame.sigTimestamp;
+    state_.stableHasUserId = frame.hasUserId;
+    state_.stableUserId = frame.userId;
 
-    // Attach body composition ONLY if it came atomically from this same verified 0x181B frame.
+    // Attach body composition ONLY if it came atomically from this same verified 0x181B frame
+    // (provably linked to this exact weight in the same packet).
     if (isVerifiedBodyCompProtocol(frame.protocol) && frame.bodyComp.hasAny()) {
       state_.hasVerifiedBodyComp = true;
       state_.bodyCompProtocol = frame.protocol;
@@ -981,7 +1087,8 @@ class MeasurementTracker {
     hasEmittedStableForGen_ = true;
     hasPriorStableFingerprint_ = true;
     priorStableCentiKg_ = centiKg;
-    // Require fresh live/unload activity before accepting a subsequent different stable cycle.
+    priorStableSigTimestamp_ = frame.sigTimestamp;
+    // Require fresh live/unload activity before accepting a subsequent different IF stable cycle.
     sawActivityInConn_ = false;
     newlyStabilized = true;
     return true;
@@ -1008,8 +1115,125 @@ class MeasurementTracker {
   bool sawActivityInConn_ = false;
   bool hasPriorStableFingerprint_ = false;
   int32_t priorStableCentiKg_ = -1;
+  SigTimestamp priorStableSigTimestamp_{};
   bool hasEmittedStableForGen_ = false;
   int32_t lastEmittedStableCentiKg_ = -1;
+};
+
+// ---------------- Durable, Idempotent Stable-Weight Delivery Buffer ----------------
+//
+// Ensures confirmed stable scale readings are NEVER lost to xQueueOverwrite(samples)
+// from subsequent 1 Hz telemetry ticks, NEVER marked delivered before MQTT PUBACK == 0x00,
+// retain the exact same measurementId across transient MQTT retries within session and
+// freshness bounds, and are NEVER duplicated after MQTT acceptance.
+
+struct StableDeliveryItem {
+  bool valid = false;
+  uint32_t generation = 0;
+  uint32_t emitSeq = 0;
+  uint32_t cycleId = 0;
+  uint32_t capturedAtMs = 0;
+  float weightKg = NAN;
+  ProtocolKind protocol = ProtocolKind::Unknown;
+  bool hasVerifiedBodyComp = false;
+  ProtocolKind bodyCompProtocol = ProtocolKind::Unknown;
+  BodyCompositionReading bodyComp{};
+  uint32_t measurementSeqId = 0;  // stable idempotency ID reused across MQTT retries
+};
+
+class StableDeliveryBuffer {
+ public:
+  void onExamChanged(uint32_t newGeneration) {
+    activeGeneration_ = newGeneration;
+    staged_ = StableDeliveryItem{};
+    ackedEmitSeq_ = 0;
+  }
+
+  // Stages a newly confirmed stable scale reading from BleScaleAdapter::snapshot().
+  // Returns true if a new unacked item was staged; never overwrites an in-flight identical item
+  // and never re-stages an already MQTT-acked emitSeq.
+  bool stage(uint32_t generation,
+             uint32_t emitSeq,
+             uint32_t cycleId,
+             uint32_t capturedAtMs,
+             float weightKg,
+             ProtocolKind protocol,
+             bool hasVerifiedBodyComp,
+             ProtocolKind bodyCompProtocol,
+             const BodyCompositionReading& bodyComp,
+             uint32_t nowMs,
+             uint32_t maxAgeMs,
+             uint32_t& sequenceCounter) {
+    if (generation != activeGeneration_ || emitSeq == 0 || !plausibleWeight(weightKg)) {
+      return false;
+    }
+    if (emitSeq <= ackedEmitSeq_) {
+      return false;
+    }
+    if (elapsedMs(nowMs, capturedAtMs, maxAgeMs)) {
+      return false;
+    }
+    if (staged_.valid && staged_.generation == generation && staged_.emitSeq == emitSeq) {
+      // Exact same unacked reading already held for delivery/retry; preserve its measurementSeqId!
+      return false;
+    }
+
+    staged_.valid = true;
+    staged_.generation = generation;
+    staged_.emitSeq = emitSeq;
+    staged_.cycleId = cycleId;
+    staged_.capturedAtMs = capturedAtMs;
+    staged_.weightKg = weightKg;
+    staged_.protocol = protocol;
+    staged_.hasVerifiedBodyComp = hasVerifiedBodyComp && isVerifiedBodyCompProtocol(bodyCompProtocol) && bodyComp.hasAny();
+    staged_.bodyCompProtocol = staged_.hasVerifiedBodyComp ? bodyCompProtocol : ProtocolKind::Unknown;
+    staged_.bodyComp = staged_.hasVerifiedBodyComp ? bodyComp : BodyCompositionReading{};
+    staged_.measurementSeqId = ++sequenceCounter;
+    return true;
+  }
+
+  // Returns true with the staged item if still valid & within freshness bounds for active exam.
+  // Automatically expires stale staged items without marking them acked.
+  bool peekReady(uint32_t nowMs, uint32_t maxAgeMs, StableDeliveryItem& outItem) {
+    if (!staged_.valid) return false;
+    if (staged_.generation != activeGeneration_ || elapsedMs(nowMs, staged_.capturedAtMs, maxAgeMs)) {
+      staged_ = StableDeliveryItem{};
+      return false;
+    }
+    outItem = staged_;
+    return true;
+  }
+
+  // Called ONLY when MQTT PUBACK reason == 0x00 confirms durable broker acceptance.
+  void onMqttAccepted(uint32_t generation, uint32_t emitSeq) {
+    if (generation != activeGeneration_) return;
+    if (emitSeq > ackedEmitSeq_) {
+      ackedEmitSeq_ = emitSeq;
+    }
+    if (staged_.valid && staged_.generation == generation && staged_.emitSeq <= ackedEmitSeq_) {
+      staged_ = StableDeliveryItem{};
+    }
+  }
+
+  // Called on non-success PUBACK (e.g. session closed/unauthorized/conflict): broker
+  // definitively rejected this emitSeq, so drop it and suppress infinite re-staging.
+  void onMqttRejected(uint32_t generation, uint32_t emitSeq) {
+    if (generation != activeGeneration_) return;
+    if (emitSeq > ackedEmitSeq_) {
+      ackedEmitSeq_ = emitSeq;
+    }
+    if (staged_.valid && staged_.generation == generation && staged_.emitSeq <= ackedEmitSeq_) {
+      staged_ = StableDeliveryItem{};
+    }
+  }
+
+  bool hasPending() const { return staged_.valid; }
+  uint32_t ackedEmitSeq() const { return ackedEmitSeq_; }
+
+ private:
+  uint32_t activeGeneration_ = 0;
+  uint32_t ackedEmitSeq_ = 0;
+  StableDeliveryItem staged_{};
 };
 
 }  // namespace BleScale

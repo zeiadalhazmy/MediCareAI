@@ -200,3 +200,20 @@ Resumed from Checkpoint `f446752b53f7efd299fbee3e3805078f3073e08e`. The independ
 - **Static Dynamic Memory (RAM):** `61,332 bytes` (**18%**, `266,348 B` free before runtime heap)
 - **Primary ESP32 Flashing Status:** **NOT FLASHED** (pending explicit owner approval).
 
+---
+
+## 8. P27-B01-R02 — Final Measurement Integrity Closure
+
+Resumed from Checkpoint `ff7acb84ade25357b5e94976f231245bdc26516f`. Closed the final two firmware measurement-integrity defects without expanding scope, changing architecture, or altering the kg-only policy:
+
+| R02 Defect | Root Cause Confirmed Before Fix | Fix Implemented | Regression Coverage |
+|---|---|---|---|
+| **1. Strict Freshness & Proven Body-Composition Linkage (`BleScaleProtocol.h`)** | Elapsed time past `StaleReplayGuardMs` could accept an IF `0xAA` reading without explicit fresh cycle activity (`0xA0` / `0.00 kg` unload); standalone `0x2A9C` could attach across `connectionEpoch` boundaries, without matching Bluetooth SIG timestamps, or re-emit on duplicate notifications. | Unconditionally require `sawActivityInExam_ && sawActivityInConn_` for every IF `0xAA` acceptance (elapsed time NEVER proves freshness); preserve `priorStableSigTimestamp_` across exam transitions to block cached SIG replays; require identical `connectionEpoch`, `!hasVerifiedBodyComp`, `PairedBodyCompWindowMs`, and matching valid 7-byte Bluetooth SIG timestamp (plus compatible `userId`) before attaching standalone `0x2A9C`—leaving body composition unavailable whenever linkage cannot be proven; suppress all duplicate body-composition re-emissions. | `testR02IfNeverAcceptsElapsedTimeWithoutFreshCycleProof`, `testR02BodyCompCrossEpochDuplicateAndUnprovenLinkage`, updated `testR01NoCrossCycleBodyCompositionLeakage` (`ble_scale_protocol_test.cpp`). |
+| **2. Durable Stable-Weight Delivery Until MQTT `PUBACK == 0x00` (`MediCareAI.ino` & `LanTransport.h`)** | `MediCareAI.ino` marked a stable weight as submitted as soon as it called `Lan::submit(...)` (`xQueueOverwrite(samples, ...)`), allowing a subsequent 1 Hz sensor sample or transient MQTT failure to overwrite/lose the confirmed weight permanently. | Removed premature submission flags from `MediCareAI.ino`; added `BleScale::StableDeliveryBuffer` owned by `Lan::worker()` (`StableWeightDeliveryMaxMs = 15000 ms`), reading directly from `BleScaleAdapter::snapshot()`, prioritizing unacked stable weight ahead of 1 Hz samples, preserving the exact `measurementId` across transient MQTT retries, marking accepted ONLY on `PUBACK == 0x00`, and immediately dropping unacked items on exam change, broker rejection, or freshness expiry. | `testR02StableDeliveryBufferDurabilityAndIdempotency` (`ble_scale_protocol_test.cpp`). |
+
+### Measured ESP32 Core 2.0.17 Footprint After P27-B01-R02
+- **Partition Scheme:** `Minimal SPIFFS (1.9MB APP with OTA/190KB SPIFFS)` (`1,966,080 B` max app)
+- **Program Flash Used:** `1,714,253 bytes` (**87%**, `+3,952 B` vs. R01)
+- **Static Dynamic Memory (RAM):** `61,340 bytes` (**18%**, `266,340 B` free before runtime heap)
+- **Primary ESP32 Flashing Status:** **NOT FLASHED** (pending explicit owner approval).
+
