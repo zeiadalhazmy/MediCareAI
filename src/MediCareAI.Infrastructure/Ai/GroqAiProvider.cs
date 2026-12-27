@@ -528,6 +528,20 @@ public sealed partial class GroqAiProvider : IAiProvider, IDisposable
             }
         }
 
+        if (context.OptionalHealthProfile is { } prof)
+        {
+            sb.AppendLine();
+            sb.AppendLine("Optional User-Consented General Health Notes (anonymized, no PII; CONTEXT ONLY — never prescribe or diagnose):");
+            if (prof.AgeYears.HasValue)
+                sb.AppendLine($"- ageYears: {prof.AgeYears.Value}");
+            if (!string.IsNullOrWhiteSpace(prof.ChronicConditions))
+                sb.AppendLine($"- selfReportedConditions: {Truncate(prof.ChronicConditions, 240)}");
+            if (!string.IsNullOrWhiteSpace(prof.Allergies))
+                sb.AppendLine($"- selfReportedAllergies: {Truncate(prof.Allergies, 240)}");
+            if (!string.IsNullOrWhiteSpace(prof.CurrentMedications))
+                sb.AppendLine($"- selfReportedMedications: {Truncate(prof.CurrentMedications, 240)}");
+        }
+
         return sb.ToString().TrimEnd();
     }
 

@@ -86,6 +86,8 @@ public static class VoiceWebSocketEndpoint
         AppAuthService auth,
         AssistantUseCases assistant,
         ConversationMemoryUseCases memory,
+        TelemetryUseCases telemetry,
+        HealthRecordsUseCases healthRecords,
         ISpeechWorkerClient speechWorker,
         GroqSpeechProvider? groqSpeech,
         ILogger logger)
@@ -127,7 +129,7 @@ public static class VoiceWebSocketEndpoint
             }
 
             using var ws = await context.WebSockets.AcceptWebSocketAsync();
-            await RunSessionLoopAsync(ws, actor, sessionHash, auth, assistant, memory, speechWorker, groqSpeech, logger, socketCts.Token);
+            await RunSessionLoopAsync(ws, actor, sessionHash, auth, assistant, memory, telemetry, healthRecords, speechWorker, groqSpeech, logger, socketCts.Token);
         }
         finally
         {
@@ -143,6 +145,8 @@ public static class VoiceWebSocketEndpoint
         AppAuthService auth,
         AssistantUseCases assistant,
         ConversationMemoryUseCases memory,
+        TelemetryUseCases telemetry,
+        HealthRecordsUseCases healthRecords,
         ISpeechWorkerClient speechWorker,
         GroqSpeechProvider? groqSpeech,
         ILogger logger,
@@ -619,10 +623,14 @@ public static class VoiceWebSocketEndpoint
 
                 // Selective authorized historical context (max 2 relevant user-owned summaries; never dumps entire history).
                 var historicalContext = memory.SelectHistoricalContext(ownerUsername, transcript, contId);
+                var optionalProfile = healthRecords.GetOptionalAiProfileContext(ownerUsername);
 
                 var prepared = assistant.PrepareVoiceStream(
                     new VoiceConversationRequest(transcript, sid, aiConsent, histCopy),
-                    historicalContext);
+                    historicalContext,
+                    ownerUsername,
+                    allowLegacyUnowned: false,
+                    optionalProfile);
 
                 turnCt.ThrowIfCancellationRequested();
                 if (IsMicSuspended()) return;
@@ -951,16 +959,31 @@ public static class VoiceWebSocketEndpoint
                 switch (type)
                 {
                     case "config":
+                    {
+                        Guid? validatedSid = null;
+                        bool hasSidProp = root.TryGetProperty("sessionId", out var cfgSidProp);
+                        if (hasSidProp && cfgSidProp.ValueKind == JsonValueKind.String && Guid.TryParse(cfgSidProp.GetString(), out var cfgSid))
+                        {
+                            // Strictly verify session ownership on the server before binding!
+                            if (telemetry.GetSessionDetails(cfgSid, ownerUsername, allowLegacyUnowned: false) is not null)
+                                validatedSid = cfgSid;
+                        }
+                        Guid? validatedLinkExam = null;
+                        if (root.TryGetProperty("linkExamId", out var linkProp) && linkProp.ValueKind == JsonValueKind.String && Guid.TryParse(linkProp.GetString(), out var linkedExam))
+                        {
+                            if (telemetry.GetSessionDetails(linkedExam, ownerUsername, allowLegacyUnowned: false) is not null)
+                                validatedLinkExam = linkedExam;
+                        }
                         lock (stateLock)
                         {
-                            if (root.TryGetProperty("sessionId", out var sidProp))
+                            if (hasSidProp)
                             {
-                                boundSessionId = sidProp.ValueKind == JsonValueKind.String && Guid.TryParse(sidProp.GetString(), out var g) ? g : null;
-                                if (boundSessionId.HasValue) linkedExamIds.Add(boundSessionId.Value);
+                                boundSessionId = validatedSid;
+                                if (validatedSid.HasValue) linkedExamIds.Add(validatedSid.Value);
                             }
-                            if (root.TryGetProperty("linkExamId", out var linkProp) && linkProp.ValueKind == JsonValueKind.String && Guid.TryParse(linkProp.GetString(), out var linkedExam))
+                            if (validatedLinkExam.HasValue)
                             {
-                                linkedExamIds.Add(linkedExam);
+                                linkedExamIds.Add(validatedLinkExam.Value);
                             }
                             if (root.TryGetProperty("continueSummaryId", out var csidProp))
                             {
@@ -978,6 +1001,7 @@ public static class VoiceWebSocketEndpoint
                                 clientHandlesTranscript = chProp.GetBoolean();
                         }
                         break;
+                    }
 
                     case "end_conversation":
                     {

@@ -91,29 +91,56 @@ public sealed class TelemetryUseCases(ISimulationStore store, TimeSpan? deviceOn
         };
     }
 
-    public Reading? GetLatestReading(string deviceId) => store.Readings(deviceId, 1).FirstOrDefault();
+    public Reading? GetLatestReading(string deviceId, string? ownerUsername = null, bool allowLegacyUnowned = true) =>
+        ownerUsername is null
+            ? store.Readings(deviceId, 1).FirstOrDefault()
+            : store.ReadingsForActor(deviceId, 1, OwnershipRule.NormalizeUsername(ownerUsername), allowLegacyUnowned).FirstOrDefault();
 
-    public IReadOnlyList<Reading>? GetReadingHistory(string deviceId, int limit) =>
-        store.Exists(deviceId) ? store.Readings(deviceId, limit) : null;
+    public IReadOnlyList<Reading>? GetReadingHistory(string deviceId, int limit, string? ownerUsername = null, bool allowLegacyUnowned = true) =>
+        !store.Exists(deviceId)
+            ? null
+            : ownerUsername is null
+                ? store.Readings(deviceId, limit)
+                : store.ReadingsForActor(deviceId, limit, OwnershipRule.NormalizeUsername(ownerUsername), allowLegacyUnowned);
 
-    public (SessionChange Status, ExamSession? Session) StartSession(string deviceId) =>
-        store.StartSession(deviceId);
+    public (SessionChange Status, ExamSession? Session) StartSession(string deviceId, string? ownerUsername = null, string? scope = null) =>
+        store.StartSession(
+            deviceId,
+            ownerUsername is null ? null : OwnershipRule.NormalizeUsername(ownerUsername),
+            ExamScopeRule.Normalize(scope));
 
-    public (SessionChange Status, ExamSession? Session) EndSession(Guid sessionId, string outcome) =>
-        store.EndSession(sessionId, outcome);
+    public (SessionChange Status, ExamSession? Session) EndSession(
+        Guid sessionId,
+        string outcome,
+        string? ownerUsername = null,
+        bool allowLegacyUnowned = true)
+    {
+        if (ownerUsername is not null)
+        {
+            var details = store.SessionDetails(sessionId);
+            if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, ownerUsername, allowLegacyUnowned))
+                return (SessionChange.NotFound, null);
+        }
+        return store.EndSession(sessionId, outcome);
+    }
 
-    public IReadOnlyList<ExamSession> ListSessions(string? deviceId) => store.Sessions(deviceId);
+    public IReadOnlyList<ExamSession> ListSessions(string? deviceId, string? ownerUsername = null, bool allowLegacyUnowned = true) =>
+        ownerUsername is null
+            ? store.Sessions(deviceId)
+            : store.Sessions(deviceId, OwnershipRule.NormalizeUsername(ownerUsername), allowLegacyUnowned);
 
-    public ExamDetails? GetSessionDetails(Guid sessionId)
+    public ExamDetails? GetSessionDetails(Guid sessionId, string? ownerUsername = null, bool allowLegacyUnowned = true)
     {
         var details = store.SessionDetails(sessionId);
         if (details is null) return null;
+        if (ownerUsername is not null && !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, ownerUsername, allowLegacyUnowned))
+            return null;
         var snapshot = ExamResultSnapshotEvaluator.Build(details, DateTimeOffset.UtcNow, _staleReadingThreshold);
         return details with { Snapshot = snapshot };
     }
 
-    public ExamResultSnapshot? GetSessionSnapshot(Guid sessionId) =>
-        GetSessionDetails(sessionId)?.Snapshot;
+    public ExamResultSnapshot? GetSessionSnapshot(Guid sessionId, string? ownerUsername = null, bool allowLegacyUnowned = true) =>
+        GetSessionDetails(sessionId, ownerUsername, allowLegacyUnowned)?.Snapshot;
 
     private static byte[] KeyHash(string key) => SHA256.HashData(Encoding.UTF8.GetBytes(key));
 }

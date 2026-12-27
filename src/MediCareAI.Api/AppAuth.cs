@@ -77,6 +77,12 @@ public sealed class AppAuthService
             AppRole.User,
             "MEDICARE_USER_PASSWORD");
 
+        service.TryAddAccount(
+            configuration["MEDICARE_USER2_USERNAME"] ?? "patient2",
+            configuration["MEDICARE_USER2_PASSWORD"],
+            AppRole.User,
+            "MEDICARE_USER2_PASSWORD");
+
         if (security.IsLanDemo && !service.IsWebLoginEnabled)
         {
             throw new InvalidOperationException(

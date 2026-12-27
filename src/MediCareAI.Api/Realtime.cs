@@ -6,28 +6,43 @@ using Microsoft.AspNetCore.SignalR;
 
 namespace MediCareAI.Api;
 
-public sealed record RealtimeEvent(string Method, object Payload);
+public sealed record RealtimeEvent(
+    string Method,
+    object Payload,
+    string? TargetOwnerUsername = null,
+    bool AllowLegacyAdminKey = false);
 
 public sealed class SignalRSessionRegistry
 {
-    private sealed record TrackedConnection(string ConnectionId, string SessionHashHex, HubCallerContext Context);
+    private sealed record TrackedConnection(
+        string ConnectionId,
+        string? SessionHashHex,
+        string NormalizedUsername,
+        bool IsAdminKey,
+        HubCallerContext Context);
 
     private readonly object _gate = new();
     private readonly Dictionary<string, TrackedConnection> _byConnection = new(StringComparer.Ordinal);
     private readonly Dictionary<string, HashSet<string>> _bySession = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<string, byte> _abortedConnections = new(StringComparer.Ordinal);
 
-    public void Register(string connectionId, string sessionHashHex, HubCallerContext context)
+    public void Register(string connectionId, AuthenticatedActor? actor, HubCallerContext context)
     {
+        var normalizedUser = OwnershipRule.NormalizeUsername(actor?.Username);
+        var isAdminKey = string.Equals(actor?.AuthMethod, "admin-key", StringComparison.OrdinalIgnoreCase);
+        var sessionHashHex = actor?.SessionTokenHashHex;
         lock (_gate)
         {
-            _byConnection[connectionId] = new TrackedConnection(connectionId, sessionHashHex, context);
-            if (!_bySession.TryGetValue(sessionHashHex, out var set))
+            _byConnection[connectionId] = new TrackedConnection(connectionId, sessionHashHex, normalizedUser, isAdminKey, context);
+            if (!string.IsNullOrEmpty(sessionHashHex))
             {
-                set = new HashSet<string>(StringComparer.Ordinal);
-                _bySession[sessionHashHex] = set;
+                if (!_bySession.TryGetValue(sessionHashHex, out var set))
+                {
+                    set = new HashSet<string>(StringComparer.Ordinal);
+                    _bySession[sessionHashHex] = set;
+                }
+                set.Add(connectionId);
             }
-            set.Add(connectionId);
         }
     }
 
@@ -37,7 +52,8 @@ public sealed class SignalRSessionRegistry
         lock (_gate)
         {
             if (!_byConnection.Remove(connectionId, out var tracked)) return;
-            if (_bySession.TryGetValue(tracked.SessionHashHex, out var set))
+            if (!string.IsNullOrEmpty(tracked.SessionHashHex) &&
+                _bySession.TryGetValue(tracked.SessionHashHex, out var set))
             {
                 set.Remove(connectionId);
                 if (set.Count == 0) _bySession.Remove(tracked.SessionHashHex);
@@ -78,6 +94,35 @@ public sealed class SignalRSessionRegistry
 
     public IReadOnlyList<string> GetAbortedConnectionIds() =>
         _abortedConnections.IsEmpty ? Array.Empty<string>() : _abortedConnections.Keys.ToArray();
+
+    /// <summary>
+    /// Returns active connection IDs strictly authorized to receive an owner-scoped realtime event.
+    /// </summary>
+    public IReadOnlyList<string> GetAuthorizedConnectionIds(string? targetOwnerUsername, bool allowLegacyAdminKey)
+    {
+        var normalizedTarget = string.IsNullOrWhiteSpace(targetOwnerUsername)
+            ? null
+            : OwnershipRule.NormalizeUsername(targetOwnerUsername);
+        lock (_gate)
+        {
+            var matched = new List<string>();
+            foreach (var tracked in _byConnection.Values)
+            {
+                if (_abortedConnections.ContainsKey(tracked.ConnectionId))
+                    continue;
+                if (normalizedTarget is not null)
+                {
+                    if (string.Equals(tracked.NormalizedUsername, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                        matched.Add(tracked.ConnectionId);
+                }
+                else if (allowLegacyAdminKey && tracked.IsAdminKey)
+                {
+                    matched.Add(tracked.ConnectionId);
+                }
+            }
+            return matched;
+        }
+    }
 }
 
 public sealed class SimulationHub(AppAuthService auth, SignalRSessionRegistry registry) : Hub
@@ -85,14 +130,11 @@ public sealed class SimulationHub(AppAuthService auth, SignalRSessionRegistry re
     public override Task OnConnectedAsync()
     {
         var actor = Context.GetHttpContext()?.Items["medicare-actor"] as AuthenticatedActor;
-        if (actor?.SessionTokenHashHex is string hashHex)
+        registry.Register(Context.ConnectionId, actor, Context);
+        if (actor?.SessionTokenHashHex is string hashHex && !auth.IsSessionActive(hashHex))
         {
-            registry.Register(Context.ConnectionId, hashHex, Context);
-            if (!auth.IsSessionActive(hashHex))
-            {
-                registry.InvalidateSession(hashHex);
-                Context.Abort();
-            }
+            registry.InvalidateSession(hashHex);
+            Context.Abort();
         }
         return base.OnConnectedAsync();
     }
@@ -121,12 +163,28 @@ public sealed class RealtimeEventBus : IRealtimeEventBus
 
     public ChannelReader<RealtimeEvent> Reader => _channel.Reader;
 
-    public void PublishReading(Reading reading) => Enqueue("ReadingReceived", reading);
-    public void PublishSession(ExamSession session) => Enqueue("SessionChanged", session);
-    public void PublishDevice(DeviceInfo device) => Enqueue("DeviceChanged", device);
+    public void PublishReading(Reading reading, string? sessionOwnerUsername = null)
+    {
+        if (reading.SessionId.HasValue)
+        {
+            // Session-bound readings are strictly isolated to the session owner (or legacy admin-key if unattributed).
+            Enqueue("ReadingReceived", reading, sessionOwnerUsername, allowLegacyAdminKey: string.IsNullOrWhiteSpace(sessionOwnerUsername));
+        }
+        else
+        {
+            // Unattached hardware diagnostic reading (not bound to any user's personal exam session).
+            Enqueue("ReadingReceived", reading, targetOwnerUsername: null, allowLegacyAdminKey: false);
+        }
+    }
 
-    private void Enqueue(string method, object payload) =>
-        _channel.Writer.TryWrite(new RealtimeEvent(method, payload));
+    public void PublishSession(ExamSession session) =>
+        Enqueue("SessionChanged", session, session.OwnerUsername, allowLegacyAdminKey: string.IsNullOrWhiteSpace(session.OwnerUsername));
+
+    public void PublishDevice(DeviceInfo device) =>
+        Enqueue("DeviceChanged", device, targetOwnerUsername: null, allowLegacyAdminKey: false);
+
+    private void Enqueue(string method, object payload, string? targetOwnerUsername, bool allowLegacyAdminKey) =>
+        _channel.Writer.TryWrite(new RealtimeEvent(method, payload, targetOwnerUsername, allowLegacyAdminKey));
 }
 
 public sealed class RealtimeBroadcaster(
@@ -148,9 +206,22 @@ public sealed class RealtimeBroadcaster(
                 try
                 {
                     auth.PurgeExpiredSessions();
-                    var excluded = registry.GetAbortedConnectionIds();
-                    var clients = excluded.Count == 0 ? hub.Clients.All : hub.Clients.AllExcept(excluded);
-                    await clients.SendAsync(evt.Method, evt.Payload, stoppingToken);
+                    var isOwnerScoped = evt.Method is "SessionChanged" ||
+                        (evt.Method == "ReadingReceived" && (evt.TargetOwnerUsername is not null || evt.AllowLegacyAdminKey));
+                    if (isOwnerScoped)
+                    {
+                        var targetConnections = registry.GetAuthorizedConnectionIds(evt.TargetOwnerUsername, evt.AllowLegacyAdminKey);
+                        if (targetConnections.Count > 0)
+                        {
+                            await hub.Clients.Clients(targetConnections).SendAsync(evt.Method, evt.Payload, stoppingToken);
+                        }
+                    }
+                    else
+                    {
+                        var excluded = registry.GetAbortedConnectionIds();
+                        var clients = excluded.Count == 0 ? hub.Clients.All : hub.Clients.AllExcept(excluded);
+                        await clients.SendAsync(evt.Method, evt.Payload, stoppingToken);
+                    }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                 {

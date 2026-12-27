@@ -1569,11 +1569,11 @@ def main() -> int:
             view.locator("#product-exam-links [data-action='cancel-session']").click()
             view.locator("#product-exam-links [data-action='start-session']").wait_for(state="visible", timeout=10000)
 
-            # 8. Explicit error vs empty state when snapshot API fails (FIX-02)
-            def fail_snapshot_route(route):
-                route.fulfill(status=503, content_type="application/json", body='{"error":"Snapshot unavailable"}')
+            # 8. Explicit error vs empty state when authoritative latest-confirmed API fails (FIX-02 / P23 Track B)
+            def fail_latest_route(route):
+                route.fulfill(status=503, content_type="application/json", body='{"error":"Latest exam unavailable"}')
 
-            view.route("**/api/v1/simulation/sessions/*/snapshot", fail_snapshot_route)
+            view.route("**/api/v1/health-records/latest-confirmed*", fail_latest_route)
             view.locator(".product-nav-devices").click()
             adv_err = view.locator(".settings-advanced-details")
             if adv_err.get_attribute("open") is None:
@@ -1584,7 +1584,7 @@ def main() -> int:
             view.locator(".product-nav-home").click()
             view.locator(".product-home-latest-error").wait_for(state="visible", timeout=8000)
             assert "تعذر تحميل آخر نتائج الفحص المؤكدة" in view.locator(".product-home-latest-error").inner_text()
-            view.unroute("**/api/v1/simulation/sessions/*/snapshot", fail_snapshot_route)
+            view.unroute("**/api/v1/health-records/latest-confirmed*", fail_latest_route)
             # Trigger retry button -> recovers confirmed results cleanly!
             view.locator(".product-home-latest-error [data-action='resync']").click()
             wait_until(
@@ -1593,6 +1593,78 @@ def main() -> int:
                 8.0,
                 "Retry action on Home error card must recover authoritative confirmed results",
             )
+
+            # 9. P23 E2E: Personal Health Profile (save/persist/delete), Analytics SVG Charts, PDF Report & Historical Discussion
+            view.locator(".product-nav-devices").click()
+            view.locator("#health-profile-form").wait_for(state="visible", timeout=5000)
+            assert view.locator("#profile-share-ai").is_checked() is False, "Profile AI sharing must default to OFF"
+            view.fill("#profile-preferred-name", "أبو أحمد")
+            view.fill("#profile-age", "52")
+            view.fill("#profile-chronic", "متابعة ضغط")
+            with view.expect_response(lambda r: "/api/v1/health-profile" in r.url and r.request.method == "PUT") as prof_save_resp:
+                view.locator("#health-profile-form button[type='submit']").click()
+            assert prof_save_resp.value.status == 200
+            assert prof_save_resp.value.json()["profile"]["shareWithAiConsent"] is False
+            view.locator(".product-nav-home").click()
+            wait_until(
+                view,
+                lambda: "أبو أحمد" in view.locator(".product-home-hero").inner_text(),
+                5.0,
+                "Expected preferred name from Personal Health Profile on Home greeting",
+            )
+
+            # History -> Personal Exams filtering + Arabic RTL PDF Report Preview + Historical Exam Discussion
+            view.locator(".product-nav-history").click()
+            view.locator("#exam-search-input").wait_for(state="visible", timeout=5000)
+            view.locator("#personal-exam-detail-card").wait_for(state="visible", timeout=8000)
+            view.locator("[data-action='open-health-report']").first.click()
+            view.locator("#health-report-modal").wait_for(state="visible", timeout=8000)
+            view.locator("#printable-health-report").wait_for(state="visible", timeout=8000)
+            report_text = view.locator("#printable-health-report").inner_text()
+            assert "يرعاني" in report_text and "حدود النموذج التعليمي" in report_text
+            # Opt-in include profile checkbox refreshes report with preferred name
+            with view.expect_response(lambda r: "/report" in r.url and "includeProfile=true" in r.url) as rep_prof_resp:
+                view.locator("#report-include-profile").check()
+            assert rep_prof_resp.value.status == 200
+            wait_until(
+                view,
+                lambda: "أبو أحمد" in view.locator("#printable-health-report").inner_text(),
+                5.0,
+                "Report must include profile info when opted in",
+            )
+            if shot_dir:
+                view.screenshot(path=str(shot_dir / "p23-report-desktop.png"))
+            view.locator("[data-action='close-health-report']").click()
+            view.locator("#health-report-modal").wait_for(state="detached", timeout=5000)
+
+            # Health Analytics sub-tab: 3 separate SVG charts + comparison card
+            view.locator("[data-action='history-section'][data-section='analytics']").click()
+            view.locator("#chart-heart-rate").wait_for(state="visible", timeout=8000)
+            view.locator("#chart-spo2").wait_for(state="visible", timeout=8000)
+            view.locator("#chart-temperature").wait_for(state="visible", timeout=8000)
+            assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Desktop Analytics horizontal overflow"
+            if shot_dir:
+                view.screenshot(path=str(shot_dir / "p23-analytics-desktop.png"))
+
+            # Track F: Discuss historical exam with Yaraani -> switches to Robot with dismissible chip
+            view.locator("[data-action='history-section'][data-section='exams']").click()
+            view.locator("[data-action='discuss-personal-exam']").first.wait_for(state="visible", timeout=8000)
+            view.locator("[data-action='discuss-personal-exam']").first.click()
+            view.locator("#product-avatar").wait_for(state="visible", timeout=8000)
+            wait_until(
+                view,
+                lambda: "مناقشة فحص سابق" in view.locator("#product-exam-links").inner_text(),
+                5.0,
+                "Expected historical exam discussion chip on Robot screen",
+            )
+            view.locator("[data-action='clear-discuss-exam']").click()
+
+            # Cleanly delete Personal Health Profile
+            view.locator(".product-nav-devices").click()
+            view.locator("[data-action='delete-health-profile']").wait_for(state="visible", timeout=5000)
+            with view.expect_response(lambda r: "/api/v1/health-profile" in r.url and r.request.method == "DELETE") as prof_del_resp:
+                view.locator("[data-action='delete-health-profile']").click()
+            assert prof_del_resp.value.status == 204
 
         # P13-09 / P15: Verify persistent preferences in Settings (grouped & collapsible diagnostics) & Results/Summaries UX
         view.locator(".product-nav-devices").click()
@@ -1646,6 +1718,12 @@ def main() -> int:
         assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Summaries horizontal overflow"
         if shot_dir:
             view.screenshot(path=str(shot_dir / "p13-09-summaries-mobile.png"))
+        # P23: Mobile Analytics zero horizontal overflow check
+        view.locator("[data-action='history-section'][data-section='analytics']").click()
+        view.locator("#chart-temperature").wait_for(state="visible", timeout=8000)
+        assert view.evaluate("() => document.documentElement.scrollWidth <= window.innerWidth + 1"), "Mobile Analytics horizontal overflow"
+        if shot_dir:
+            view.screenshot(path=str(shot_dir / "p23-analytics-mobile.png"))
 
         # P15-B: Verify graceful procedural fallback when GLB asset fails to load (zero uncaught errors)
         view.set_viewport_size({"width": 1280, "height": 860})

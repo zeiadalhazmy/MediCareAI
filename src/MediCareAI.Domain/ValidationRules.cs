@@ -245,3 +245,98 @@ public static class ExamResultSnapshotEvaluator
             confirmedFields);
     }
 }
+
+public static class ExamScopeRule
+{
+    public const string Full = "full";
+    public const string Temperature = "temperature";
+    public const string Pulse = "pulse";
+
+    public static string Normalize(string? scope)
+    {
+        if (string.IsNullOrWhiteSpace(scope)) return Full;
+        return scope.Trim().ToLowerInvariant() switch
+        {
+            Temperature => Temperature,
+            Pulse => Pulse,
+            _ => Full
+        };
+    }
+
+    public static bool IsValidFilter(string? scope)
+    {
+        if (string.IsNullOrWhiteSpace(scope)) return true;
+        return scope.Trim().ToLowerInvariant() is "all" or Full or Temperature or Pulse;
+    }
+}
+
+public static class OwnershipRule
+{
+    public static string NormalizeUsername(string? username) =>
+        string.IsNullOrWhiteSpace(username) ? "anonymous" : username.Trim().ToLowerInvariant();
+
+    /// <summary>
+    /// Enforces strict per-user ownership on owned records. Even Admin accounts cannot access
+    /// records owned by another user. Pre-P23 legacy records (OwnerUsername == null) remain
+    /// excluded from personal records and are only accessible via explicit legacy maintenance.
+    /// </summary>
+    public static bool CanAccessOwnedRecord(string? ownerUsername, string actorUsername, bool allowLegacyUnowned = false)
+    {
+        if (string.IsNullOrWhiteSpace(ownerUsername))
+            return allowLegacyUnowned;
+        return string.Equals(ownerUsername.Trim(), NormalizeUsername(actorUsername), StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+public static class HealthProfileValidation
+{
+    public const int MaxPreferredNameLength = 60;
+    public const int MaxNotesLength = 400;
+
+    public static Dictionary<string, string[]> Validate(
+        string? preferredName,
+        int? ageYears,
+        string? birthDate,
+        string? chronicConditions,
+        string? allergies,
+        string? currentMedications)
+    {
+        var errors = new Dictionary<string, string[]>();
+
+        if (!string.IsNullOrEmpty(preferredName))
+        {
+            if (preferredName.Trim().Length > MaxPreferredNameLength || HasDisallowedControl(preferredName))
+                errors["preferredName"] = [$"Preferred name must be at most {MaxPreferredNameLength} characters."];
+        }
+
+        if (ageYears.HasValue && (ageYears.Value < 1 || ageYears.Value > 120))
+            errors["ageYears"] = ["Age must be between 1 and 120 years."];
+
+        if (!string.IsNullOrWhiteSpace(birthDate))
+        {
+            var trimmedDate = birthDate.Trim();
+            if (!DateOnly.TryParseExact(trimmedDate, "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture,
+                    System.Globalization.DateTimeStyles.None, out var parsed)
+                || parsed > DateOnly.FromDateTime(DateTime.UtcNow)
+                || parsed < new DateOnly(1900, 1, 1))
+            {
+                errors["birthDate"] = ["Birth date must be a valid past date in YYYY-MM-DD format."];
+            }
+        }
+
+        ValidateOptionalNote(errors, "chronicConditions", chronicConditions);
+        ValidateOptionalNote(errors, "allergies", allergies);
+        ValidateOptionalNote(errors, "currentMedications", currentMedications);
+        return errors;
+    }
+
+    private static void ValidateOptionalNote(Dictionary<string, string[]> errors, string field, string? value)
+    {
+        if (string.IsNullOrEmpty(value)) return;
+        if (value.Trim().Length > MaxNotesLength || HasDisallowedControl(value))
+            errors[field] = [$"{field} must be at most {MaxNotesLength} characters without control characters."];
+    }
+
+    private static bool HasDisallowedControl(string text) =>
+        text.Any(ch => char.IsControl(ch) && ch is not ('\n' or '\r' or '\t'));
+}

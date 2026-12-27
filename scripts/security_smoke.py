@@ -526,7 +526,9 @@ def main():
     ws_user = open_wss_signalr(SECURE_ORIGIN, user_cookie)
     ws_admin = open_wss_signalr(SECURE_ORIGIN, admin_cookie)
     try:
-        # Both valid open WSS connections receive the initial MQTT TLS reading.
+        # P23 Track A strict owner isolation: user's session-bound reading reaches ONLY ws_user (never ws_admin),
+        # and admin cookie CANNOT read user's personal exam session over REST (404).
+        https_req(f"{API}/simulation/sessions/{sid}", headers={"Cookie": admin_cookie}, expected=404)
         mqtt_publish(
             mqtt_client,
             dev_id,
@@ -534,18 +536,26 @@ def main():
             accepted=True,
         )
         u_evt = recv_signalr_event(ws_user, "ReadingReceived")
-        a_evt = recv_signalr_event(ws_admin, "ReadingReceived")
         assert u_evt["deviceId"] == dev_id and u_evt["heartRateBpm"] == 81
-        assert a_evt["id"] == u_evt["id"]
+
+        # Unattached hardware diagnostic reading reaches both active authenticated connections.
+        mqtt_publish(
+            mqtt_client,
+            dev_id,
+            {"deviceId": dev_id, "temperatureC": 36.9, "heartRateBpm": 77, "spo2Percent": 99, "objectDetected": True},
+            accepted=True,
+        )
+        a_diag = recv_signalr_event(ws_admin, "ReadingReceived")
+        assert a_diag["deviceId"] == dev_id and a_diag["heartRateBpm"] == 77 and a_diag.get("sessionId") is None
 
         # 8. Logout while WSS is open: invalidates user cookie & aborts ws_user immediately,
-        # while the other valid user's open WSS (ws_admin) continues receiving live events!
+        # while the other valid user's open WSS (ws_admin) continues receiving authorized events!
         https_req(f"{API}/auth/logout", headers=user_headers, method="POST", expected=204)
 
         mqtt_publish(
             mqtt_client,
             dev_id,
-            {"deviceId": dev_id, "sessionId": sid, "temperatureC": 37.2, "heartRateBpm": 84, "spo2Percent": 98, "objectDetected": True},
+            {"deviceId": dev_id, "temperatureC": 37.2, "heartRateBpm": 84, "spo2Percent": 98, "objectDetected": True},
             accepted=True,
         )
         assert_ws_closed_without_event(ws_user, "ReadingReceived")
@@ -563,8 +573,11 @@ def main():
 
         # 9. Admin revokes device -> active session cancelled & subsequent MQTT TLS publish denied.
         https_req(f"{API}/devices/{dev_id}/revoke", headers=admin_headers, method="POST", expected=204)
-        _, details, _ = https_req(f"{API}/simulation/sessions/{sid}", headers={"Cookie": admin_cookie}, expected=200)
+        # Re-authenticate as the owning user to verify their own session was cancelled by hardware revoke.
+        _, user_cookie_after = login(USER_NAME, USER_PASS)
+        _, details, _ = https_req(f"{API}/simulation/sessions/{sid}", headers={"Cookie": user_cookie_after}, expected=200)
         assert details["session"]["status"] == "cancelled"
+        https_req(f"{API}/auth/logout", headers={"Cookie": user_cookie_after, "Origin": SECURE_ORIGIN}, method="POST", expected=204)
         mqtt_publish(mqtt_client, dev_id, {"deviceId": dev_id, "heartRateBpm": 75}, accepted=False)
     finally:
         ws_user.close()

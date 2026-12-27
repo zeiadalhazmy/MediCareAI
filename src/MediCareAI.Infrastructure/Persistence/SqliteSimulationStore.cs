@@ -50,6 +50,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         InitializeSessions(connection);
         InitializeAssistant(connection);
         InitializeConversationMemory(connection);
+        InitializeHealthProfiles(connection);
     }
 
     private static void EnsureLastSeenColumn(SqliteConnection connection)
@@ -302,8 +303,13 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 }
             }
 
-            if (reading.SessionId is not null && !AppendSessionReading(connection, tx, reading))
-                return new IngestAttempt(IngestResult.SessionConflict);
+            string? sessionOwner = null;
+            if (reading.SessionId is not null)
+            {
+                if (!AppendSessionReading(connection, tx, reading))
+                    return new IngestAttempt(IngestResult.SessionConflict);
+                sessionOwner = FindSessionOwner(connection, tx, reading.SessionId.Value);
+            }
 
             var serialized = JsonSerializer.Serialize(reading);
             if (reading.MeasurementId is not null)
@@ -343,7 +349,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 touch.ExecuteNonQuery();
             }
             tx.Commit();
-            _events?.PublishReading(reading);
+            _events?.PublishReading(reading, sessionOwner);
             return new IngestAttempt(IngestResult.Accepted, reading);
         }
     }
@@ -356,6 +362,34 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         using var reader = cmd.ExecuteReader();
         var result = new List<Reading>();
         while (reader.Read()) result.Add(JsonSerializer.Deserialize<Reading>(reader.GetString(0))!);
+        return result;
+    }
+
+    public IReadOnlyList<Reading> ReadingsForActor(string id, int limit, string? ownerUsername, bool includeUnownedLegacy)
+    {
+        if (ownerUsername is null) return Readings(id, limit);
+        var normalized = OwnershipRule.NormalizeUsername(ownerUsername);
+        using var connection = Open();
+        using var cmd = Command(connection, "SELECT payload FROM readings WHERE device_id=$id ORDER BY seq DESC LIMIT 100;",
+            ("$id", id));
+        using var reader = cmd.ExecuteReader();
+        var ownerCache = new Dictionary<Guid, string?>();
+        var result = new List<Reading>(Math.Min(limit, 100));
+        while (reader.Read() && result.Count < limit)
+        {
+            var reading = JsonSerializer.Deserialize<Reading>(reader.GetString(0))!;
+            if (reading.SessionId is Guid sid)
+            {
+                if (!ownerCache.TryGetValue(sid, out var sessOwner))
+                {
+                    sessOwner = FindSessionOwner(connection, null, sid);
+                    ownerCache[sid] = sessOwner;
+                }
+                if (!OwnershipRule.CanAccessOwnedRecord(sessOwner, normalized, includeUnownedLegacy))
+                    continue;
+            }
+            result.Add(reading);
+        }
         return result;
     }
 }

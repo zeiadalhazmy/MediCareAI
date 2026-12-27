@@ -79,7 +79,9 @@ public sealed record ExamSession(
     string Status,
     DateTimeOffset StartedAtUtc,
     DateTimeOffset? EndedAtUtc,
-    string Source = "simulation");
+    string Source = "simulation",
+    string? OwnerUsername = null,
+    string ExamScope = "full");
 
 public sealed record CapturedMetric(
     decimal Value,
@@ -167,3 +169,126 @@ public sealed record HistoricalSummarySnippet(
     string GuidanceProvided,
     IReadOnlyList<string> FollowUpRecommendations,
     IReadOnlyList<ExamResultSnapshot> LinkedExams);
+
+public sealed record UserHealthProfile(
+    string Username,
+    string? PreferredName,
+    int? AgeYears,
+    string? BirthDate,
+    string? ChronicConditions,
+    string? Allergies,
+    string? CurrentMedications,
+    bool ShareWithAiConsent,
+    DateTimeOffset UpdatedAtUtc);
+
+public sealed record HealthExamRecordSummary(
+    Guid SessionId,
+    string DeviceId,
+    string ExamScope,
+    string SessionStatus,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? EndedAtUtc,
+    string CompletionStatus,
+    string StabilityStatus,
+    bool HasConfirmedStableMeasurement,
+    CapturedMetric? SurfaceTemperatureC,
+    CapturedMetric? HeartRateBpm,
+    CapturedMetric? Spo2Percent,
+    IReadOnlyList<string> MissingFields,
+    IReadOnlyList<string> ConfirmedFields,
+    int ReadingCount,
+    string Source,
+    int LinkedSummaryCount = 0);
+
+public sealed record LatestConfirmedExamResult(
+    string Status,
+    bool VerifiedComplete,
+    int TotalCompletedInspected,
+    HealthExamRecordSummary? Record);
+
+public sealed record HealthExamPage(
+    IReadOnlyList<HealthExamRecordSummary> Items,
+    int TotalCount,
+    int Page,
+    int PageSize,
+    bool HasMore,
+    DateTimeOffset ServerTimeUtc);
+
+public sealed record ExamMetricDelta(
+    decimal? Current,
+    decimal? Previous,
+    decimal? Delta);
+
+public sealed record ExamComparison(
+    Guid PreviousSessionId,
+    DateTimeOffset PreviousEndedAtUtc,
+    ExamMetricDelta? SurfaceTemperatureC,
+    ExamMetricDelta? HeartRateBpm,
+    ExamMetricDelta? Spo2Percent);
+
+public sealed record HealthExamRecordDetail(
+    HealthExamRecordSummary Record,
+    ExamResultSnapshot Snapshot,
+    IReadOnlyList<Reading> Readings,
+    ExamComparison? PreviousComparison,
+    IReadOnlyList<VoiceConversationSummary> LinkedSummaries);
+
+public sealed record AnalyticsPoint(
+    Guid SessionId,
+    DateTimeOffset TimestampUtc,
+    decimal? Value,
+    string Source);
+
+public sealed record AnalyticsMetricSummary(
+    int Count,
+    decimal? Min,
+    decimal? Max,
+    decimal? Latest,
+    decimal? Previous,
+    decimal? Delta,
+    string Unit);
+
+public sealed record HealthAnalyticsResponse(
+    string Range,
+    string? DeviceId,
+    string ExamType,
+    int CompletedExamCount,
+    int ConfirmedExamCount,
+    HealthExamRecordSummary? LatestConfirmed,
+    IReadOnlyList<AnalyticsPoint> TemperatureSeries,
+    IReadOnlyList<AnalyticsPoint> HeartRateSeries,
+    IReadOnlyList<AnalyticsPoint> Spo2Series,
+    AnalyticsMetricSummary TemperatureStats,
+    AnalyticsMetricSummary HeartRateStats,
+    AnalyticsMetricSummary Spo2Stats,
+    DateTimeOffset GeneratedAtUtc);
+
+public sealed record HealthReportUserInfo(
+    string DisplayName,
+    int? AgeYears,
+    string? BirthDate,
+    string? ChronicConditions,
+    string? Allergies,
+    string? CurrentMedications);
+
+public sealed record HealthReportSummarySection(
+    Guid SummaryId,
+    DateTimeOffset StartedAtUtc,
+    string Title,
+    string Topic,
+    string ConciseSummary,
+    IReadOnlyList<string> ReportedSymptoms,
+    string GuidanceProvided,
+    IReadOnlyList<string> FollowUpRecommendations);
+
+public sealed record HealthReportPayload(
+    string ProductNameAr,
+    string ProductSloganAr,
+    DateTimeOffset GeneratedAtUtc,
+    HealthExamRecordSummary Exam,
+    HealthReportUserInfo? UserProfile,
+    IReadOnlyList<string> ReportedSymptoms,
+    HealthReportSummarySection? LinkedConversationSummary,
+    ExamComparison? PreviousComparison,
+    IReadOnlyList<string> MissingMetrics,
+    string EducationalDisclaimerAr);

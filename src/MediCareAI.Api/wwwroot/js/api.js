@@ -248,6 +248,47 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}`),
     getSessionSnapshot: (sessionId) =>
       request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}/snapshot`),
+    getLatestConfirmedExam: (deviceId = null) => {
+      const qs = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+      return request(`/api/v1/health-records/latest-confirmed${qs}`);
+    },
+    listPersonalExams: ({ deviceId, status, examType, from, to, q, page = 1, pageSize = 15 } = {}) => {
+      const params = new URLSearchParams();
+      if (deviceId) params.set('deviceId', deviceId);
+      if (status && status !== 'all') params.set('status', status);
+      if (examType && examType !== 'all') params.set('examType', examType);
+      if (from) params.set('from', from);
+      if (to) params.set('to', to);
+      if (q && q.trim()) params.set('q', q.trim());
+      params.set('page', String(page));
+      params.set('pageSize', String(pageSize));
+      return request(`/api/v1/health-records/exams?${params.toString()}`);
+    },
+    getPersonalExamDetail: (sessionId) =>
+      request(`/api/v1/health-records/exams/${encodeURIComponent(sessionId)}`),
+    getExamReport: (sessionId, { includeSummary = false, includeProfile = false } = {}) => {
+      const params = new URLSearchParams();
+      params.set('includeSummary', includeSummary ? 'true' : 'false');
+      params.set('includeProfile', includeProfile ? 'true' : 'false');
+      return request(`/api/v1/health-records/exams/${encodeURIComponent(sessionId)}/report?${params.toString()}`);
+    },
+    getHealthAnalytics: ({ range = '30d', deviceId = null, examType = 'all' } = {}) => {
+      const params = new URLSearchParams();
+      params.set('range', range);
+      if (deviceId) params.set('deviceId', deviceId);
+      if (examType && examType !== 'all') params.set('examType', examType);
+      return request(`/api/v1/health-records/analytics?${params.toString()}`);
+    },
+    getHealthProfile: () => request('/api/v1/health-profile'),
+    saveHealthProfile: (payload) =>
+      request('/api/v1/health-profile', {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }),
+    deleteHealthProfile: () =>
+      request('/api/v1/health-profile', {
+        method: 'DELETE',
+      }),
     getSpeechStatus: () =>
       request('/api/v1/assistant/speech-status'),
     synthesizeLocalSpeech: (text, language = 'ar', signal) =>
@@ -261,10 +302,10 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
           timeoutMessage: 'انتهت مهلة توليد الصوت المحلي. يرجى المحاولة مجددًا.',
         },
       ),
-    startSession: (deviceId) =>
+    startSession: (deviceId, scope = 'full') =>
       request('/api/v1/simulation/sessions', {
         method: 'POST',
-        body: JSON.stringify({ deviceId }),
+        body: JSON.stringify({ deviceId, scope }),
       }),
     finishSession: (sessionId) =>
       request(`/api/v1/simulation/sessions/${encodeURIComponent(sessionId)}/finish`, {

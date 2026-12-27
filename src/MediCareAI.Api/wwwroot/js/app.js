@@ -31,6 +31,8 @@ import {
   resolveLatestConfirmedExam,
   validateConfirmedCompletedSnapshot,
 } from './examNarration.js';
+import { renderExamComparisonCard, renderMetricChartCard } from './healthCharts.js';
+import { renderHealthReportModal } from './healthReport.js';
 import { createSimulationHubClient } from './realtime.js';
 import { assessReading } from './reliability.js';
 import { detectSpokenLang } from './speechFormat.js';
@@ -194,13 +196,62 @@ export function mountApp(root, deps = {}) {
     summaryError: null,
     continueSummaryId: null,
     continueSummaryTitle: null,
+
+    // P23 Personal Health Records, Analytics, Profile, Report & Historical Discussion
+    personalExams: [],
+    personalExamsTotal: 0,
+    personalExamsPage: 1,
+    personalExamsPageSize: 10,
+    personalExamsHasMore: false,
+    personalExamsLoading: false,
+    personalExamsError: null,
+    personalExamFilters: {
+      status: 'all',
+      examType: 'all',
+      from: '',
+      to: '',
+      q: '',
+    },
+    selectedPersonalExamId: null,
+    selectedPersonalExamDetail: null,
+    personalExamDetailLoading: false,
+
+    analyticsRange: '30d',
+    analyticsExamType: 'all',
+    analyticsData: null,
+    analyticsLoading: false,
+    analyticsError: null,
+    compareExamAId: '',
+    compareExamBId: '',
+
+    healthProfile: null,
+    healthProfileLoaded: false,
+    healthProfileSaving: false,
+    healthProfileMessage: null,
+    healthProfileError: null,
+
+    reportModalOpen: false,
+    reportExamId: null,
+    reportIncludeProfile: false,
+    reportIncludeSummary: false,
+    reportLoading: false,
+    reportError: null,
+    reportData: null,
+
+    discussExamSessionId: null,
+    discussExamLabel: null,
   };
 
   let authEpoch = 0;
   let deviceLoadSeq = 0;
   let sessionLoadSeq = 0;
   let latestConfirmedLoadSeq = 0;
+  let personalExamsLoadSeq = 0;
+  let personalExamDetailSeq = 0;
+  let analyticsLoadSeq = 0;
+  let reportLoadSeq = 0;
   let summaryLoadSeq = 0;
+  let examSearchDebounceId = null;
   let examStartInFlight = false;
   let sttSeq = 0;
   let ttsSeq = 0;
@@ -327,22 +378,30 @@ export function mountApp(root, deps = {}) {
 
   function voiceContextSession({ allowHistoricalLookup = false } = {}) {
     const dev = selectedDevice();
-    if (!dev) return null;
     const act = activeSession();
-    if (act && act.deviceId === dev.deviceId) return act;
+    if (act && dev && act.deviceId === dev.deviceId) return act;
     if (productExperience) {
+      if (state.discussExamSessionId) {
+        return { id: state.discussExamSessionId, status: 'completed' };
+      }
       // Never attach an unrelated historical session to a fresh general health conversation.
-      if (state.conversationExamSessionId) {
+      if (state.conversationExamSessionId && dev) {
         const linked = state.sessions.find(
           (s) => s.id === state.conversationExamSessionId && s.deviceId === dev.deviceId,
         );
         if (linked) return linked;
       }
       if (allowHistoricalLookup) {
-        return state.sessions.find((s) => s.deviceId === dev.deviceId && s.status === 'completed') ?? null;
+        if (state.latestConfirmedExam?.sessionId) {
+          return { id: state.latestConfirmedExam.sessionId, status: 'completed' };
+        }
+        if (dev) {
+          return state.sessions.find((s) => s.deviceId === dev.deviceId && s.status === 'completed') ?? null;
+        }
       }
       return null;
     }
+    if (!dev) return null;
     const sel = selectedSession();
     if (sel && sel.deviceId === dev.deviceId) return sel;
     return state.sessions.find((s) => s.deviceId === dev.deviceId && s.status === 'completed') ?? null;
@@ -674,6 +733,41 @@ export function mountApp(root, deps = {}) {
       state.selectedDeviceId !== deviceId;
 
     try {
+      // Track B: Prefer the single authoritative server-side latest-confirmed endpoint
+      // (eliminates the 6-session cap blind spot and partial-failure misattribution).
+      if (typeof api.getLatestConfirmedExam === 'function') {
+        const authRes = await api.getLatestConfirmedExam(deviceId);
+        if (isStale()) return;
+        if (authRes?.status === 'found' && authRes.record) {
+          const rec = authRes.record;
+          const validated = validateConfirmedCompletedSnapshot(
+            {
+              sessionId: rec.sessionId,
+              deviceId: rec.deviceId,
+              sessionStatus: rec.sessionStatus,
+              startedAtUtc: rec.startedAtUtc,
+              endedAtUtc: rec.endedAtUtc,
+              surfaceTemperatureC: rec.surfaceTemperatureC,
+              heartRateBpm: rec.heartRateBpm,
+              spo2Percent: rec.spo2Percent,
+            },
+            deviceId,
+          );
+          if (validated.valid) {
+            state.latestConfirmedExam = validated.record;
+            state.latestConfirmedExamStatus = 'ready';
+            state.latestConfirmedExamError = null;
+            render();
+            return;
+          }
+        }
+        state.latestConfirmedExam = null;
+        state.latestConfirmedExamStatus = 'empty';
+        state.latestConfirmedExamError = null;
+        render();
+        return;
+      }
+
       const res = await resolveLatestConfirmedExam(
         deviceId,
         sessions,
@@ -689,12 +783,10 @@ export function mountApp(root, deps = {}) {
         }
         state.latestConfirmedExamStatus = 'ready';
         state.latestConfirmedExamError = null;
-      } else if (res.status === 'error') {
-        if (!state.latestConfirmedExam || state.latestConfirmedExam.deviceId !== deviceId) {
-          state.latestConfirmedExam = null;
-          state.latestConfirmedExamStatus = 'error';
-          state.latestConfirmedExamError = res.error;
-        }
+      } else if (res.status === 'incomplete_verification' || res.status === 'error') {
+        state.latestConfirmedExam = null;
+        state.latestConfirmedExamStatus = 'error';
+        state.latestConfirmedExamError = res.error || 'تعذر التحقق الكامل من أحدث فحص مكتمل.';
       } else {
         if (!state.latestConfirmedExam || state.latestConfirmedExam.deviceId !== deviceId) {
           state.latestConfirmedExam = null;
@@ -712,6 +804,212 @@ export function mountApp(root, deps = {}) {
       }
     }
     if (!isStale()) render();
+  }
+
+  async function loadPersonalExams(opEpoch = authEpoch, pageOverride = null) {
+    if (!state.auth || destroyed || opEpoch !== authEpoch || typeof api.listPersonalExams !== 'function') return;
+    const seq = ++personalExamsLoadSeq;
+    const page = pageOverride ?? state.personalExamsPage ?? 1;
+    state.personalExamsPage = page;
+    state.personalExamsLoading = true;
+    state.personalExamsError = null;
+    try {
+      const f = state.personalExamFilters;
+      const fromIso = f.from ? `${f.from}T00:00:00Z` : undefined;
+      const toIso = f.to ? `${f.to}T23:59:59Z` : undefined;
+      const res = await api.listPersonalExams({
+        status: f.status,
+        examType: f.examType,
+        from: fromIso,
+        to: toIso,
+        q: f.q,
+        page,
+        pageSize: state.personalExamsPageSize,
+      });
+      if (destroyed || opEpoch !== authEpoch || seq !== personalExamsLoadSeq) return;
+      state.personalExams = Array.isArray(res?.items) ? res.items : [];
+      state.personalExamsTotal = Number(res?.totalCount ?? state.personalExams.length);
+      state.personalExamsHasMore = Boolean(res?.hasMore);
+      if (
+        state.selectedPersonalExamId &&
+        !state.personalExams.some((i) => i.sessionId === state.selectedPersonalExamId)
+      ) {
+        state.selectedPersonalExamId = null;
+        state.selectedPersonalExamDetail = null;
+      }
+      if (!state.selectedPersonalExamId && state.personalExams.length > 0) {
+        const firstId = state.personalExams[0].sessionId;
+        state.selectedPersonalExamId = firstId;
+        void loadPersonalExamDetail(firstId, opEpoch);
+      }
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch || seq !== personalExamsLoadSeq) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.personalExamsError = err instanceof Error ? err.message : 'تعذر تحميل سجل الفحوصات الشخصي.';
+    } finally {
+      if (!destroyed && opEpoch === authEpoch && seq === personalExamsLoadSeq) {
+        state.personalExamsLoading = false;
+        render();
+      }
+    }
+  }
+
+  async function loadPersonalExamDetail(sessionId, opEpoch = authEpoch) {
+    if (!state.auth || !sessionId || destroyed || opEpoch !== authEpoch || typeof api.getPersonalExamDetail !== 'function') return;
+    const seq = ++personalExamDetailSeq;
+    state.selectedPersonalExamId = sessionId;
+    state.personalExamDetailLoading = true;
+    render();
+    try {
+      const detail = await api.getPersonalExamDetail(sessionId);
+      if (destroyed || opEpoch !== authEpoch || seq !== personalExamDetailSeq || state.selectedPersonalExamId !== sessionId) return;
+      state.selectedPersonalExamDetail = detail ?? null;
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch || seq !== personalExamDetailSeq) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.personalExamsError = err instanceof Error ? err.message : 'تعذر تحميل تفاصيل الفحص.';
+    } finally {
+      if (!destroyed && opEpoch === authEpoch && seq === personalExamDetailSeq) {
+        state.personalExamDetailLoading = false;
+        render();
+      }
+    }
+  }
+
+  async function loadHealthAnalytics(opEpoch = authEpoch) {
+    if (!state.auth || destroyed || opEpoch !== authEpoch || typeof api.getHealthAnalytics !== 'function') return;
+    const seq = ++analyticsLoadSeq;
+    state.analyticsLoading = true;
+    state.analyticsError = null;
+    try {
+      const data = await api.getHealthAnalytics({
+        range: state.analyticsRange,
+        examType: state.analyticsExamType,
+      });
+      if (destroyed || opEpoch !== authEpoch || seq !== analyticsLoadSeq) return;
+      state.analyticsData = data ?? null;
+      const confirmed = state.personalExams.filter((e) => e.sessionStatus === 'completed' && e.hasConfirmedStableMeasurement);
+      if (confirmed.length >= 2 && (!state.compareExamAId || !state.compareExamBId)) {
+        state.compareExamAId = confirmed[0].sessionId;
+        state.compareExamBId = confirmed[1].sessionId;
+      }
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch || seq !== analyticsLoadSeq) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.analyticsError = err instanceof Error ? err.message : 'تعذر تحميل التحليلات الصحية.';
+    } finally {
+      if (!destroyed && opEpoch === authEpoch && seq === analyticsLoadSeq) {
+        state.analyticsLoading = false;
+        render();
+      }
+    }
+  }
+
+  async function loadHealthProfile(opEpoch = authEpoch) {
+    if (!state.auth || destroyed || opEpoch !== authEpoch || typeof api.getHealthProfile !== 'function') return;
+    try {
+      const res = await api.getHealthProfile();
+      if (destroyed || opEpoch !== authEpoch) return;
+      state.healthProfile = res?.profile ?? null;
+      state.healthProfileLoaded = true;
+      render();
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      handleAuthFailureIfUnauthorized(err, opEpoch);
+    }
+  }
+
+  async function handleSaveHealthProfile(formEl) {
+    if (!state.auth || state.healthProfileSaving || typeof api.saveHealthProfile !== 'function') return;
+    const opEpoch = authEpoch;
+    const preferredName = formEl.querySelector('#profile-preferred-name')?.value?.trim() || null;
+    const ageRaw = formEl.querySelector('#profile-age')?.value?.trim() ?? '';
+    const ageYears = ageRaw !== '' ? Number(ageRaw) : null;
+    const birthDate = formEl.querySelector('#profile-birth-date')?.value?.trim() || null;
+    const chronicConditions = formEl.querySelector('#profile-chronic')?.value?.trim() || null;
+    const allergies = formEl.querySelector('#profile-allergies')?.value?.trim() || null;
+    const currentMedications = formEl.querySelector('#profile-medications')?.value?.trim() || null;
+    const shareWithAiConsent = Boolean(formEl.querySelector('#profile-share-ai')?.checked);
+
+    state.healthProfileSaving = true;
+    state.healthProfileError = null;
+    state.healthProfileMessage = null;
+    render();
+    try {
+      const res = await api.saveHealthProfile({
+        preferredName,
+        ageYears: Number.isFinite(ageYears) ? ageYears : null,
+        birthDate,
+        chronicConditions,
+        allergies,
+        currentMedications,
+        shareWithAiConsent,
+      });
+      if (destroyed || opEpoch !== authEpoch) return;
+      state.healthProfile = res?.profile ?? null;
+      state.healthProfileLoaded = true;
+      state.healthProfileMessage = 'تم حفظ الملف الصحي الشخصي بنجاح.';
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.healthProfileError = err instanceof Error ? err.message : 'تعذر حفظ الملف الصحي الشخصي.';
+    } finally {
+      if (!destroyed && opEpoch === authEpoch) {
+        state.healthProfileSaving = false;
+        render();
+      }
+    }
+  }
+
+  async function handleDeleteHealthProfile() {
+    if (!state.auth || state.healthProfileSaving || typeof api.deleteHealthProfile !== 'function') return;
+    const opEpoch = authEpoch;
+    state.healthProfileSaving = true;
+    state.healthProfileError = null;
+    state.healthProfileMessage = null;
+    render();
+    try {
+      await api.deleteHealthProfile();
+      if (destroyed || opEpoch !== authEpoch) return;
+      state.healthProfile = null;
+      state.healthProfileMessage = 'تم حذف الملف الصحي الشخصي بالكامل من الخادم.';
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.healthProfileError = err instanceof Error ? err.message : 'تعذر حذف الملف الصحي الشخصي.';
+    } finally {
+      if (!destroyed && opEpoch === authEpoch) {
+        state.healthProfileSaving = false;
+        render();
+      }
+    }
+  }
+
+  async function openHealthReport(sessionId, opEpoch = authEpoch) {
+    if (!state.auth || !sessionId || typeof api.getExamReport !== 'function') return;
+    const seq = ++reportLoadSeq;
+    state.reportModalOpen = true;
+    state.reportExamId = sessionId;
+    state.reportLoading = true;
+    state.reportError = null;
+    render();
+    try {
+      const data = await api.getExamReport(sessionId, {
+        includeProfile: state.reportIncludeProfile,
+        includeSummary: state.reportIncludeSummary,
+      });
+      if (destroyed || opEpoch !== authEpoch || seq !== reportLoadSeq) return;
+      state.reportData = data ?? null;
+    } catch (err) {
+      if (destroyed || opEpoch !== authEpoch || seq !== reportLoadSeq) return;
+      if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
+      state.reportError = err instanceof Error ? err.message : 'تعذر تجهيز التقرير الصحي.';
+    } finally {
+      if (!destroyed && opEpoch === authEpoch && seq === reportLoadSeq) {
+        state.reportLoading = false;
+        render();
+      }
+    }
   }
 
   async function completeExamAndNarrateResults(sessionId, opEpoch = authEpoch) {
@@ -757,6 +1055,9 @@ export function mountApp(root, deps = {}) {
         state.lastCompletedSnapshot = snap;
         state.showHistoricalResults = Boolean(narration.hasConfirmedResults);
         applyConfirmedCompletedSnapshot(snap, updated);
+      }
+      if (productExperience) {
+        void loadPersonalExams(opEpoch, 1);
       }
       if (voiceSocket.isConnected()) {
         voiceSocket.updateConfig({ sessionId: updated.id, linkExamId: updated.id });
@@ -2438,6 +2739,10 @@ export function mountApp(root, deps = {}) {
     deviceLoadSeq += 1;
     sessionLoadSeq += 1;
     latestConfirmedLoadSeq += 1;
+    personalExamsLoadSeq += 1;
+    personalExamDetailSeq += 1;
+    analyticsLoadSeq += 1;
+    reportLoadSeq += 1;
     examStartInFlight = false;
     voice.dispose();
     clearSignedInState();
@@ -2884,6 +3189,41 @@ export function mountApp(root, deps = {}) {
     state.summaryError = null;
     state.continueSummaryId = null;
     state.continueSummaryTitle = null;
+    state.personalExams = [];
+    state.personalExamsTotal = 0;
+    state.personalExamsPage = 1;
+    state.personalExamsHasMore = false;
+    state.personalExamsLoading = false;
+    state.personalExamsError = null;
+    state.personalExamFilters = { status: 'all', examType: 'all', from: '', to: '', q: '' };
+    state.selectedPersonalExamId = null;
+    state.selectedPersonalExamDetail = null;
+    state.personalExamDetailLoading = false;
+    state.analyticsRange = '30d';
+    state.analyticsExamType = 'all';
+    state.analyticsData = null;
+    state.analyticsLoading = false;
+    state.analyticsError = null;
+    state.compareExamAId = '';
+    state.compareExamBId = '';
+    state.healthProfile = null;
+    state.healthProfileLoaded = false;
+    state.healthProfileSaving = false;
+    state.healthProfileMessage = null;
+    state.healthProfileError = null;
+    state.reportModalOpen = false;
+    state.reportExamId = null;
+    state.reportIncludeProfile = false;
+    state.reportIncludeSummary = false;
+    state.reportLoading = false;
+    state.reportError = null;
+    state.reportData = null;
+    state.discussExamSessionId = null;
+    state.discussExamLabel = null;
+    if (examSearchDebounceId !== null) {
+      clearTimeout(examSearchDebounceId);
+      examSearchDebounceId = null;
+    }
     pendingSegmentMeta = [];
     activeWsTurnId = null;
     lastFinishedWsTurnId = null;
@@ -2967,6 +3307,8 @@ export function mountApp(root, deps = {}) {
       await Promise.all([
         loadDeviceContext(nextDeviceId, opEpoch),
         loadUserPreferencesAndSummaries(opEpoch),
+        productExperience ? loadHealthProfile(opEpoch) : Promise.resolve(),
+        productExperience ? loadPersonalExams(opEpoch, 1) : Promise.resolve(),
       ]);
       if (destroyed || opEpoch !== authEpoch) return;
       startRealtimeIfNeeded();
@@ -3127,7 +3469,7 @@ export function mountApp(root, deps = {}) {
     state.sessionError = null;
     render();
     try {
-      const created = await api.startSession(dev.deviceId);
+      const created = await api.startSession(dev.deviceId, scope);
       if (destroyed || opEpoch !== authEpoch) return;
       if (productExperience && preserveVoiceConversation) {
         // Preserve ongoing voice conversation history & WSS session across exam transition!
@@ -3229,6 +3571,10 @@ export function mountApp(root, deps = {}) {
         pendingWsSpeakToken = null;
         syncExamMicSuspension(false);
         syncVoiceSocketConfig();
+        void loadPersonalExams(opEpoch, 1);
+        if (state.historySubTab === 'analytics') {
+          void loadHealthAnalytics(opEpoch);
+        }
       }
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
@@ -4379,22 +4725,401 @@ export function mountApp(root, deps = {}) {
     `;
   }
 
+  function formatExamScopeLabel(scope) {
+    if (scope === 'temperature') return 'قياس الحرارة';
+    if (scope === 'pulse') return 'النبض والأكسجين';
+    return 'فحص شامل';
+  }
+
+  function formatExamCompletionBadge(status) {
+    switch (status) {
+      case 'complete':
+        return { text: 'مكتمل', cls: 'pill-ok' };
+      case 'partial':
+        return { text: 'جزئي', cls: 'pill-warn' };
+      case 'cancelled':
+        return { text: 'ملغى', cls: 'pill-neutral' };
+      case 'active':
+        return { text: 'نشط', cls: 'pill-info' };
+      default:
+        return { text: 'دون قياسات مؤكدة', cls: 'pill-neutral' };
+    }
+  }
+
+  function renderPersonalExamDetailBox() {
+    if (state.personalExamDetailLoading) {
+      return '<div class="empty-state">جارٍ تحميل تفاصيل الفحص...</div>';
+    }
+    const detail = state.selectedPersonalExamDetail;
+    if (!detail || !detail.record) {
+      return '<div class="empty-state">اختر أي فحص من السجل لعرض تفاصيله ومقارنته أو طباعة تقرير PDF.</div>';
+    }
+    const rec = detail.record;
+    const badge = formatExamCompletionBadge(rec.completionStatus);
+    const cmp = detail.previousComparison;
+    const missingNames = (rec.missingFields ?? []).map(formatFieldName);
+
+    const fmtVal = (metric, unit, decimals) =>
+      metric && metric.value != null ? formatMetricValue(Number(metric.value), unit, decimals) : 'غير متاح';
+
+    return `<article class="personal-exam-detail" id="personal-exam-detail-card">
+      <div class="summary-detail-head">
+        <div>
+          <h3>${escapeHtml(formatExamScopeLabel(rec.examScope))}</h3>
+          <p class="muted-text">${escapeHtml(formatUtcTimestamp(rec.endedAtUtc ?? rec.startedAtUtc))} • ${rec.readingCount} قراءة</p>
+        </div>
+        <span class="pill ${badge.cls}">${escapeHtml(badge.text)}</span>
+      </div>
+
+      <div class="personal-exam-metrics">
+        <div class="product-home-metric">
+          <span>حرارة السطح</span>
+          <strong dir="ltr">${escapeHtml(fmtVal(rec.surfaceTemperatureC, '°C', 1))}</strong>
+          <small>${rec.surfaceTemperatureC ? escapeHtml(formatUtcTimestamp(rec.surfaceTemperatureC.capturedAtUtc)) : 'غير متاح'}</small>
+        </div>
+        <div class="product-home-metric">
+          <span>نبض القلب</span>
+          <strong dir="rtl">${escapeHtml(fmtVal(rec.heartRateBpm, 'نبضة/د', 0))}</strong>
+          <small>${rec.heartRateBpm ? escapeHtml(formatUtcTimestamp(rec.heartRateBpm.capturedAtUtc)) : 'غير متاح'}</small>
+        </div>
+        <div class="product-home-metric">
+          <span>تشبع الأكسجين</span>
+          <strong dir="ltr">${escapeHtml(fmtVal(rec.spo2Percent, '%', 0))}</strong>
+          <small>${rec.spo2Percent ? escapeHtml(formatUtcTimestamp(rec.spo2Percent.capturedAtUtc)) : 'غير متاح'}</small>
+        </div>
+      </div>
+
+      ${
+        missingNames.length > 0
+          ? `<div class="alert alert-warn" role="status">
+              <strong>قياسات غير متاحة:</strong> ${escapeHtml(missingNames.join('، '))} — لا يُفترض غياب القياس صفرًا أو قيمة طبيعية.
+            </div>`
+          : ''
+      }
+
+      ${
+        cmp
+          ? `<div class="personal-exam-compare-box">
+              <strong>مقارنة مع الفحص المؤكد السابق (${escapeHtml(formatUtcTimestamp(cmp.previousEndedAtUtc))}):</strong>
+              <div class="personal-exam-deltas">
+                ${cmp.surfaceTemperatureC?.delta != null ? `<span>حرارة السطح: <b dir="ltr">${cmp.surfaceTemperatureC.delta > 0 ? '+' : ''}${cmp.surfaceTemperatureC.delta} °C</b></span>` : ''}
+                ${cmp.heartRateBpm?.delta != null ? `<span>النبض: <b dir="ltr">${cmp.heartRateBpm.delta > 0 ? '+' : ''}${cmp.heartRateBpm.delta} نبضة/د</b></span>` : ''}
+                ${cmp.spo2Percent?.delta != null ? `<span>الأكسجين: <b dir="ltr">${cmp.spo2Percent.delta > 0 ? '+' : ''}${cmp.spo2Percent.delta} %</b></span>` : ''}
+              </div>
+            </div>`
+          : ''
+      }
+
+      <div class="personal-exam-actions">
+        <button type="button" class="btn btn-primary btn-sm" data-action="open-health-report" data-session-id="${escapeHtml(rec.sessionId)}">
+          معاينة وطباعة تقرير PDF
+        </button>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="discuss-personal-exam" data-session-id="${escapeHtml(rec.sessionId)}">
+          مناقشة هذا الفحص مع ${PRODUCT_IDENTITY.publicNameAr}
+        </button>
+      </div>
+    </article>`;
+  }
+
+  function renderPersonalExamsSection() {
+    const f = state.personalExamFilters;
+    const items = state.personalExams ?? [];
+    const totalPages = Math.max(1, Math.ceil((state.personalExamsTotal || 0) / state.personalExamsPageSize));
+
+    return `
+      <div class="health-filters-bar" aria-label="تصفية سجل الفحوصات الشخصي">
+        <input
+          type="search"
+          id="exam-search-input"
+          class="summary-search-input"
+          placeholder="ابحث بالتاريخ أو نوع الفحص أو العرض..."
+          value="${escapeHtml(f.q)}"
+          aria-label="البحث في سجل الفحوصات"
+        />
+        <select id="exam-filter-type" class="health-filter-select" aria-label="تصفية حسب نوع الفحص">
+          <option value="all" ${f.examType === 'all' ? 'selected' : ''}>كل الأنواع</option>
+          <option value="full" ${f.examType === 'full' ? 'selected' : ''}>فحص شامل</option>
+          <option value="temperature" ${f.examType === 'temperature' ? 'selected' : ''}>قياس الحرارة</option>
+          <option value="pulse" ${f.examType === 'pulse' ? 'selected' : ''}>النبض والأكسجين</option>
+        </select>
+        <select id="exam-filter-status" class="health-filter-select" aria-label="تصفية حسب الحالة">
+          <option value="all" ${f.status === 'all' ? 'selected' : ''}>كل الحالات</option>
+          <option value="completed" ${f.status === 'completed' ? 'selected' : ''}>مكتمل</option>
+          <option value="partial" ${f.status === 'partial' ? 'selected' : ''}>جزئي</option>
+          <option value="cancelled" ${f.status === 'cancelled' ? 'selected' : ''}>ملغى</option>
+          <option value="active" ${f.status === 'active' ? 'selected' : ''}>نشط</option>
+        </select>
+        <input type="date" id="exam-filter-from" class="health-filter-date" value="${escapeHtml(f.from)}" aria-label="من تاريخ" title="من تاريخ" />
+        <input type="date" id="exam-filter-to" class="health-filter-date" value="${escapeHtml(f.to)}" aria-label="إلى تاريخ" title="إلى تاريخ" />
+        <button type="button" class="btn btn-secondary btn-sm" data-action="refresh-personal-exams" ${state.personalExamsLoading ? 'disabled' : ''}>
+          ${state.personalExamsLoading ? 'جارٍ التحديث...' : 'تحديث'}
+        </button>
+      </div>
+
+      ${state.personalExamsError ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.personalExamsError)}</div>` : ''}
+
+      ${
+        items.length === 0
+          ? `<div class="empty-state">${
+              f.q || f.status !== 'all' || f.examType !== 'all' || f.from || f.to
+                ? 'لا توجد فحوصات شخصية مطابقة لمعايير البحث والتصفية.'
+                : 'لا توجد فحوصات شخصية مسجلة لحسابك بعد.'
+            }</div>`
+          : `<div class="summary-grid personal-exams-grid">
+              <div class="personal-exams-list-col">
+                <ul class="session-list" aria-label="سجل الفحوصات الشخصية">
+                  ${items
+                    .map((item) => {
+                      const isSel = item.sessionId === state.selectedPersonalExamId;
+                      const badge = formatExamCompletionBadge(item.completionStatus);
+                      const tempTxt = item.surfaceTemperatureC ? formatMetricValue(Number(item.surfaceTemperatureC.value), '°C', 1) : 'غير متاح';
+                      const hrTxt = item.heartRateBpm ? formatMetricValue(Number(item.heartRateBpm.value), 'نبضة/د', 0) : 'غير متاح';
+                      const spo2Txt = item.spo2Percent ? formatMetricValue(Number(item.spo2Percent.value), '%', 0) : 'غير متاح';
+                      return `<li>
+                        <button
+                          type="button"
+                          class="session-item-btn ${isSel ? 'session-item-selected' : ''}"
+                          data-action="select-session"
+                          data-session-id="${escapeHtml(item.sessionId)}"
+                          aria-pressed="${isSel}"
+                        >
+                          <div class="session-item-top">
+                            <strong>${escapeHtml(formatExamScopeLabel(item.examScope))}</strong>
+                            <span class="pill ${badge.cls}">${escapeHtml(badge.text)}</span>
+                          </div>
+                          <div class="session-item-dates">
+                            <span>${escapeHtml(formatUtcTimestamp(item.endedAtUtc ?? item.startedAtUtc))}</span>
+                          </div>
+                          <div class="personal-exam-mini-metrics">
+                            <span dir="ltr">حرارة: ${escapeHtml(tempTxt)}</span>
+                            <span dir="rtl">نبض: ${escapeHtml(hrTxt)}</span>
+                            <span dir="ltr">أكسجين: ${escapeHtml(spo2Txt)}</span>
+                          </div>
+                        </button>
+                      </li>`;
+                    })
+                    .join('')}
+                </ul>
+                ${
+                  totalPages > 1
+                    ? `<div class="health-pagination">
+                        <button type="button" class="btn btn-secondary btn-sm" data-action="personal-exams-page" data-page="${state.personalExamsPage - 1}" ${state.personalExamsPage <= 1 ? 'disabled' : ''}>السابق</button>
+                        <span>صفحة ${state.personalExamsPage} من ${totalPages} (${state.personalExamsTotal} فحص)</span>
+                        <button type="button" class="btn btn-secondary btn-sm" data-action="personal-exams-page" data-page="${state.personalExamsPage + 1}" ${!state.personalExamsHasMore ? 'disabled' : ''}>التالي</button>
+                      </div>`
+                    : ''
+                }
+              </div>
+              <div class="personal-exam-detail-col">
+                ${renderPersonalExamDetailBox()}
+              </div>
+            </div>`
+      }
+    `;
+  }
+
+  function renderAnalyticsSection() {
+    const data = state.analyticsData;
+    const confirmedList = (state.personalExams ?? []).filter(
+      (e) => e.sessionStatus === 'completed' && e.hasConfirmedStableMeasurement,
+    );
+    const examA = confirmedList.find((e) => e.sessionId === state.compareExamAId) ?? confirmedList[0] ?? null;
+    const examB =
+      confirmedList.find((e) => e.sessionId === state.compareExamBId && e.sessionId !== examA?.sessionId) ??
+      confirmedList.find((e) => e.sessionId !== examA?.sessionId) ??
+      null;
+
+    return `
+      <div class="health-analytics-toolbar" aria-label="تصفية التحليلات الصحية">
+        <div class="segmented" role="tablist" aria-label="النطاق الزمني">
+          ${[
+            ['7d', '7 أيام'],
+            ['30d', '30 يومًا'],
+            ['90d', '90 يومًا'],
+            ['all', 'الكل'],
+          ]
+            .map(
+              ([rng, lbl]) =>
+                `<button type="button" role="tab" aria-selected="${state.analyticsRange === rng}" class="seg-btn ${
+                  state.analyticsRange === rng ? 'seg-btn-active' : ''
+                }" data-action="analytics-range" data-range="${rng}">${lbl}</button>`,
+            )
+            .join('')}
+        </div>
+        <select id="analytics-filter-type" class="health-filter-select" aria-label="تصفية التحليلات حسب نوع الفحص">
+          <option value="all" ${state.analyticsExamType === 'all' ? 'selected' : ''}>كل أنواع الفحص</option>
+          <option value="full" ${state.analyticsExamType === 'full' ? 'selected' : ''}>فحص شامل</option>
+          <option value="temperature" ${state.analyticsExamType === 'temperature' ? 'selected' : ''}>قياس الحرارة</option>
+          <option value="pulse" ${state.analyticsExamType === 'pulse' ? 'selected' : ''}>النبض والأكسجين</option>
+        </select>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="refresh-analytics" ${state.analyticsLoading ? 'disabled' : ''}>
+          ${state.analyticsLoading ? 'جارٍ التحميل...' : 'تحديث'}
+        </button>
+      </div>
+
+      ${state.analyticsError ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.analyticsError)}</div>` : ''}
+
+      <div class="alert alert-info" role="status">
+        تعرض هذه الرسوم البيانية قياساتك التجريبية المؤكدة فقط (كل مؤشر بمقياس مستقل ومع إظهار الفراغات دون اختلاق قيم)، ولا تمثل تشخيصًا أو تقييمًا طبيًا قطعيًا.
+      </div>
+
+      ${
+        state.analyticsLoading && !data
+          ? '<div class="empty-state">جارٍ تحميل الرسوم البيانية الصحية...</div>'
+          : `<div class="health-charts-grid">
+              ${renderMetricChartCard({
+                id: 'heart-rate',
+                title: 'معدل نبض القلب',
+                subtitle: 'حساس النبض والأكسجين البصري (MAX30100)',
+                unit: 'نبضة/د',
+                decimals: 0,
+                color: '#0b7b82',
+                series: data?.heartRateSeries ?? [],
+                stats: data?.heartRateStats ?? null,
+              })}
+              ${renderMetricChartCard({
+                id: 'spo2',
+                title: 'تقدير تشبع الأكسجين',
+                subtitle: 'حساس النبض والأكسجين البصري (MAX30100)',
+                unit: '%',
+                decimals: 0,
+                color: '#1b6ca8',
+                series: data?.spo2Series ?? [],
+                stats: data?.spo2Stats ?? null,
+                maxHint: 100,
+              })}
+              ${renderMetricChartCard({
+                id: 'temperature',
+                title: 'حرارة السطح',
+                subtitle: 'حساس الأشعة تحت الحمراء (MLX90614 — ليست حرارة الجسم الأساسية)',
+                unit: '°C',
+                decimals: 1,
+                color: '#c26d1f',
+                series: data?.temperatureSeries ?? [],
+                stats: data?.temperatureStats ?? null,
+              })}
+            </div>
+
+            <section class="health-compare-section" aria-label="مقارنة بين فحصين">
+              <div class="health-compare-head">
+                <h3>مقارنة بين فحصين مؤكدين</h3>
+                ${
+                  confirmedList.length >= 2
+                    ? `<div class="health-compare-pickers">
+                        <select id="compare-exam-a" class="health-filter-select" aria-label="الفحص الأول">
+                          ${confirmedList
+                            .map(
+                              (e) =>
+                                `<option value="${escapeHtml(e.sessionId)}" ${examA?.sessionId === e.sessionId ? 'selected' : ''}>${escapeHtml(formatUtcTimestamp(e.endedAtUtc ?? e.startedAtUtc))} — ${escapeHtml(formatExamScopeLabel(e.examScope))}</option>`,
+                            )
+                            .join('')}
+                        </select>
+                        <select id="compare-exam-b" class="health-filter-select" aria-label="الفحص الثاني">
+                          ${confirmedList
+                            .map(
+                              (e) =>
+                                `<option value="${escapeHtml(e.sessionId)}" ${examB?.sessionId === e.sessionId ? 'selected' : ''}>${escapeHtml(formatUtcTimestamp(e.endedAtUtc ?? e.startedAtUtc))} — ${escapeHtml(formatExamScopeLabel(e.examScope))}</option>`,
+                            )
+                            .join('')}
+                        </select>
+                      </div>`
+                    : ''
+                }
+              </div>
+              ${renderExamComparisonCard(examA, examB)}
+            </section>`
+      }
+    `;
+  }
+
+  function renderHealthProfileSection() {
+    const p = state.healthProfile;
+    return `
+      <form id="health-profile-form" class="health-profile-form" novalidate>
+        <p class="muted-text">
+          معلومات اختيارية لتخصيص تجربتك وتضمينها في تقريرك الصحي عند طلبك فقط. <strong>لا يُرسل الملف الصحي تلقائيًا إلى أي مزود ذكاء اصطناعي خارجي.</strong>
+        </p>
+        ${state.healthProfileMessage ? `<div class="alert alert-ok" role="status">${escapeHtml(state.healthProfileMessage)}</div>` : ''}
+        ${state.healthProfileError ? `<div class="alert alert-danger" role="alert">${escapeHtml(state.healthProfileError)}</div>` : ''}
+
+        <div class="health-profile-grid">
+          <label class="field-label">
+            <span>الاسم المفضل (اختياري)</span>
+            <input type="text" id="profile-preferred-name" maxlength="60" placeholder="مثال: أبو أحمد" value="${escapeHtml(p?.preferredName ?? '')}" />
+          </label>
+          <label class="field-label">
+            <span>العمر بالسنوات (اختياري)</span>
+            <input type="number" id="profile-age" min="1" max="120" placeholder="مثال: 45" value="${p?.ageYears != null ? escapeHtml(String(p.ageYears)) : ''}" />
+          </label>
+          <label class="field-label">
+            <span>تاريخ الميلاد (اختياري)</span>
+            <input type="date" id="profile-birth-date" value="${escapeHtml(p?.birthDate ?? '')}" />
+          </label>
+        </div>
+
+        <label class="field-label">
+          <span>حالات صحية مزمنة تختار مشاركتها (اختياري)</span>
+          <textarea id="profile-chronic" rows="2" maxlength="400" placeholder="مثال: ارتفاع ضغط الدم، السكري...">${escapeHtml(p?.chronicConditions ?? '')}</textarea>
+        </label>
+        <label class="field-label">
+          <span>حساسيات معروفة (اختياري)</span>
+          <textarea id="profile-allergies" rows="2" maxlength="400" placeholder="مثال: حساسية البنسلين...">${escapeHtml(p?.allergies ?? '')}</textarea>
+        </label>
+        <label class="field-label">
+          <span>الأدوية الحالية (اختياري)</span>
+          <textarea id="profile-medications" rows="2" maxlength="400" placeholder="مثال: دواء الضغط اليومي...">${escapeHtml(p?.currentMedications ?? '')}</textarea>
+        </label>
+
+        <label class="voice-toggle">
+          <input type="checkbox" id="profile-share-ai" ${p?.shareWithAiConsent ? 'checked' : ''} />
+          <span>موافقة صريحة: السماح بتضمين الملاحظات الصحية المجهّلة فقط (دون الاسم أو تاريخ الميلاد) لتحسين التوعية مع المساعد الذكي (مُعطّل افتراضيًا).</span>
+        </label>
+
+        <div class="health-profile-actions">
+          <button type="submit" class="btn btn-primary btn-sm" ${state.healthProfileSaving ? 'disabled' : ''}>
+            ${state.healthProfileSaving ? 'جارٍ الحفظ...' : 'حفظ الملف الصحي'}
+          </button>
+          ${
+            p
+              ? `<button type="button" class="btn btn-outline-danger btn-sm" data-action="delete-health-profile" ${state.healthProfileSaving ? 'disabled' : ''}>
+                  حذف الملف الصحي
+                </button>`
+              : ''
+          }
+        </div>
+      </form>
+    `;
+  }
+
   function renderHistoryPanel() {
     const sess = selectedSession();
     const sessionReadings = state.selectedSessionDetails?.readings ?? [];
     const activeReadings =
       state.historyView === 'session' ? sessionReadings : state.deviceReadingsHistory;
     const showingSummaries = state.historySection === 'summaries';
+    const showingAnalytics = productExperience && state.historySection === 'analytics';
 
     return `
       <section class="card" aria-labelledby="history-heading">
         <div class="card-header">
           <div>
-            <h2 id="history-heading">${showingSummaries ? 'ملخصات المحادثات السابقة' : 'سجل الجلسات والقياسات'}</h2>
+            <h2 id="history-heading">${
+              showingSummaries
+                ? 'ملخصات المحادثات السابقة'
+                : showingAnalytics
+                  ? 'التحليلات والمتابعة الصحية'
+                  : productExperience
+                    ? 'سجل الفحوصات الشخصي'
+                    : 'سجل الجلسات والقياسات'
+            }</h2>
             <p class="muted-text">${
               showingSummaries
                 ? 'ملخصات منظمة لمحادثاتك الصوتية ونتائج الفحوصات المرتبطة بها (دون تسجيلات صوتية).'
-                : 'أرشيف جلسات الفحص مستقل عن آخر 100 قراءة عامة للجهاز.'
+                : showingAnalytics
+                  ? 'اتجاهات قياساتك المؤكدة والمقارنة بين الفحوصات ضمن حسابك الشخصي فقط.'
+                  : productExperience
+                    ? 'أرشيف فحوصاتك الشخصية المعزول لحسابك مع التصفية والتقارير القابلة للطباعة.'
+                    : 'أرشيف جلسات الفحص مستقل عن آخر 100 قراءة عامة للجهاز.'
             }</p>
           </div>
           <div class="segmented" role="tablist" aria-label="أقسام السجل">
@@ -4403,17 +5128,30 @@ export function mountApp(root, deps = {}) {
             }" data-action="history-section" data-section="summaries">
               ملخصات المحادثات (${state.conversationSummaries.length})
             </button>
-            <button type="button" role="tab" aria-selected="${!showingSummaries}" class="seg-btn ${
-              !showingSummaries ? 'seg-btn-active' : ''
+            ${
+              productExperience
+                ? `<button type="button" role="tab" aria-selected="${showingAnalytics}" class="seg-btn ${
+                    showingAnalytics ? 'seg-btn-active' : ''
+                  }" data-action="history-section" data-section="analytics">
+                    التحليلات والرسوم
+                  </button>`
+                : ''
+            }
+            <button type="button" role="tab" aria-selected="${!showingSummaries && !showingAnalytics}" class="seg-btn ${
+              !showingSummaries && !showingAnalytics ? 'seg-btn-active' : ''
             }" data-action="history-section" data-section="exams">
-              نتائج الفحوصات (${state.sessions.length})
+              نتائج الفحوصات (${productExperience ? state.personalExamsTotal || state.sessions.length : state.sessions.length})
             </button>
           </div>
         </div>
         ${
           showingSummaries
             ? renderSummariesSection()
-            : `
+            : showingAnalytics
+              ? renderAnalyticsSection()
+              : productExperience
+                ? renderPersonalExamsSection()
+                : `
         <div class="segmented history-sub-tabs" role="tablist" aria-label="نوع سجل القياسات">
           <button type="button" role="tab" aria-selected="${state.historyView === 'session'}" class="seg-btn ${
             state.historyView === 'session' ? 'seg-btn-active' : ''
@@ -5286,13 +6024,16 @@ export function mountApp(root, deps = {}) {
     const continueChipHtml = state.continueSummaryTitle
       ? `<span class="product-continue-chip">متابعة: ${escapeHtml(state.continueSummaryTitle)} <button type="button" class="product-result-close" data-action="clear-continue-summary" aria-label="إلغاء المتابعة">×</button></span>`
       : '';
+    const discussExamChipHtml = state.discussExamSessionId && !active
+      ? `<span class="product-continue-chip">مناقشة فحص سابق: ${escapeHtml(state.discussExamLabel || 'فحص مؤكد')} <button type="button" class="product-result-close" data-action="clear-discuss-exam" aria-label="إلغاء ربط الفحص">×</button></span>`
+      : '';
     const clearEmergencyBtn = state.voiceEmergencyActive
       ? '<button type="button" class="btn btn-secondary" data-action="clear-emergency-state">إنهاء حالة الطوارئ</button>'
       : '';
     const emergencyEscapeBtn = state.voiceEmergencyActive
       ? clearEmergencyBtn
       : '<button type="button" class="btn btn-outline-danger btn-emergency-escape" data-action="trigger-emergency-help">طوارئ / مساعدة</button>';
-    setHtmlIfChanged(root.querySelector('#product-exam-links'), continueChipHtml + (active
+    setHtmlIfChanged(root.querySelector('#product-exam-links'), continueChipHtml + discussExamChipHtml + (active
       ? `<button type="button" class="btn btn-secondary" data-action="mobile-tab" data-tab="exam">عرض الفحص</button>
          <button type="button" class="btn btn-outline-danger" data-action="cancel-session" ${state.busyAction !== null ? 'disabled' : ''}>إلغاء الفحص</button>
          ${emergencyEscapeBtn}`
@@ -5324,7 +6065,11 @@ export function mountApp(root, deps = {}) {
           </div>
           <div class="col-secondary">
             <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro">
-              <h2>الإعدادات والخصوصية</h2>
+              <h2>الإعدادات والملف الصحي والخصوصية</h2>
+              <div class="product-settings-section">
+                <h3>الملف الصحي الشخصي (اختياري)</h3>
+                <div id="slot-health-profile"></div>
+              </div>
               <div class="product-settings-section">
                 <h3>الخصوصية والملخصات</h3>
                 <div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}</div>
@@ -5349,6 +6094,7 @@ export function mountApp(root, deps = {}) {
             <div class="panel-slot" id="panel-slot-history"><div id="slot-history"></div></div>
           </div>
         </main>
+        ${productExperience ? '<div id="slot-health-report"></div>' : ''}
       `;
     }
 
@@ -5411,7 +6157,7 @@ export function mountApp(root, deps = {}) {
         setHtmlIfChanged(
           root.querySelector('#panel-slot-home'),
           productHome({
-            username: state.auth?.username ?? '',
+            username: state.healthProfile?.preferredName || state.auth?.username || '',
             hasActiveDevice,
             deviceOnline,
             activeExam: Boolean(activeSession()),
@@ -5424,18 +6170,42 @@ export function mountApp(root, deps = {}) {
         );
         const capSettingsInput = root.querySelector('#settings-captions-toggle');
         if (capSettingsInput) capSettingsInput.checked = Boolean(state.showVoiceCaptions);
+        // Preserve active focus inside health profile form inputs during live telemetry updates
+        const activeInProfile =
+          typeof document !== 'undefined' &&
+          Boolean(document.activeElement?.closest?.('#health-profile-form'));
+        if (!activeInProfile) {
+          setHtmlIfChanged(root.querySelector('#slot-health-profile'), renderHealthProfileSection());
+        }
+        setHtmlIfChanged(
+          root.querySelector('#slot-health-report'),
+          renderHealthReportModal({
+            open: state.reportModalOpen,
+            loading: state.reportLoading,
+            error: state.reportError,
+            report: state.reportData,
+            includeProfile: state.reportIncludeProfile,
+            includeSummary: state.reportIncludeSummary,
+          }),
+        );
       }
       setHtmlIfChanged(root.querySelector('#slot-exam-dashboard'), renderExamDashboard());
       updateReadingAge();
-      const activeSearch = typeof document !== 'undefined' && document.activeElement?.id === 'summary-search-input'
-        ? { start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
-        : null;
+      const activeSearchId =
+        typeof document !== 'undefined' &&
+        (document.activeElement?.id === 'summary-search-input' || document.activeElement?.id === 'exam-search-input')
+          ? {
+              id: document.activeElement.id,
+              start: document.activeElement.selectionStart,
+              end: document.activeElement.selectionEnd,
+            }
+          : null;
       setHtmlIfChanged(root.querySelector('#slot-history'), renderHistoryPanel());
-      if (activeSearch) {
-        const searchEl = root.querySelector('#summary-search-input');
+      if (activeSearchId) {
+        const searchEl = root.querySelector(`#${activeSearchId.id}`);
         if (searchEl) {
           searchEl.focus();
-          try { searchEl.setSelectionRange(activeSearch.start, activeSearch.end); } catch {}
+          try { searchEl.setSelectionRange(activeSearchId.start, activeSearchId.end); } catch {}
         }
       }
       updateDevicesPanel();
@@ -5523,13 +6293,86 @@ export function mountApp(root, deps = {}) {
         else render();
         break;
       case 'history-section':
-        if (target.dataset.section === 'summaries' || target.dataset.section === 'exams') {
+        if (
+          target.dataset.section === 'summaries' ||
+          target.dataset.section === 'exams' ||
+          target.dataset.section === 'analytics'
+        ) {
           state.historySection = target.dataset.section;
           if (state.historySection === 'summaries') {
             void loadConversationSummaries(state.conversationSummaryQuery);
+          } else if (state.historySection === 'analytics') {
+            void loadHealthAnalytics();
+            if (state.personalExams.length === 0) void loadPersonalExams(authEpoch, 1);
+          } else if (productExperience) {
+            void loadPersonalExams(authEpoch, state.personalExamsPage);
           }
           render();
         }
+        break;
+      case 'refresh-personal-exams':
+        void loadPersonalExams(authEpoch, state.personalExamsPage);
+        break;
+      case 'personal-exams-page': {
+        const nextPage = Number(target.dataset.page);
+        if (Number.isFinite(nextPage) && nextPage >= 1) {
+          void loadPersonalExams(authEpoch, nextPage);
+        }
+        break;
+      }
+      case 'analytics-range':
+        if (target.dataset.range) {
+          state.analyticsRange = target.dataset.range;
+          void loadHealthAnalytics();
+          render();
+        }
+        break;
+      case 'refresh-analytics':
+        void loadHealthAnalytics();
+        break;
+      case 'delete-health-profile':
+        void handleDeleteHealthProfile();
+        break;
+      case 'open-health-report':
+        if (target.dataset.sessionId) {
+          void openHealthReport(target.dataset.sessionId);
+        }
+        break;
+      case 'close-health-report':
+        state.reportModalOpen = false;
+        state.reportData = null;
+        state.reportError = null;
+        render();
+        break;
+      case 'print-health-report':
+        if (typeof window !== 'undefined' && typeof window.print === 'function') {
+          window.print();
+        }
+        break;
+      case 'discuss-personal-exam': {
+        const sid = target.dataset.sessionId;
+        if (sid) {
+          const rec = state.personalExams.find((e) => e.sessionId === sid);
+          state.discussExamSessionId = sid;
+          state.conversationExamSessionId = sid;
+          state.discussExamLabel = rec
+            ? `${formatExamScopeLabel(rec.examScope)} (${formatUtcTimestamp(rec.endedAtUtc ?? rec.startedAtUtc)})`
+            : 'فحص سابق';
+          state.mobileTab = 'voice';
+          syncVoiceSocketConfig();
+          render();
+          if (productExperience && !state.voiceAssistantActive && !state.voiceUserStopped && !state.voiceAssistantMuted) {
+            void autoInitializeVoiceExperience(authEpoch, { fromUserGesture: true });
+          }
+        }
+        break;
+      }
+      case 'clear-discuss-exam':
+        state.discussExamSessionId = null;
+        state.discussExamLabel = null;
+        if (!activeSession()) state.conversationExamSessionId = null;
+        syncVoiceSocketConfig();
+        updateProductRobot();
         break;
       case 'refresh-summaries':
         void loadConversationSummaries(state.conversationSummaryQuery);
@@ -5744,7 +6587,9 @@ export function mountApp(root, deps = {}) {
         break;
       case 'select-session': {
         const sid = target.dataset.sessionId;
-        if (sid && sid !== state.selectedSessionId) {
+        if (productExperience && state.historySection === 'exams') {
+          if (sid) void loadPersonalExamDetail(sid);
+        } else if (sid && sid !== state.selectedSessionId) {
           resetSessionVoiceAndErrors();
           state.chatError = null;
           state.selectedSessionId = sid;
@@ -5800,6 +6645,9 @@ export function mountApp(root, deps = {}) {
     } else if (form.id === 'chat-form') {
       event.preventDefault();
       void handleSendChat();
+    } else if (form.id === 'health-profile-form') {
+      event.preventDefault();
+      void handleSaveHealthProfile(form);
     }
   }
 
@@ -5820,6 +6668,16 @@ export function mountApp(root, deps = {}) {
           void loadConversationSummaries(queryVal, opEpoch);
         }
       }, 180);
+    } else if (target.id === 'exam-search-input') {
+      state.personalExamFilters = { ...state.personalExamFilters, q: target.value };
+      if (examSearchDebounceId !== null) clearTimeout(examSearchDebounceId);
+      const opEpoch = authEpoch;
+      examSearchDebounceId = setTimeout(() => {
+        examSearchDebounceId = null;
+        if (!destroyed && opEpoch === authEpoch) {
+          void loadPersonalExams(opEpoch, 1);
+        }
+      }, 200);
     } else if (target.id === 'assistant-message-input') {
       const sid = currentSessionId();
       if (sid) {
@@ -5845,6 +6703,33 @@ export function mountApp(root, deps = {}) {
     } else if (event.target.id === 'settings-captions-toggle') {
       state.showVoiceCaptions = Boolean(event.target.checked);
       updateProductRobot();
+    } else if (event.target.id === 'exam-filter-type') {
+      state.personalExamFilters = { ...state.personalExamFilters, examType: event.target.value };
+      void loadPersonalExams(authEpoch, 1);
+    } else if (event.target.id === 'exam-filter-status') {
+      state.personalExamFilters = { ...state.personalExamFilters, status: event.target.value };
+      void loadPersonalExams(authEpoch, 1);
+    } else if (event.target.id === 'exam-filter-from') {
+      state.personalExamFilters = { ...state.personalExamFilters, from: event.target.value };
+      void loadPersonalExams(authEpoch, 1);
+    } else if (event.target.id === 'exam-filter-to') {
+      state.personalExamFilters = { ...state.personalExamFilters, to: event.target.value };
+      void loadPersonalExams(authEpoch, 1);
+    } else if (event.target.id === 'analytics-filter-type') {
+      state.analyticsExamType = event.target.value;
+      void loadHealthAnalytics();
+    } else if (event.target.id === 'compare-exam-a') {
+      state.compareExamAId = event.target.value;
+      render();
+    } else if (event.target.id === 'compare-exam-b') {
+      state.compareExamBId = event.target.value;
+      render();
+    } else if (event.target.id === 'report-include-profile') {
+      state.reportIncludeProfile = Boolean(event.target.checked);
+      if (state.reportExamId) void openHealthReport(state.reportExamId);
+    } else if (event.target.id === 'report-include-summary') {
+      state.reportIncludeSummary = Boolean(event.target.checked);
+      if (state.reportExamId) void openHealthReport(state.reportExamId);
     } else if (event.target.id === 'auto-save-summaries-toggle') {
       void saveUserPreferencesPatch({ autoSaveVoiceSummaries: Boolean(event.target.checked) });
     } else if (
@@ -5900,6 +6785,13 @@ export function mountApp(root, deps = {}) {
   }
 
   function handleKeyDown(event) {
+    if (event.key === 'Escape' && state.reportModalOpen) {
+      event.preventDefault();
+      state.reportModalOpen = false;
+      state.reportData = null;
+      render();
+      return;
+    }
     if (event.key === 'Escape' && state.voiceConsentModalOpen) {
       event.preventDefault();
       state.voiceConsentModalOpen = false;

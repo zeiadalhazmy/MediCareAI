@@ -99,6 +99,7 @@ builder.Services.AddSingleton(aiProvider);
 builder.Services.AddSingleton<ISpeechWorkerClient>(speechWorker);
 builder.Services.AddSingleton(new TelemetryUseCases(store, deviceOnlineWindow, TimeSpan.FromSeconds(staleReadingSeconds)));
 builder.Services.AddSingleton(new ConversationMemoryUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds)));
+builder.Services.AddSingleton(new HealthRecordsUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds)));
 builder.Services.AddSingleton(new AssistantUseCases(
     store,
     aiProvider,
@@ -191,10 +192,12 @@ app.Map("/ws/voice", async (
     AppAuthService authSvc,
     AssistantUseCases assistant,
     ConversationMemoryUseCases memory,
+    TelemetryUseCases telemetry,
+    HealthRecordsUseCases healthRecords,
     ISpeechWorkerClient worker,
     ILogger<VoiceSocketRegistry> logger) =>
 {
-    await VoiceWebSocketEndpoint.HandleAsync(context, registry, authSvc, assistant, memory, worker, speechProvider, logger);
+    await VoiceWebSocketEndpoint.HandleAsync(context, registry, authSvc, assistant, memory, telemetry, healthRecords, worker, speechProvider, logger);
 }).WithMetadata(new RequireRoleMetadata(AppRole.User));
 
 app.MapGet("/health", () => Results.Ok(new
@@ -243,6 +246,10 @@ api.MapGet("/capabilities", () => Results.Ok(new
     cloudSpeechAvailable = speechProvider is not null,
     streamingVoiceAi = aiProvider.SupportsStreaming,
     conversationMemory = true,
+    personalHealthRecords = true,
+    healthAnalytics = true,
+    healthProfile = true,
+    healthReports = true,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
 }));
 
@@ -343,24 +350,30 @@ api.MapPost("/simulation/readings", (HttpContext context, ReadingInput input, Te
     };
 });
 
-operatorGroup.MapGet("/simulation/readings/{deviceId}/latest", (string deviceId, TelemetryUseCases telemetry) =>
+static bool AllowLegacyUnownedAccess(AuthenticatedActor actor) =>
+    actor.Role == AppRole.Admin && string.Equals(actor.AuthMethod, "admin-key", StringComparison.OrdinalIgnoreCase);
+
+operatorGroup.MapGet("/simulation/readings/{deviceId}/latest", (HttpContext context, string deviceId, TelemetryUseCases telemetry) =>
 {
-    var latest = telemetry.GetLatestReading(deviceId);
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var latest = telemetry.GetLatestReading(deviceId, actor.Username, AllowLegacyUnownedAccess(actor));
     return latest is null ? Results.NotFound() : Results.Ok(latest);
 });
 
-operatorGroup.MapGet("/simulation/readings/{deviceId}/history", (string deviceId, int? limit, TelemetryUseCases telemetry) =>
+operatorGroup.MapGet("/simulation/readings/{deviceId}/history", (HttpContext context, string deviceId, int? limit, TelemetryUseCases telemetry) =>
 {
     if (limit is < 1 or > 100) return Results.BadRequest(new { error = "limit must be 1–100." });
-    var history = telemetry.GetReadingHistory(deviceId, limit ?? 20);
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var history = telemetry.GetReadingHistory(deviceId, limit ?? 20, actor.Username, AllowLegacyUnownedAccess(actor));
     return history is null ? Results.NotFound() : Results.Ok(history);
 });
 
-operatorGroup.MapPost("/simulation/sessions", (SessionStart input, TelemetryUseCases telemetry) =>
+operatorGroup.MapPost("/simulation/sessions", (HttpContext context, SessionStart input, TelemetryUseCases telemetry) =>
 {
     if (!DeviceIdRule.IsValid(input.DeviceId))
         return Results.ValidationProblem(new Dictionary<string, string[]> { ["deviceId"] = ["Invalid device ID."] });
-    var result = telemetry.StartSession(input.DeviceId!);
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var result = telemetry.StartSession(input.DeviceId!, actor.Username, input.Scope);
     return result.Status switch
     {
         SessionChange.NotFound => Results.NotFound(),
@@ -369,34 +382,138 @@ operatorGroup.MapPost("/simulation/sessions", (SessionStart input, TelemetryUseC
     };
 });
 
-operatorGroup.MapGet("/simulation/sessions/{id:guid}", (Guid id, TelemetryUseCases telemetry) =>
+operatorGroup.MapGet("/simulation/sessions/{id:guid}", (HttpContext context, Guid id, TelemetryUseCases telemetry) =>
 {
-    var result = telemetry.GetSessionDetails(id);
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var result = telemetry.GetSessionDetails(id, actor.Username, AllowLegacyUnownedAccess(actor));
     return result is null ? Results.NotFound() : Results.Ok(result);
 });
 
-operatorGroup.MapGet("/simulation/sessions/{id:guid}/snapshot", (Guid id, TelemetryUseCases telemetry) =>
+operatorGroup.MapGet("/simulation/sessions/{id:guid}/snapshot", (HttpContext context, Guid id, TelemetryUseCases telemetry) =>
 {
-    var snapshot = telemetry.GetSessionSnapshot(id);
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var snapshot = telemetry.GetSessionSnapshot(id, actor.Username, AllowLegacyUnownedAccess(actor));
     return snapshot is null ? Results.NotFound() : Results.Ok(snapshot);
 });
 
-operatorGroup.MapGet("/simulation/sessions", (string? deviceId, TelemetryUseCases telemetry) =>
-    Results.Ok(telemetry.ListSessions(deviceId)));
+operatorGroup.MapGet("/simulation/sessions", (HttpContext context, string? deviceId, TelemetryUseCases telemetry) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(telemetry.ListSessions(deviceId, actor.Username, AllowLegacyUnownedAccess(actor)));
+});
 
-operatorGroup.MapPost("/simulation/sessions/{id:guid}/finish", (Guid id, TelemetryUseCases telemetry) =>
-    SessionResponse(telemetry.EndSession(id, "completed")));
+operatorGroup.MapPost("/simulation/sessions/{id:guid}/finish", (HttpContext context, Guid id, TelemetryUseCases telemetry) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return SessionResponse(telemetry.EndSession(id, "completed", actor.Username, AllowLegacyUnownedAccess(actor)));
+});
 
-operatorGroup.MapPost("/simulation/sessions/{id:guid}/cancel", (Guid id, TelemetryUseCases telemetry) =>
-    SessionResponse(telemetry.EndSession(id, "cancelled")));
+operatorGroup.MapPost("/simulation/sessions/{id:guid}/cancel", (HttpContext context, Guid id, TelemetryUseCases telemetry) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return SessionResponse(telemetry.EndSession(id, "cancelled", actor.Username, AllowLegacyUnownedAccess(actor)));
+});
+
+// P23 Track B, C, D, E: Strictly owner-isolated Personal Health Records, Analytics, Profile & Reports
+// (pre-P23 legacy unattributed sessions are strictly excluded for every role including Admin).
+operatorGroup.MapGet("/health-records/latest-confirmed", (HttpContext context, string? deviceId, HealthRecordsUseCases records) =>
+{
+    if (deviceId is not null && !DeviceIdRule.IsValid(deviceId))
+        return Results.BadRequest(new { error = "Invalid deviceId." });
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(records.GetLatestConfirmedExam(actor.Username, deviceId));
+});
+
+operatorGroup.MapGet("/health-records/exams", (
+    HttpContext context,
+    string? deviceId,
+    string? status,
+    string? examType,
+    DateTimeOffset? from,
+    DateTimeOffset? to,
+    string? q,
+    int? page,
+    int? pageSize,
+    HealthRecordsUseCases records) =>
+{
+    if (deviceId is not null && !DeviceIdRule.IsValid(deviceId))
+        return Results.BadRequest(new { error = "Invalid deviceId." });
+    if (!ExamScopeRule.IsValidFilter(examType))
+        return Results.BadRequest(new { error = "examType must be 'all', 'full', 'temperature', or 'pulse'." });
+    if (page is < 1 || pageSize is < 1 or > 50)
+        return Results.BadRequest(new { error = "page must be >= 1 and pageSize must be 1–50." });
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(records.ListPersonalExams(actor.Username, deviceId, status, examType, from, to, q, page ?? 1, pageSize ?? 15));
+});
+
+operatorGroup.MapGet("/health-records/exams/{sessionId:guid}", (HttpContext context, Guid sessionId, HealthRecordsUseCases records) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var detail = records.GetPersonalExamDetail(actor.Username, sessionId);
+    return detail is null ? Results.NotFound(new { error = "Personal examination record not found." }) : Results.Ok(detail);
+});
+
+operatorGroup.MapGet("/health-records/exams/{sessionId:guid}/report", (
+    HttpContext context,
+    Guid sessionId,
+    bool? includeSummary,
+    bool? includeProfile,
+    HealthRecordsUseCases records) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var report = records.BuildExamReport(actor.Username, sessionId, includeSummary ?? false, includeProfile ?? false);
+    return report is null ? Results.NotFound(new { error = "Personal examination record not found." }) : Results.Ok(report);
+});
+
+operatorGroup.MapGet("/health-records/analytics", (
+    HttpContext context,
+    string? range,
+    string? deviceId,
+    string? examType,
+    HealthRecordsUseCases records) =>
+{
+    if (deviceId is not null && !DeviceIdRule.IsValid(deviceId))
+        return Results.BadRequest(new { error = "Invalid deviceId." });
+    if (!ExamScopeRule.IsValidFilter(examType))
+        return Results.BadRequest(new { error = "examType must be 'all', 'full', 'temperature', or 'pulse'." });
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(records.GetAnalytics(actor.Username, range, deviceId, examType));
+});
+
+operatorGroup.MapGet("/health-profile", (HttpContext context, HealthRecordsUseCases records) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var profile = records.GetHealthProfile(actor.Username);
+    return Results.Ok(new { exists = profile is not null, profile });
+});
+
+operatorGroup.MapPut("/health-profile", (HttpContext context, UserHealthProfileUpdateRequest input, HealthRecordsUseCases records) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = records.SaveHealthProfile(actor.Username, input);
+    if (!outcome.Success)
+        return Results.ValidationProblem(outcome.ValidationErrors!);
+    return Results.Ok(new { exists = true, profile = outcome.Profile });
+});
+
+operatorGroup.MapDelete("/health-profile", (HttpContext context, HealthRecordsUseCases records) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    records.DeleteHealthProfile(actor.Username);
+    return Results.NoContent();
+});
 
 operatorGroup.MapPost("/assistant/chat", async (
+    HttpContext context,
     AssistantChatRequest input,
     AssistantUseCases assistant,
+    HealthRecordsUseCases records,
     ILogger<AssistantUseCases> logger,
     CancellationToken cancellationToken) =>
 {
-    var outcome = await assistant.ChatAsync(input, cancellationToken);
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var optionalProfile = records.GetOptionalAiProfileContext(actor.Username);
+    var outcome = await assistant.ChatAsync(input, cancellationToken, actor.Username, AllowLegacyUnownedAccess(actor), optionalProfile);
     return MapAssistantOutcome(outcome, logger);
 });
 
@@ -405,6 +522,7 @@ operatorGroup.MapPost("/assistant/voice", async (
     VoiceConversationRequest input,
     AssistantUseCases assistant,
     ConversationMemoryUseCases memory,
+    HealthRecordsUseCases records,
     ILogger<AssistantUseCases> logger,
     CancellationToken cancellationToken) =>
 {
@@ -412,7 +530,8 @@ operatorGroup.MapPost("/assistant/voice", async (
     var historical = !string.IsNullOrWhiteSpace(input.Message)
         ? memory.SelectHistoricalContext(actor.Username, input.Message)
         : null;
-    var outcome = await assistant.VoiceAsync(input, cancellationToken, historical);
+    var optionalProfile = records.GetOptionalAiProfileContext(actor.Username);
+    var outcome = await assistant.VoiceAsync(input, cancellationToken, historical, actor.Username, allowLegacyUnowned: false, optionalProfile);
     return MapAssistantOutcome(outcome, logger);
 });
 
@@ -486,12 +605,13 @@ operatorGroup.MapGet("/assistant/speech-status", async (ISpeechWorkerClient work
     });
 });
 
-operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (Guid sessionId, string? channel, AssistantUseCases assistant) =>
+operatorGroup.MapGet("/assistant/sessions/{sessionId:guid}/messages", (HttpContext context, Guid sessionId, string? channel, AssistantUseCases assistant) =>
 {
     var normalized = AssistantPolicy.NormalizeChannel(channel);
     if (normalized is null)
         return Results.BadRequest(new { error = "channel must be 'text' or 'voice'." });
-    var history = assistant.GetHistory(sessionId, normalized);
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var history = assistant.GetHistory(sessionId, normalized, actor.Username, AllowLegacyUnownedAccess(actor));
     return history is null ? Results.NotFound(new { error = "Exam session not found." }) : Results.Ok(history);
 });
 

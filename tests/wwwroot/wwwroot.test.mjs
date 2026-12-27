@@ -2582,7 +2582,8 @@ test('P22-R01 (FIX-02): authoritative latest confirmed examination validates dev
     { maxCandidates: 4 },
   );
   assert.equal(boundedCalls, 4, 'Snapshot probing must be strictly bounded');
-  assert.equal(emptyRes.status, 'empty');
+  assert.equal(emptyRes.status, 'incomplete_scan', 'Must not falsely claim empty when older completed sessions remain unchecked');
+  assert.equal(emptyRes.hasMore, true);
 
   // 4. Stale race guard aborts mid-flight when device changes or user logs out
   let staleFlag = false;
@@ -2679,4 +2680,119 @@ test('P22-R01 (FIX-01): cloudSpeech.prepare() never hangs forever when AudioCont
   const elapsed = Date.now() - t0;
   assert.equal(ready, false, 'Blocked AudioContext must resolve false instead of hanging voiceInitInFlight forever');
   assert.ok(elapsed < 500, `Expected bounded prepare() resolution, got ${elapsed}ms`);
+});
+
+test('P23 (Track B): resolveLatestConfirmedExam flags incomplete_verification on newer-session error and incomplete_scan beyond cap', async () => {
+  const { resolveLatestConfirmedExam } = await import('../../src/MediCareAI.Api/wwwroot/js/examNarration.js');
+
+  const sessions = Array.from({ length: 8 }, (_, i) => ({
+    id: `sess-${i}`,
+    deviceId: 'esp32-p23',
+    status: 'completed',
+    startedAtUtc: `2026-12-26T0${i}:00:00Z`,
+    endedAtUtc: `2026-12-26T${String(10 + i).padStart(2, '0')}:05:00Z`,
+  }));
+
+  // Case 1: Newest session (sess-7) fails to load, older session (sess-6) is valid -> MUST NOT report verified 'ready'!
+  const incRes = await resolveLatestConfirmedExam('esp32-p23', sessions, async (sid) => {
+    if (sid === 'sess-7') throw new Error('HTTP 503');
+    return {
+      sessionId: sid,
+      deviceId: 'esp32-p23',
+      sessionStatus: 'completed',
+      startedAtUtc: '2026-12-26T06:00:00Z',
+      endedAtUtc: '2026-12-26T16:05:00Z',
+      surfaceTemperatureC: { value: 36.6, provenance: 'confirmed_stable' },
+    };
+  });
+  assert.equal(incRes.status, 'incomplete_verification');
+  assert.equal(incRes.verificationComplete, false);
+  assert.ok(incRes.error && incRes.error.includes('تعذر التحقق من أحدث جلسة'));
+
+  // Case 2: All 6 checked newest sessions are empty, but 2 older sessions exist beyond cap -> MUST NOT falsely report 'empty'!
+  const scanRes = await resolveLatestConfirmedExam(
+    'esp32-p23',
+    sessions,
+    async (sid) => ({
+      sessionId: sid,
+      deviceId: 'esp32-p23',
+      sessionStatus: 'completed',
+      startedAtUtc: '2026-12-26T00:00:00Z',
+      endedAtUtc: '2026-12-26T12:05:00Z',
+      surfaceTemperatureC: null,
+      heartRateBpm: null,
+      spo2Percent: null,
+    }),
+    { maxCandidates: 6 },
+  );
+  assert.equal(scanRes.status, 'incomplete_scan');
+  assert.equal(scanRes.hasMore, true);
+  assert.equal(scanRes.inspectedCount, 6);
+  assert.equal(scanRes.totalCompletedCount, 8);
+});
+
+test('P23 (Track C & E): SVG health charts preserve null gaps on separate scales and Arabic RTL report enforces opt-in & honesty', async () => {
+  const { buildGapAwareRuns, renderMetricChartCard, renderExamComparisonCard } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/healthCharts.js'
+  );
+  const { renderHealthReportDocument } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/healthReport.js'
+  );
+
+  // Gap splitting: [72, 74, null, 78, 80] -> 2 separate contiguous runs (never 0, never bridged!)
+  const seriesWithGap = [
+    { sessionId: 's1', timestampUtc: '2026-12-20T10:00:00Z', value: 72, source: 'simulation' },
+    { sessionId: 's2', timestampUtc: '2026-12-21T10:00:00Z', value: 74, source: 'simulation' },
+    { sessionId: 's3', timestampUtc: '2026-12-22T10:00:00Z', value: null, source: 'simulation' },
+    { sessionId: 's4', timestampUtc: '2026-12-23T10:00:00Z', value: 78, source: 'simulation' },
+    { sessionId: 's5', timestampUtc: '2026-12-24T10:00:00Z', value: 80, source: 'simulation' },
+  ];
+  const runs = buildGapAwareRuns(seriesWithGap);
+  assert.equal(runs.length, 2);
+  assert.deepEqual(runs[0].map((p) => p.value), [72, 74]);
+  assert.deepEqual(runs[1].map((p) => p.value), [78, 80]);
+
+  const chartHtml = renderMetricChartCard({
+    id: 'heart-rate',
+    title: 'معدل نبض القلب',
+    unit: 'نبضة/د',
+    decimals: 0,
+    series: seriesWithGap,
+  });
+  assert.ok(chartHtml.includes('<svg'));
+  assert.ok(chartHtml.includes('health-chart-gap'), 'Chart must render explicit gap marker for null readings');
+  assert.equal((chartHtml.match(/<polyline /g) ?? []).length, 2, 'Null gap must split polyline into 2 runs');
+
+  // Comparison honors missing values as غير متاح / غير قابل للمقارنة (never 0)
+  const cmpHtml = renderExamComparisonCard(
+    { endedAtUtc: '2026-12-24T10:00:00Z', surfaceTemperatureC: { value: 37.0 }, heartRateBpm: null, spo2Percent: { value: 98 } },
+    { endedAtUtc: '2026-12-20T10:00:00Z', surfaceTemperatureC: { value: 36.6 }, heartRateBpm: { value: 74 }, spo2Percent: { value: 97 } },
+  );
+  assert.ok(cmpHtml.includes('غير متاح') && cmpHtml.includes('غير قابل للمقارنة'));
+  assert.ok(cmpHtml.includes('+0.4 °C'));
+
+  // Arabic RTL report renders identity, disclaimer, missing fields, and escapes XSS cleanly
+  const reportHtml = renderHealthReportDocument({
+    productNameAr: 'يرعاني',
+    productSloganAr: 'نرعاك بين أهلك',
+    generatedAtUtc: '2026-12-27T09:00:00Z',
+    exam: {
+      examScope: 'temperature',
+      completionStatus: 'partial',
+      startedAtUtc: '2026-12-27T08:50:00Z',
+      endedAtUtc: '2026-12-27T08:52:00Z',
+      surfaceTemperatureC: { value: 36.8, capturedAtUtc: '2026-12-27T08:51:00Z', provenance: 'confirmed_stable' },
+      heartRateBpm: null,
+      spo2Percent: null,
+    },
+    userProfile: { displayName: '<script>xss</script>أحمد', ageYears: 45 },
+    reportedSymptoms: ['صداع'],
+    linkedConversationSummary: null,
+    previousComparison: null,
+    missingMetrics: ['heartRateBpm', 'spo2Percent'],
+    educationalDisclaimerAr: 'نموذج جامعي تعليمي لا يُعد تشخيصًا طبيًا.',
+  });
+  assert.ok(reportHtml.includes('dir="rtl"') && reportHtml.includes('يرعاني') && reportHtml.includes('نرعاك بين أهلك'));
+  assert.ok(reportHtml.includes('36.8 °C') && reportHtml.includes('القياسات غير المتاحة'));
+  assert.equal(reportHtml.includes('<script>'), false, 'Report must escape user profile strings against XSS');
 });

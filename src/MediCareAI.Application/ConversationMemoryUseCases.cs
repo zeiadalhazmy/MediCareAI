@@ -98,7 +98,13 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         var title = BuildConciseTitle(topic, userTurns.FirstOrDefault()?.Content);
         var symptoms = ExtractReportedSymptoms(userTurns);
         var validExamIds = linkedExamIds
-            .Where(id => id != Guid.Empty && store.SessionDetails(id) is not null)
+            .Where(id =>
+            {
+                if (id == Guid.Empty) return false;
+                var details = store.SessionDetails(id);
+                return details is not null &&
+                       OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, normalizedUser, allowLegacyUnowned: false);
+            })
             .Distinct()
             .Take(5)
             .ToArray();
@@ -138,7 +144,7 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         var normalizedUser = NormalizeUsername(ownerUsername);
         var summary = store.GetConversationSummary(normalizedUser, id);
         if (summary is null) return null;
-        return new VoiceConversationSummaryDetail(summary, ResolveLinkedExams(summary.LinkedExamIds));
+        return new VoiceConversationSummaryDetail(summary, ResolveLinkedExams(normalizedUser, summary.LinkedExamIds));
     }
 
     public bool DeleteSummary(string ownerUsername, Guid id)
@@ -194,11 +200,11 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
                 s.ReportedSymptoms,
                 s.GuidanceProvided,
                 s.FollowUpRecommendations,
-                ResolveLinkedExams(s.LinkedExamIds, forceHistorical: true)))
+                ResolveLinkedExams(normalizedUser, s.LinkedExamIds, forceHistorical: true)))
             .ToArray();
     }
 
-    private IReadOnlyList<ExamResultSnapshot> ResolveLinkedExams(IReadOnlyList<Guid> examIds, bool forceHistorical = false)
+    private IReadOnlyList<ExamResultSnapshot> ResolveLinkedExams(string ownerUsername, IReadOnlyList<Guid> examIds, bool forceHistorical = false)
     {
         if (examIds.Count == 0) return [];
         var nowUtc = DateTimeOffset.UtcNow;
@@ -206,7 +212,8 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         foreach (var id in examIds)
         {
             var details = store.SessionDetails(id);
-            if (details is null) continue;
+            if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, ownerUsername, allowLegacyUnowned: false))
+                continue;
             var snap = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
             list.Add(forceHistorical ? snap with { IsLiveCurrent = false } : snap);
         }

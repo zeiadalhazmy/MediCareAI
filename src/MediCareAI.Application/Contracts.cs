@@ -4,7 +4,7 @@ namespace MediCareAI.Application;
 
 public sealed record DeviceRegistration(string? DeviceId);
 
-public sealed record SessionStart(string? DeviceId);
+public sealed record SessionStart(string? DeviceId, string? Scope = null);
 
 public sealed record LoginRequest(string? Username, string? Password);
 
@@ -68,6 +68,21 @@ public sealed record UserPreferencesUpdateRequest(
     bool? ExternalAiConsentDefault = null,
     bool? VoicePrivacyPromptCompleted = null);
 
+public sealed record UserHealthProfileUpdateRequest(
+    string? PreferredName = null,
+    int? AgeYears = null,
+    string? BirthDate = null,
+    string? ChronicConditions = null,
+    string? Allergies = null,
+    string? CurrentMedications = null,
+    bool? ShareWithAiConsent = null);
+
+public sealed record OptionalHealthProfileAiContext(
+    int? AgeYears,
+    string? ChronicConditions,
+    string? Allergies,
+    string? CurrentMedications);
+
 public sealed record AiPromptContext(
     ExamSession? Session,
     Reading? LatestReading,
@@ -77,7 +92,8 @@ public sealed record AiPromptContext(
     IReadOnlyList<string> SafetyFlags,
     string Channel = "text",
     ExamResultSnapshot? Snapshot = null,
-    IReadOnlyList<HistoricalSummarySnippet>? HistoricalContext = null);
+    IReadOnlyList<HistoricalSummarySnippet>? HistoricalContext = null,
+    OptionalHealthProfileAiContext? OptionalHealthProfile = null);
 
 public sealed record AiProviderResult(
     string Reply,
@@ -164,7 +180,7 @@ public interface ISpeechWorkerClient
 
 public interface IRealtimeEventBus
 {
-    void PublishReading(Reading reading);
+    void PublishReading(Reading reading, string? sessionOwnerUsername = null);
     void PublishSession(ExamSession session);
     void PublishDevice(DeviceInfo device);
 }
@@ -182,10 +198,11 @@ public interface ISimulationStore
     DeviceActiveSessionSync? GetDeviceActiveSession(string deviceId, byte[] hash, DateTimeOffset nowUtc, TimeSpan onlineWindow);
     IngestAttempt TryIngest(Reading reading, byte[] hash, bool valid);
     IReadOnlyList<Reading> Readings(string id, int limit);
+    IReadOnlyList<Reading> ReadingsForActor(string id, int limit, string? ownerUsername, bool includeUnownedLegacy);
 
-    (SessionChange Status, ExamSession? Session) StartSession(string deviceId);
+    (SessionChange Status, ExamSession? Session) StartSession(string deviceId, string? ownerUsername = null, string examScope = "full");
     (SessionChange Status, ExamSession? Session) EndSession(Guid id, string outcome);
-    IReadOnlyList<ExamSession> Sessions(string? deviceId);
+    IReadOnlyList<ExamSession> Sessions(string? deviceId, string? ownerUsername = null, bool includeUnownedLegacy = false);
     ExamDetails? SessionDetails(Guid id);
 
     int CountAssistantUserTurns(Guid sessionId, string channel = "text");
@@ -200,6 +217,9 @@ public interface ISimulationStore
 
     UserPreferencesRecord GetUserPreferences(string username);
     UserPreferencesRecord SaveUserPreferences(UserPreferencesRecord preferences);
+    UserHealthProfile? GetHealthProfile(string username);
+    UserHealthProfile SaveHealthProfile(UserHealthProfile profile);
+    bool DeleteHealthProfile(string username);
     VoiceConversationSummary? UpsertConversationSummary(VoiceConversationSummary summary);
     IReadOnlyList<VoiceConversationSummary> ListConversationSummaries(string ownerUsername, string? query = null, int limit = 50);
     VoiceConversationSummary? GetConversationSummary(string ownerUsername, Guid id);

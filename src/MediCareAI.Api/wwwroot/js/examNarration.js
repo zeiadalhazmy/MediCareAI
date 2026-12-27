@@ -344,40 +344,66 @@ export async function resolveLatestConfirmedExam(
   fetchSnapshot,
   { maxCandidates = 6, isStale = () => false } = {},
 ) {
-  if (isStale()) return { status: 'stale', record: null, error: null };
+  if (isStale()) return { status: 'stale', record: null, error: null, verificationComplete: false };
   if (!deviceId || typeof fetchSnapshot !== 'function') {
-    return { status: 'empty', record: null, error: null };
+    return { status: 'empty', record: null, error: null, verificationComplete: true };
   }
 
-  const candidates = getCompletedSessionCandidates(sessions, deviceId, maxCandidates);
+  const allCompleted = getCompletedSessionCandidates(sessions, deviceId, 100);
+  const cap = Math.max(1, Math.min(20, Number(maxCandidates) || 6));
+  const candidates = allCompleted.slice(0, cap);
+  const hasMoreUnchecked = allCompleted.length > candidates.length;
+
   if (candidates.length === 0) {
-    return { status: 'empty', record: null, error: null };
+    return { status: 'empty', record: null, error: null, verificationComplete: true };
   }
 
-  let hadError = false;
+  let hadErrorOnNewer = false;
   for (const candidate of candidates) {
-    if (isStale()) return { status: 'stale', record: null, error: null };
+    if (isStale()) return { status: 'stale', record: null, error: null, verificationComplete: false };
     let snap = null;
     try {
       snap = await fetchSnapshot(candidate.id);
     } catch (err) {
       if (err?.status === 401) throw err;
-      hadError = true;
+      hadErrorOnNewer = true;
       continue;
     }
-    if (isStale()) return { status: 'stale', record: null, error: null };
+    if (isStale()) return { status: 'stale', record: null, error: null, verificationComplete: false };
     const validated = validateConfirmedCompletedSnapshot(snap, deviceId, candidate);
     if (validated.valid) {
-      return { status: 'ready', record: validated.record, error: null };
+      // Never present an older session as the verified latest when a newer session failed to load!
+      if (hadErrorOnNewer) {
+        return {
+          status: 'incomplete_verification',
+          record: validated.record,
+          error: 'تعذر التحقق من أحدث جلسة مكتملة؛ النتيجة المعروضة من جلسة أقدم وقد لا تكون الأحدث.',
+          verificationComplete: false,
+        };
+      }
+      return { status: 'ready', record: validated.record, error: null, verificationComplete: true };
     }
   }
 
-  if (hadError) {
+  if (hadErrorOnNewer) {
     return {
       status: 'error',
       record: null,
       error: 'تعذر تحميل آخر نتائج الفحص المؤكدة حاليًا. تحقق من الاتصال ثم أعد المحاولة.',
+      verificationComplete: false,
     };
   }
-  return { status: 'empty', record: null, error: null };
+  if (hasMoreUnchecked) {
+    // Never falsely report empty when older completed sessions were not inspected due to the client cap!
+    return {
+      status: 'incomplete_scan',
+      record: null,
+      error: null,
+      verificationComplete: false,
+      hasMore: true,
+      inspectedCount: candidates.length,
+      totalCompletedCount: allCompleted.length,
+    };
+  }
+  return { status: 'empty', record: null, error: null, verificationComplete: true };
 }

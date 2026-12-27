@@ -17,6 +17,8 @@ public sealed partial class SqliteSimulationStore
                 status TEXT NOT NULL CHECK(status IN ('active','completed','cancelled')),
                 started_utc TEXT NOT NULL,
                 ended_utc TEXT,
+                owner_username TEXT,
+                exam_scope TEXT,
                 CHECK((status='active' AND ended_utc IS NULL) OR (status<>'active' AND ended_utc IS NOT NULL))
             );
             CREATE UNIQUE INDEX IF NOT EXISTS ux_exam_active_device ON exam_sessions(device_id) WHERE status='active';
@@ -28,23 +30,69 @@ public sealed partial class SqliteSimulationStore
             CREATE INDEX IF NOT EXISTS ix_exam_readings ON exam_readings(session_id,seq);
             """;
         cmd.ExecuteNonQuery();
+        EnsureSessionOwnershipColumns(connection);
+        using var idxCmd = connection.CreateCommand();
+        idxCmd.CommandText = "CREATE INDEX IF NOT EXISTS ix_exam_sessions_owner_started ON exam_sessions(owner_username, started_utc DESC);";
+        idxCmd.ExecuteNonQuery();
+    }
+
+    private static void EnsureSessionOwnershipColumns(SqliteConnection connection)
+    {
+        var hasOwner = false;
+        var hasScope = false;
+        using (var pragma = connection.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA table_info(exam_sessions);";
+            using var reader = pragma.ExecuteReader();
+            while (reader.Read())
+            {
+                var col = reader.GetString(1);
+                if (string.Equals(col, "owner_username", StringComparison.OrdinalIgnoreCase)) hasOwner = true;
+                else if (string.Equals(col, "exam_scope", StringComparison.OrdinalIgnoreCase)) hasScope = true;
+            }
+        }
+        // Additive, non-destructive migration: legacy rows stay owner_username = NULL (unattributed).
+        if (!hasOwner)
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE exam_sessions ADD COLUMN owner_username TEXT;";
+            alter.ExecuteNonQuery();
+        }
+        if (!hasScope)
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE exam_sessions ADD COLUMN exam_scope TEXT;";
+            alter.ExecuteNonQuery();
+        }
     }
 
     private static ExamSession ReadSession(SqliteDataReader r) => new(
-        Guid.Parse(r.GetString(0)), r.GetString(1), r.GetString(2),
+        Guid.Parse(r.GetString(0)),
+        r.GetString(1),
+        r.GetString(2),
         DateTimeOffset.Parse(r.GetString(3), CultureInfo.InvariantCulture),
-        r.IsDBNull(4) ? null : DateTimeOffset.Parse(r.GetString(4), CultureInfo.InvariantCulture));
+        r.IsDBNull(4) ? null : DateTimeOffset.Parse(r.GetString(4), CultureInfo.InvariantCulture),
+        "simulation",
+        r.FieldCount > 5 && !r.IsDBNull(5) ? r.GetString(5) : null,
+        r.FieldCount > 6 && !r.IsDBNull(6) ? ExamScopeRule.Normalize(r.GetString(6)) : ExamScopeRule.Full);
 
     private static ExamSession? FindSession(SqliteConnection connection, SqliteTransaction tx, Guid id)
     {
-        using var cmd = Command(connection, "SELECT id,device_id,status,started_utc,ended_utc FROM exam_sessions WHERE id=$id;",
+        using var cmd = Command(connection, "SELECT id,device_id,status,started_utc,ended_utc,owner_username,exam_scope FROM exam_sessions WHERE id=$id;",
             ("$id", id.ToString("D")));
         cmd.Transaction = tx;
         using var reader = cmd.ExecuteReader();
         return reader.Read() ? ReadSession(reader) : null;
     }
 
-    public (SessionChange Status, ExamSession? Session) StartSession(string deviceId)
+    private static string? FindSessionOwner(SqliteConnection connection, SqliteTransaction? tx, Guid sessionId)
+    {
+        using var cmd = Command(connection, "SELECT owner_username FROM exam_sessions WHERE id=$id;", ("$id", sessionId.ToString("D")));
+        cmd.Transaction = tx;
+        return cmd.ExecuteScalar() as string;
+    }
+
+    public (SessionChange Status, ExamSession? Session) StartSession(string deviceId, string? ownerUsername = null, string examScope = "full")
     {
         lock (_gate)
         {
@@ -57,13 +105,20 @@ public sealed partial class SqliteSimulationStore
                 if (active is null) return (SessionChange.NotFound, null);
                 if (Convert.ToInt64(active) != 1) return (SessionChange.Conflict, null);
             }
-            var session = new ExamSession(Guid.NewGuid(), deviceId, "active", DateTimeOffset.UtcNow, null);
+            var normalizedOwner = ownerUsername is null ? null : OwnershipRule.NormalizeUsername(ownerUsername);
+            var normalizedScope = ExamScopeRule.Normalize(examScope);
+            var session = new ExamSession(Guid.NewGuid(), deviceId, "active", DateTimeOffset.UtcNow, null, "simulation", normalizedOwner, normalizedScope);
             using var cmd = Command(connection, """
-                INSERT INTO exam_sessions(id,device_id,status,started_utc)
-                SELECT $id,$device,'active',$now
+                INSERT INTO exam_sessions(id,device_id,status,started_utc,owner_username,exam_scope)
+                SELECT $id,$device,'active',$now,$owner,$scope
                 WHERE (SELECT COUNT(*) FROM exam_sessions) < 100
                 AND NOT EXISTS(SELECT 1 FROM exam_sessions WHERE device_id=$device AND status='active');
-                """, ("$id", session.Id.ToString("D")), ("$device", deviceId), ("$now", session.StartedAtUtc.ToString("O")));
+                """,
+                ("$id", session.Id.ToString("D")),
+                ("$device", deviceId),
+                ("$now", session.StartedAtUtc.ToString("O")),
+                ("$owner", (object?)normalizedOwner ?? DBNull.Value),
+                ("$scope", normalizedScope));
             cmd.Transaction = tx;
             if (cmd.ExecuteNonQuery() != 1) return (SessionChange.Conflict, null);
             tx.Commit();
@@ -97,7 +152,7 @@ public sealed partial class SqliteSimulationStore
     private static ExamSession? CancelActiveSession(SqliteConnection connection, SqliteTransaction tx, string deviceId)
     {
         ExamSession? active;
-        using (var find = Command(connection, "SELECT id,device_id,status,started_utc,ended_utc FROM exam_sessions WHERE device_id=$device AND status='active';",
+        using (var find = Command(connection, "SELECT id,device_id,status,started_utc,ended_utc,owner_username,exam_scope FROM exam_sessions WHERE device_id=$device AND status='active';",
             ("$device", deviceId)))
         {
             find.Transaction = tx;
@@ -125,12 +180,29 @@ public sealed partial class SqliteSimulationStore
         return cmd.ExecuteNonQuery() == 1;
     }
 
-    public IReadOnlyList<ExamSession> Sessions(string? deviceId)
+    public IReadOnlyList<ExamSession> Sessions(string? deviceId, string? ownerUsername = null, bool includeUnownedLegacy = false)
     {
         using var connection = Open();
-        using var cmd = deviceId is null
-            ? Command(connection, "SELECT id,device_id,status,started_utc,ended_utc FROM exam_sessions ORDER BY started_utc DESC,id;")
-            : Command(connection, "SELECT id,device_id,status,started_utc,ended_utc FROM exam_sessions WHERE device_id=$device ORDER BY started_utc DESC,id;", ("$device", deviceId));
+        var conditions = new List<string>();
+        var parameters = new List<(string Name, object Value)>();
+
+        if (deviceId is not null)
+        {
+            conditions.Add("device_id=$device");
+            parameters.Add(("$device", deviceId));
+        }
+        if (ownerUsername is not null)
+        {
+            var normalized = OwnershipRule.NormalizeUsername(ownerUsername);
+            conditions.Add(includeUnownedLegacy
+                ? "(owner_username=$owner OR owner_username IS NULL)"
+                : "owner_username=$owner");
+            parameters.Add(("$owner", normalized));
+        }
+
+        var where = conditions.Count > 0 ? " WHERE " + string.Join(" AND ", conditions) : "";
+        var sql = $"SELECT id,device_id,status,started_utc,ended_utc,owner_username,exam_scope FROM exam_sessions{where} ORDER BY started_utc DESC,id;";
+        using var cmd = Command(connection, sql, parameters.ToArray());
         using var reader = cmd.ExecuteReader();
         var sessions = new List<ExamSession>();
         while (reader.Read()) sessions.Add(ReadSession(reader));

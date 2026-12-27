@@ -1512,3 +1512,398 @@
     font-size: 0.68rem;
   }
 }
+
+/* ============================================================================
+ * 8. P23 — Personal Health Records, Analytics Charts, Profile & PDF Report
+ * ========================================================================== */
+.health-filters-bar,
+.health-analytics-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.health-filter-select,
+.health-filter-date {
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1.5px solid var(--yr-border-strong);
+  border-radius: var(--yr-radius-sm);
+  background: var(--yr-surface);
+  color: var(--yr-text-primary);
+  font: inherit;
+  font-size: 0.88rem;
+}
+.personal-exam-mini-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 0.8rem;
+  color: var(--yr-text-secondary);
+}
+.personal-exam-detail {
+  background: var(--yr-surface-warm);
+  border: 1px solid var(--yr-border);
+  border-radius: 18px;
+  padding: 16px;
+  display: grid;
+  gap: 14px;
+}
+.personal-exam-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.personal-exam-metrics small {
+  font-size: 0.74rem;
+  color: var(--yr-text-muted);
+}
+.personal-exam-compare-box {
+  background: var(--yr-teal-50);
+  border: 1px solid var(--yr-teal-100);
+  border-radius: 14px;
+  padding: 10px 14px;
+  font-size: 0.88rem;
+  display: grid;
+  gap: 6px;
+}
+.personal-exam-deltas {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.personal-exam-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.health-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 0.84rem;
+  color: var(--yr-text-secondary);
+}
+
+/* Health Analytics SVG Charts */
+.health-charts-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  margin: 12px 0 18px;
+}
+.health-chart-card {
+  margin: 0;
+  background: var(--yr-surface);
+  border: 1px solid var(--yr-border);
+  border-radius: 18px;
+  padding: 14px 16px;
+  display: grid;
+  gap: 10px;
+  box-shadow: var(--yr-shadow-sm);
+}
+.health-chart-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.health-chart-head h4 {
+  margin: 0;
+  font-size: 1rem;
+  color: var(--yr-navy-900);
+}
+.health-chart-sub {
+  display: block;
+  font-size: 0.75rem;
+  color: var(--yr-text-muted);
+  margin-top: 2px;
+}
+.health-chart-latest {
+  text-align: left;
+  display: grid;
+  gap: 2px;
+}
+.health-chart-latest strong {
+  font-size: 1.15rem;
+  color: var(--yr-teal-700);
+}
+.health-chart-meta {
+  font-size: 0.74rem;
+  color: var(--yr-text-secondary);
+}
+.product-experience .health-chart-svg,
+.health-chart-svg {
+  width: 100%;
+  height: 168px;
+  max-width: 100%;
+  display: block;
+  overflow: visible;
+}
+.health-chart-grid {
+  stroke: #e2edf0;
+  stroke-width: 1;
+}
+.health-chart-gap-line {
+  stroke: #cbd8dc;
+  stroke-width: 1;
+}
+.health-chart-axis {
+  fill: #5f7883;
+  font-size: 10.5px;
+  font-family: inherit;
+}
+.health-chart-empty {
+  padding: 24px 12px;
+  text-align: center;
+  font-size: 0.86rem;
+  color: var(--yr-text-secondary);
+  background: var(--yr-surface-warm);
+  border-radius: 12px;
+}
+.health-chart-gap-note {
+  margin: 0;
+  font-size: 0.76rem;
+  color: var(--yr-text-secondary);
+}
+.health-chart-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--yr-surface-subtle);
+  font-size: 0.76rem;
+  color: var(--yr-text-muted);
+}
+.health-compare-section {
+  display: grid;
+  gap: 10px;
+}
+.health-compare-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.health-compare-head h3 {
+  margin: 0;
+  font-size: 1.02rem;
+}
+.health-compare-pickers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.health-compare-table-wrap {
+  overflow-x: auto;
+}
+
+/* Personal Health Profile */
+.health-profile-form {
+  display: grid;
+  gap: 12px;
+}
+.health-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+.health-profile-form .field-label {
+  display: grid;
+  gap: 5px;
+  font-size: 0.88rem;
+  font-weight: 600;
+  color: var(--yr-navy-800);
+}
+.health-profile-form input[type="text"],
+.health-profile-form input[type="number"],
+.health-profile-form input[type="date"],
+.health-profile-form textarea {
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border: 1.5px solid var(--yr-border-strong);
+  border-radius: var(--yr-radius-sm);
+  background: var(--yr-surface);
+  color: var(--yr-text-primary);
+  font: inherit;
+  font-size: 0.92rem;
+}
+.health-profile-form textarea {
+  resize: vertical;
+}
+.health-profile-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* Arabic RTL Health Report Modal & Print Styles */
+.health-report-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(11, 33, 46, 0.56);
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  overflow-y: auto;
+}
+.health-report-shell {
+  width: min(100%, 860px);
+  max-height: 92dvh;
+  overflow-y: auto;
+  background: #ffffff;
+  border-radius: 22px;
+  box-shadow: 0 24px 64px rgba(11, 33, 46, 0.28);
+  padding: 20px;
+  display: grid;
+  gap: 16px;
+}
+.health-report-toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--yr-border);
+}
+.health-report-toolbar-title h3 {
+  margin: 0 0 8px;
+  font-size: 1.05rem;
+}
+.health-report-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.health-report-toolbar-actions {
+  display: flex;
+  gap: 8px;
+}
+.health-report-doc {
+  display: grid;
+  gap: 16px;
+  color: var(--yr-navy-900);
+}
+.health-report-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 2px solid var(--yr-teal-600);
+}
+.health-report-header h2 {
+  margin: 0;
+  font-size: 1.5rem;
+  color: var(--yr-teal-700);
+}
+.health-report-slogan {
+  margin: 4px 0 0;
+  font-size: 0.9rem;
+  color: var(--yr-text-secondary);
+}
+.health-report-meta {
+  display: grid;
+  gap: 4px;
+  font-size: 0.85rem;
+}
+.health-report-section {
+  display: grid;
+  gap: 8px;
+}
+.health-report-section h3 {
+  margin: 0;
+  font-size: 1.02rem;
+  color: var(--yr-teal-700);
+  border-bottom: 1px solid var(--yr-border);
+  padding-bottom: 4px;
+}
+.health-report-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+  font-size: 0.9rem;
+}
+.health-report-missing {
+  margin: 0;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: var(--yr-warn-bg);
+  border: 1px solid var(--yr-warn-border);
+  color: var(--yr-warn);
+  font-size: 0.86rem;
+}
+.health-report-note {
+  margin: 0;
+  font-size: 0.84rem;
+  color: var(--yr-text-secondary);
+}
+.health-report-list {
+  margin: 0;
+  padding-right: 20px;
+  display: grid;
+  gap: 4px;
+  font-size: 0.9rem;
+}
+.health-report-disclaimer {
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: var(--yr-surface-subtle);
+  border: 1px solid var(--yr-border);
+  font-size: 0.82rem;
+  color: var(--yr-text-secondary);
+  line-height: 1.6;
+}
+
+@media (max-width: 1024px) {
+  .health-charts-grid {
+    grid-template-columns: 1fr;
+  }
+  .health-profile-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 680px) {
+  .personal-exam-metrics {
+    grid-template-columns: 1fr;
+  }
+  .health-report-kv-grid {
+    grid-template-columns: 1fr;
+  }
+  .health-report-shell {
+    padding: 14px;
+  }
+}
+
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  #printable-health-report,
+  #printable-health-report * {
+    visibility: visible;
+  }
+  #printable-health-report {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    padding: 12mm;
+    background: #ffffff;
+    color: #000000;
+  }
+  .no-print {
+    display: none !important;
+  }
+}

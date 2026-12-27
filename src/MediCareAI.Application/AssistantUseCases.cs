@@ -51,15 +51,23 @@ public sealed class AssistantUseCases(
     public IAiProvider Provider => provider;
     public TimeSpan ProviderTimeout => providerTimeout;
 
-    public Task<AssistantChatOutcome> ChatAsync(AssistantChatRequest input, CancellationToken requestAborted) =>
-        ChatCoreAsync(input, null, false, null, requestAborted);
+    public Task<AssistantChatOutcome> ChatAsync(
+        AssistantChatRequest input,
+        CancellationToken requestAborted,
+        string? ownerUsername = null,
+        bool allowLegacyUnowned = true,
+        OptionalHealthProfileAiContext? optionalProfile = null) =>
+        ChatCoreAsync(input, null, false, null, ownerUsername, allowLegacyUnowned, optionalProfile, requestAborted);
 
     public Task<AssistantChatOutcome> VoiceAsync(
         VoiceConversationRequest input,
         CancellationToken requestAborted,
-        IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null) =>
+        IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null,
+        string? ownerUsername = null,
+        bool allowLegacyUnowned = false,
+        OptionalHealthProfileAiContext? optionalProfile = null) =>
         ChatCoreAsync(new AssistantChatRequest(input.SessionId, input.Message, ExternalAiConsent: input.ExternalAiConsent,
-            Channel: AssistantPolicy.VoiceChannel), input.History, true, historicalContext, requestAborted);
+            Channel: AssistantPolicy.VoiceChannel), input.History, true, historicalContext, ownerUsername, allowLegacyUnowned, optionalProfile, requestAborted);
 
     /// <summary>
     /// Validates, checks deterministic emergency override, checks consent and concurrency,
@@ -67,7 +75,10 @@ public sealed class AssistantUseCases(
     /// </summary>
     public PreparedVoiceStream PrepareVoiceStream(
         VoiceConversationRequest input,
-        IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null)
+        IReadOnlyList<HistoricalSummarySnippet>? historicalContext = null,
+        string? ownerUsername = null,
+        bool allowLegacyUnowned = false,
+        OptionalHealthProfileAiContext? optionalProfile = null)
     {
         var req = new AssistantChatRequest(
             input.SessionId,
@@ -81,8 +92,11 @@ public sealed class AssistantUseCases(
         var sessionId = req.SessionId;
         var message = req.Message!.Trim();
         var details = sessionId.HasValue ? store.SessionDetails(sessionId.Value) : null;
-        if (sessionId.HasValue && details is null)
+        if (sessionId.HasValue && (details is null ||
+            (ownerUsername is not null && !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, ownerUsername, allowLegacyUnowned))))
+        {
             return new PreparedVoiceStream(new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found."));
+        }
 
         var nowUtc = DateTimeOffset.UtcNow;
         var summary = details is null
@@ -151,7 +165,8 @@ public sealed class AssistantUseCases(
             assessment.SafetyFlags,
             AssistantPolicy.VoiceChannel,
             snapshot,
-            historicalContext);
+            historicalContext,
+            optionalProfile);
 
         return new PreparedVoiceStream(
             ImmediateOutcome: null,
@@ -231,7 +246,9 @@ public sealed class AssistantUseCases(
 
     private async Task<AssistantChatOutcome> ChatCoreAsync(
         AssistantChatRequest input, IReadOnlyList<VoiceConversationTurn?>? history,
-        bool transient, IReadOnlyList<HistoricalSummarySnippet>? historicalContext, CancellationToken requestAborted)
+        bool transient, IReadOnlyList<HistoricalSummarySnippet>? historicalContext,
+        string? ownerUsername, bool allowLegacyUnowned, OptionalHealthProfileAiContext? optionalProfile,
+        CancellationToken requestAborted)
     {
         var errors = ValidateCoreInput(input, history, transient);
         if (errors.Count > 0)
@@ -241,8 +258,11 @@ public sealed class AssistantUseCases(
         var message = input.Message!.Trim();
         var channel = AssistantPolicy.NormalizeChannel(input.Channel) ?? AssistantPolicy.TextChannel;
         var details = sessionId.HasValue ? store.SessionDetails(sessionId.Value) : null;
-        if (sessionId.HasValue && details is null)
+        if (sessionId.HasValue && (details is null ||
+            (ownerUsername is not null && !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, ownerUsername, allowLegacyUnowned))))
+        {
             return new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found.");
+        }
         if (input.DeviceId is not null && !string.Equals(details?.Session.DeviceId, input.DeviceId, StringComparison.Ordinal))
             return new AssistantChatOutcome(AssistantChatStatus.OwnershipConflict, ErrorMessage: "Session does not belong to the specified device.");
 
@@ -331,7 +351,8 @@ public sealed class AssistantUseCases(
             assessment.SafetyFlags,
             channel,
             snapshot,
-            historicalContext);
+            historicalContext,
+            optionalProfile);
 
         if (transient && (!TryReserveVoiceRequest() || !voiceConcurrency.Wait(0)))
             return new AssistantChatOutcome(AssistantChatStatus.LimitReached, ErrorMessage: "المساعد مشغول مؤقتًا. حاول بعد قليل.");
@@ -475,11 +496,17 @@ public sealed class AssistantUseCases(
             FailureException: ex)
     };
 
-    public AssistantHistoryResponse? GetHistory(Guid sessionId, string channel = AssistantPolicy.TextChannel)
+    public AssistantHistoryResponse? GetHistory(
+        Guid sessionId,
+        string channel = AssistantPolicy.TextChannel,
+        string? ownerUsername = null,
+        bool allowLegacyUnowned = true)
     {
         var normalized = AssistantPolicy.NormalizeChannel(channel) ?? AssistantPolicy.TextChannel;
         var details = store.SessionDetails(sessionId);
         if (details is null) return null;
+        if (ownerUsername is not null && !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, ownerUsername, allowLegacyUnowned))
+            return null;
         var messages = store.AllAssistantMessages(sessionId, normalized);
         return new AssistantHistoryResponse(sessionId, details.Session.DeviceId, messages, normalized);
     }

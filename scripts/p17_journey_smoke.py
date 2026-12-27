@@ -281,7 +281,7 @@ def main() -> int:
         st, dev, _ = http_json("POST", f"{base_url}/api/v1/devices", {"deviceId": "esp32-p17-live"}, admin_hdr)
         assert st == 201
         dev_key = dev["deviceKey"]
-        st, old_sess, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions", {"deviceId": "esp32-p17-live"}, admin_hdr)
+        st, old_sess, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions", {"deviceId": "esp32-p17-live"}, cookie=cookie_p1)
         assert st == 201
         # Single unstable temperature reading -> MUST report stabilityStatus='unconfirmed', hasConfirmedStableMeasurement=False
         st, _, _ = http_json(
@@ -291,7 +291,7 @@ def main() -> int:
             {"X-Device-Key": dev_key},
         )
         assert st in (200, 201)
-        st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{old_sess['id']}/finish", {}, admin_hdr)
+        st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/sessions/{old_sess['id']}/finish", {}, cookie=cookie_p1)
         assert st == 200
         st, old_snap, _ = http_json("GET", f"{base_url}/api/v1/simulation/sessions/{old_sess['id']}/snapshot", cookie=cookie_p1)
         assert st == 200
