@@ -443,7 +443,6 @@ export function productHome({
         <div class="product-home-cta-row">
           <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">التحدث مع ${PRODUCT_IDENTITY.publicNameAr}</button>
           <button type="button" class="btn btn-secondary ${!deviceOnline && !activeExam ? 'is-device-offline' : ''}" data-action="start-scoped-exam" data-exam-scope="full">${activeExam ? 'متابعة الفحص النشط' : 'بدء فحص شامل'}</button>
-          <button type="button" class="btn btn-secondary" data-action="mobile-tab" data-tab="history">السجل والتقارير</button>
         </div>
       </div>
       <span class="product-home-mark" aria-hidden="true">${icon('voice')}</span>
