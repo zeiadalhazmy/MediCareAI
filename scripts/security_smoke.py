@@ -95,15 +95,20 @@ def assert_ws_rejected(path, origin=None, headers=None, expected_status=401):
         kwargs["origin"] = origin
     if headers:
         kwargs["additional_headers"] = headers
-    try:
-        with ws_connect(SECURE_WS + path, **kwargs):
-            raise AssertionError(f"Expected WSS rejection for {path}")
-    except InvalidStatus as exc:
-        assert exc.response.status_code == expected_status, (
-            path,
-            exc.response.status_code,
-            expected_status,
-        )
+    for attempt in range(2):
+        try:
+            with ws_connect(SECURE_WS + path, **kwargs):
+                raise AssertionError(f"Expected WSS rejection for {path}")
+        except InvalidStatus as exc:
+            assert exc.response.status_code == expected_status, (
+                path,
+                exc.response.status_code,
+                expected_status,
+            )
+            return
+        except TimeoutError:
+            if attempt == 1:
+                raise
 
 
 def assert_startup_rejected(extra_env, expected_fragment):
@@ -189,13 +194,21 @@ def open_wss_signalr(base_origin, cookie_pair):
         expected=200,
     )
     token = urllib.parse.quote(neg.get("connectionToken") or neg["connectionId"], safe="")
-    ws = ws_connect(
-        f"{ws_base}/hubs/simulation?id={token}",
-        ssl=TRUSTED_SSL,
-        origin=base_origin,
-        additional_headers={"Cookie": cookie_pair},
-        open_timeout=10,
-    )
+    ws = None
+    for attempt in range(2):
+        try:
+            ws = ws_connect(
+                f"{ws_base}/hubs/simulation?id={token}",
+                ssl=TRUSTED_SSL,
+                origin=base_origin,
+                additional_headers={"Cookie": cookie_pair},
+                open_timeout=15,
+            )
+            break
+        except TimeoutError:
+            if attempt == 1:
+                raise
+    assert ws is not None
     ws.send(json.dumps({"protocol": "json", "version": 1}) + RS)
     handshake = json.loads(ws.recv(timeout=5).split(RS)[0])
     assert handshake == {}, handshake

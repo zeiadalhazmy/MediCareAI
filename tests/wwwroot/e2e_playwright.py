@@ -619,9 +619,11 @@ def main() -> int:
                 headers={"Origin": base_url},
             )
             assert op_login.status == 200
-            op_sessions = op_cleanup.request.get(
-                f"{base_url}/api/v1/simulation/devices/{args.device_id}/sessions"
-            ).json()
+            op_sess_resp = op_cleanup.request.get(
+                f"{base_url}/api/v1/simulation/sessions?deviceId={args.device_id}"
+            )
+            assert op_sess_resp.status == 200
+            op_sessions = op_sess_resp.json()
             for s in op_sessions:
                 if s.get("status") == "active":
                     fin = op_cleanup.request.post(
