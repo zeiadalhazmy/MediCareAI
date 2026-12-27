@@ -1879,7 +1879,7 @@ def main() -> int:
                     "timeZoneId": "Asia/Aden",
                     "scheduledAtUtc": "2020-01-01T00:00:00Z",
                 }, ensure_ascii=False),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Origin": base_url},
             )
             assert due_seed_resp.status == 201
             due_seed_id = due_seed_resp.json()["id"]
@@ -1946,7 +1946,7 @@ def main() -> int:
                     "timeZoneId": "Asia/Aden",
                     "scheduledAtUtc": "2020-01-01T00:00:00Z",
                 }, ensure_ascii=False),
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json", "Origin": base_url},
             )
             assert pro_rem_resp.status == 201
             pro_rem_id = pro_rem_resp.json()["id"]
@@ -1978,7 +1978,7 @@ def main() -> int:
             assert not any("تذكير صوتي استباقي للفحص" in t for t in all_utts_after_reload), (
                 f"Duplicate proactive announcement after reload: {all_utts_after_reload}"
             )
-            product.request.delete(f"{base_url}/api/v1/reminders/{pro_rem_id}")
+            product.request.delete(f"{base_url}/api/v1/reminders/{pro_rem_id}", headers={"Origin": base_url})
 
             # Voice-based reminder creation + confirmation via deterministic authenticated API
             utts_before_vrem = view.evaluate("window.__fakeUtterances.length")
@@ -1998,7 +1998,7 @@ def main() -> int:
             assert vrem_create.value.status == 201
             vrem_id = vrem_create.value.json()["id"]
             finish_product_tts()
-            product.request.delete(f"{base_url}/api/v1/reminders/{vrem_id}")
+            product.request.delete(f"{base_url}/api/v1/reminders/{vrem_id}", headers={"Origin": base_url})
 
         # P13-09 / P15: Verify persistent preferences in Settings (grouped & collapsible diagnostics) & Results/Summaries UX
         view.locator(".product-nav-devices").click()

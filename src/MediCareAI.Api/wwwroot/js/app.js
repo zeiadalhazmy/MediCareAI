@@ -6694,9 +6694,11 @@ export function mountApp(root, deps = {}) {
                 dateLabel: formatUtcTimestamp(state.latestConfirmedExam.endedAtUtc),
               }
             : null;
+        const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
         const activeInReminderForm =
-          typeof document !== 'undefined' &&
-          Boolean(document.activeElement?.closest?.('#reminder-form'));
+          state.reminderFormOpen &&
+          Boolean(activeEl?.closest?.('#reminder-form')) &&
+          ['INPUT', 'SELECT', 'TEXTAREA'].includes(activeEl?.tagName || '');
         if (!activeInReminderForm) {
           const editingRem = state.editingReminderId
             ? state.reminders.find((r) => r.id === state.editingReminderId) ?? null
