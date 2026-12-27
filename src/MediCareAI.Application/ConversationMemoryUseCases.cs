@@ -50,16 +50,27 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
 
     private static readonly string[] GenericRecallOnlyPhrases =
     [
-        "عن ماذا تحدثنا", "ايش تكلمنا", "ايش قلنا", "ملخص اخر محادثه", "اخر محادثه",
-        "سجلي السابق", "تاريخ محادثاتي", "what did we talk about", "last conversation", "previous summary"
+        "عن ماذا تحدثنا", "عن ايش تكلمنا", "ايش تكلمنا", "ايش قلنا", "ايش حكينا", "ماذا قلنا",
+        "ملخص اخر محادثه", "اخر محادثه", "اخر ملخص", "المحادثه السابقه", "المحادثه الماضيه",
+        "سجلي السابق", "تاريخ محادثاتي", "what did we talk about", "last conversation",
+        "previous summary", "latest summary"
     ];
 
     private static readonly HashSet<string> StopWords = new(StringComparer.Ordinal)
     {
+        // Unstemmed AND stemmed generic question, conjunction, time, and conversation-recall words
+        // so generic recall queries ("آخر محادثة", "ملخص آخر محادثة", "عن ماذا تحدثنا المرة الماضية؟",
+        // "إيش قلنا؟") cleanly enter the latest-summary fallback while specific topic words remain gated.
         "ماذا", "كيف", "متي", "هل", "اين", "لماذا", "ليش", "ايش", "وش", "شو", "علي", "في", "من", "الي",
-        "عن", "مع", "هذا", "هذه", "تلك", "ذلك", "التي", "الذي", "كانت", "كان", "يكون", "تكون", "السابق",
-        "السابقه", "المره", "الماضيه", "امس", "البارح", "تحدثنا", "حكينا", "قلنا", "تذكر", "تتذكر", "ملخص",
-        "the", "and", "for", "with", "that", "this", "what", "when", "where", "from", "about", "last", "previous"
+        "عن", "مع", "هذا", "هذه", "تلك", "ذلك", "التي", "الذي", "اللي", "كانت", "كان", "يكون", "تكون",
+        "السابق", "السابقه", "سابق", "سابقه", "المره", "مره", "مر", "الماضيه", "الماضي", "ماضيه", "ماضي",
+        "امس", "البارح", "البارحه", "بارح", "بارحه", "اخر", "اخير", "اخيره", "قبل",
+        "تحدثنا", "تحدث", "تكلمنا", "تكلم", "حكينا", "حكي", "قلنا", "قول", "ناقشنا", "تذكر", "تتذكر",
+        "ملخص", "محادثه", "محادثات", "محادث", "المحادثه", "المحادثات", "سجل", "سجلي", "تاريخ", "تاريخي",
+        "حديث", "حوار", "موضوع", "مواضيع",
+        "the", "and", "for", "with", "that", "this", "what", "when", "where", "from", "about",
+        "last", "latest", "previous", "earlier", "yesterday", "conversation", "summary", "history",
+        "talk", "talked", "said", "remember", "recall"
     };
 
     public UserPreferencesRecord GetPreferences(string username)
@@ -295,6 +306,7 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         var tokens = new HashSet<string>(StringComparer.Ordinal);
         foreach (var raw in normalizedText.Split([' ', '،', ',', '.', '؟', '?', '!', ':', ';', '-', '—', '(', ')'], StringSplitOptions.RemoveEmptyEntries))
         {
+            if (StopWords.Contains(raw)) continue;
             var stem = NormalizeArabicTokenStem(raw);
             if (stem.Length >= 3 && !StopWords.Contains(stem))
                 tokens.Add(stem);

@@ -28,12 +28,16 @@ export function normalizeArabic(text) {
     .trim();
 }
 
+// Arabic attached conjunction/preposition prefixes (و، ف، ب، ل، ك — including double prefixes like "وبضيق")
+// attach directly without space (e.g. "وضيق نفس", "وألم صدر", "وصدري يوجعني", "واغمي علي", "وإغماء").
+const AR_ATTACH = '(?:و|ف)?(?:ب|ل|ك)?';
+
 // Mirrors AssistantPolicy.EmergencyMarkers plus normalized Arabic/Yemeni urgent variants.
 const EMERGENCY_SYMPTOM_PATTERNS = [
-  /(?:^|\s)(?:الم|وجع|ثقل|ضغط)\s+(?:شديد\s+)?(?:في\s+|علي\s+)?(?:ال)?صدر(?:ي)?(?=\s|$)/,
-  /(?:^|\s)صدري\s+(?:يوجعني|يؤلمني|يعورني|مشدود|يحرقني)(?=\s|$)/,
-  /(?:^|\s)(?:ضيق\s+(?:شديد\s+)?(?:في\s+)?(?:ال)?(?:تنفس|نفس)|لا\s+استطيع\s+التنفس|ما\s+(?:اقدر|استطيع|قدرش|اقدرش)\s+اتنفس|مخنوق|اختناق|انقطاع\s+النفس)(?=\s|$)/,
-  /(?:^|\s)(?:فقدان\s+الوعي|فقد\s+الوعي|اغماء|اغمي\s+علي|مغمي\s+عليه|نزيف\s+شديد|تشنج|تشنجات|جلطه|سكته|تسمم|انتحار|شلل\s+مفاجئ|تلعثم\s+مفاجئ)(?=\s|$)/,
+  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:ال)?(?:الم|وجع|ثقل|ضغط)\\s+(?:شديد\\s+)?(?:في\\s+|علي\\s+)?(?:ال)?صدر(?:ي)?(?=\\s|$)`),
+  new RegExp(`(?:^|\\s)${AR_ATTACH}صدري\\s+(?:يوجعني|يؤلمني|يعورني|مشدود|يحرقني)(?=\\s|$)`),
+  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:ضيق\\s+(?:شديد\\s+)?(?:في\\s+)?(?:ال)?(?:تنفس|نفس)|لا\\s+استطيع\\s+التنفس|ما\\s+(?:اقدر|استطيع|قدرش|اقدرش)\\s+اتنفس|مخنوق|اختناق|انقطاع\\s+النفس)(?=\\s|$)`),
+  new RegExp(`(?:^|\\s)${AR_ATTACH}(?:فقدان\\s+الوعي|فقد\\s+الوعي|اغماء(?:ه)?|اغمي\\s+علي|مغمي\\s+عليه|نزيف\\s+شديد|تشنج|تشنجات|جلطه|سكته|تسمم|انتحار|شلل\\s+مفاجئ|تلعثم\\s+مفاجئ)(?=\\s|$)`),
   /(?:^|\s)(?:chest\s+pain|cannot\s+breathe|can\s*t\s+breathe|shortness\s+of\s+breath|difficulty\s+breathing|unconscious|severe\s+bleeding|stroke|heart\s+attack|emergency)(?=\s|$)/,
 ];
 
@@ -116,28 +120,77 @@ const ROBOT_SELF_PHRASES = [
   'ضع اصبعك علي الحساس وابق ثابتا',
 ];
 
-const EXAM_OFFER_PATTERNS = [
-  /هل\s+(?:ترغب|تود|تحب|تريد)\s+(?:في\s+|ان\s+)?(?:اجراء\s+فحص|بدء\s+(?:جلسه\s+)?فحص|بدء\s+قياس|قياس\s+|نقيس\s+|نفحص|عمل\s+فحص|اخذ\s+(?:بعض\s+)?القياسات)/,
-  /هل\s+(?:نبدا|نقيس|نعمل)\s+(?:الفحص|جلسه\s+فحص|قياس\s+|حراره|الحراره|النبض|نبض|الاكسجين)/,
-  /تود\s+البدء\s+ب(?:فحص|قياس)/,
-  /would\s+you\s+like\s+to\s+(?:start|begin|run|measure|check)\s+(?:an?\s+|your\s+)?(?:exam|examination|checkup|temperature|pulse|oxygen)/,
-];
+const EXAM_OFFER_CUE_PATTERN =
+  /(?:هل\s+(?:ترغب|تود|تحب|تريد)\s+(?:في\s+|ان\s+)?(?:اجراء\s+فحص|بدء\s+(?:جلسه\s+)?فحص|بدء\s+قياس|قياس\s+|نقيس\s+|نفحص|عمل\s+فحص|اخذ\s+(?:بعض\s+)?القياسات)|هل\s+(?:نبدا|نقيس|نعمل)\s+(?:الفحص|جلسه\s+فحص|قياس\s+|حراره|الحراره|النبض|نبض|الاكسجين)|تود\s+البدء\s+ب(?:فحص|قياس)|would\s+you\s+like\s+to\s+(?:start|begin|run|measure|check)\s+(?:an?\s+|your\s+)?(?:exam|examination|checkup|temperature|pulse|oxygen))/;
+
+// Meta-reference or negation leading into a quoted/example offer phrase MUST NOT arm an exam offer.
+const NEGATED_OR_META_OFFER_PREFIX =
+  /(?:^|\s)(?:لا\s+(?:انصحك|تقل|تقول|تسال|تكتب|تستخدم|تستعمل|داعي)|ليس\s+عليك\s+قول|تجنب\s+قول|بقول|مثل\s+قول|كمثال|مثال|عباره|جمله|do\s+not\s+say|don\s*t\s+say|for\s+example|such\s+as|avoid\s+saying)(?=\s|$)/;
+
+const OFFER_DISJUNCTION_PATTERN = /(?:^|\s)(?:ام|او|ولا|or)(?=\s|$)/;
 
 /**
- * Returns the offered exam scope ('temperature' | 'pulse' | 'full') if the assistant reply
- * contains an explicit exam/measurement offer, or null otherwise.
+ * Inspects ONLY the explicit actionable offer clause (never earlier sentences or quoted/negated
+ * examples) and returns the exact offered scope ('temperature' | 'pulse' | 'full'), or null
+ * when no actionable offer exists or when the offer presents an ambiguous choice requiring
+ * user clarification (e.g. "هل ترغب في قياس الحرارة أم النبض؟").
  */
 export function detectOfferedExamScope(replyText) {
-  const norm = normalizeArabic(replyText);
-  if (!norm) return null;
-  if (!EXAM_OFFER_PATTERNS.some((re) => re.test(norm))) return null;
-  const offersTemp = /(?:حراره|الحراره|temperature)/.test(norm);
-  const offersPulse = /(?:النبض|نبض|الاكسجين|اكسجين|pulse|oxygen|spo2)/.test(norm);
-  const offersFull = /(?:فحص\s+(?:شامل|كامل|صحي)|جلسه\s+فحص|القياسات\s+الاوليه)/.test(norm);
-  if (offersFull || (offersTemp && offersPulse)) return 'full';
-  if (offersTemp) return 'temperature';
-  if (offersPulse) return 'pulse';
-  return 'full';
+  const raw = String(replyText ?? '').trim();
+  if (!raw) return null;
+
+  // Split into sentence units while keeping track of raw quotes before normalization strips punctuation.
+  const sentences = raw
+    .split(/(?:[.!؟?\n]+)/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  // Scan from the last sentence backwards because assistant offers naturally appear at the end of replies.
+  for (let i = sentences.length - 1; i >= 0; i -= 1) {
+    const rawSentence = sentences[i];
+    // Reject quoted example sentences (e.g. "هل ترغب في قياس الحرارة" or «هل ترغب...»).
+    if (/["'«»“”]/.test(rawSentence)) {
+      const strippedQuoted = rawSentence.replace(/["'«»“”][^"'«»“”]*["'«»“”]/g, ' ');
+      const normWithoutQuotes = normalizeArabic(strippedQuoted);
+      if (!EXAM_OFFER_CUE_PATTERN.test(normWithoutQuotes)) continue;
+    }
+
+    const normSentence = normalizeArabic(rawSentence);
+    const match = EXAM_OFFER_CUE_PATTERN.exec(normSentence);
+    if (!match) continue;
+
+    // Reject negated or meta-referenced offers in the lead-in before the offer cue
+    // (e.g. "لا أنصحك الآن بقول هل ترغب في قياس الحرارة").
+    const leadBeforeCue = normSentence.slice(0, match.index).trim();
+    if (leadBeforeCue && NEGATED_OR_META_OFFER_PREFIX.test(leadBeforeCue)) {
+      continue;
+    }
+
+    // Isolate ONLY the explicit offer clause from the offer cue onward, excluding trailing disclaimers/exclusions.
+    const rawOfferClause = normSentence.slice(match.index);
+    const offerClause = rawOfferClause
+      .split(/(?:^|\s)(?:علما\s+ان|مع\s+العلم|دون\s+|بدون\s+|وليس\s+|بدلا\s+من)(?=\s|$)/)[0]
+      .trim();
+    const offersTemp = /(?:^|\s)(?:و|ب|ل)?(?:الحراره|حراره|حرارتك|temperature|temp)(?=\s|$)/.test(offerClause);
+    const offersPulse = /(?:^|\s)(?:و|ب|ل)?(?:النبض|نبض|نبضك|الاكسجين|اكسجين|تشبع\s+الاكسجين|pulse|heart\s*rate|oxygen|spo2)(?=\s|$)/.test(offerClause);
+    const offersExplicitFull = /(?:فحص\s+(?:شامل|كامل)|القياسات\s+الاوليه|full\s+(?:exam|examination|checkup)|complete\s+(?:exam|examination))/.test(offerClause);
+    const offersGenericExam = /(?:اجراء\s+فحص|بدء\s+(?:جلسه\s+)?فحص|جلسه\s+فحص|فحص\s+صحي|الفحص|عمل\s+فحص|exam|examination|checkup)/.test(offerClause);
+
+    // Ambiguous disjunction between distinct exam scopes (e.g. "الحرارة أم النبض", "الحرارة أو فحص شامل")
+    // MUST require explicit clarification and NEVER silently expand to 'full'.
+    const hasDisjunction = OFFER_DISJUNCTION_PATTERN.test(offerClause);
+    if (hasDisjunction && ((offersTemp && offersPulse) || (offersExplicitFull && (offersTemp || offersPulse)))) {
+      return null;
+    }
+
+    // Preserve exact targeted scope even when phrased as "جلسة فحص حرارة السطح" or "جلسة فحص النبض".
+    if (offersTemp && offersPulse) return 'full';
+    if (offersTemp && !offersExplicitFull) return 'temperature';
+    if (offersPulse && !offersExplicitFull) return 'pulse';
+    if (offersExplicitFull || offersGenericExam) return 'full';
+  }
+
+  return null;
 }
 
 export function isExamOfferText(replyText) {

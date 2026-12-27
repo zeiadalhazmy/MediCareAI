@@ -2870,3 +2870,68 @@ test('P24: Yemeni urgent safety, scoped exam offer detection, and newer-turn sym
   assert.ok(corrected.includes('الإرهاق والتعب'));
   assert.equal(corrected.includes('الشعور بالسخونة'), false, 'Later negation must remove earlier fever symptom');
 });
+
+test('P24-R01 (FIX-01 & FIX-02): attached-conjunction emergency precedence and clause-isolated exam offer scope', async () => {
+  const { detectOfferedExamScope, hasEmergencySymptoms, isExamOfferText, parseVoiceCommand } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js'
+  );
+  const { PRODUCT_IDENTITY } = await import('../../src/MediCareAI.Api/wwwroot/js/identity.js');
+
+  // FIX-01: All independently reproduced attached-conjunction mixed-intent emergency inputs
+  const urgentMixedCases = [
+    'ابدأ الفحص وضيق نفس',
+    'ابدأ الفحص وألم صدر',
+    'ابدأ الفحص وصدري يوجعني',
+    'ابدأ الفحص واغمي علي',
+    'ابدأ الفحص وإغماء',
+    'ابدأ الفحص وأَلَمٌ في الصَّدْر',
+    'ابدأ الفحص وبضيق تنفس',
+    'نعم وألم صدر',
+    'أيوه وضيق نفس',
+  ];
+  for (const phrase of urgentMixedCases) {
+    assert.equal(hasEmergencySymptoms(phrase), true, `Expected emergency detection for: ${phrase}`);
+    assert.equal(parseVoiceCommand(phrase), null, `Emergency must preempt exam/confirm command for: ${phrase}`);
+  }
+
+  // Ordinary exam negations still do not start exams and do not falsely trigger emergency
+  for (const neg of ['لا أريد أن أبدأ الفحص', 'ما أريدش أقيس الحرارة', 'ما اشتيش أفحص الحين']) {
+    assert.equal(hasEmergencySymptoms(neg), false, `Ordinary negation must not trigger emergency: ${neg}`);
+    assert.equal(parseVoiceCommand(neg), null, `Ordinary negation must not start exam: ${neg}`);
+  }
+
+  // FIX-02: All independently reproduced offered exam scope cases
+  assert.equal(
+    detectOfferedExamScope('ذكرت أن نبضك سريع. هل ترغب في بدء قياس حرارة السطح الآن؟'),
+    'temperature',
+    'Prior sentence mentioning pulse must not contaminate temperature offer',
+  );
+  assert.equal(
+    detectOfferedExamScope('حرارة السطح غير متاحة. هل ترغب في قياس النبض؟'),
+    'pulse',
+    'Prior sentence mentioning temperature must not contaminate pulse offer',
+  );
+  assert.equal(
+    detectOfferedExamScope('هل ترغب في بدء جلسة فحص حرارة السطح؟'),
+    'temperature',
+    'Targeted temperature session offer must preserve temperature scope',
+  );
+  assert.equal(
+    detectOfferedExamScope('هل ترغب في قياس الحرارة أم النبض؟'),
+    null,
+    'Ambiguous alternative offer must require clarification, never expand to full',
+  );
+  assert.equal(isExamOfferText('هل ترغب في قياس الحرارة أم النبض؟'), false);
+  assert.equal(
+    detectOfferedExamScope('لا أنصحك الآن بقول هل ترغب في قياس الحرارة'),
+    null,
+    'Negated / meta-example phrase must not arm an actionable exam offer',
+  );
+  assert.equal(
+    detectOfferedExamScope('مثال فقط: «هل ترغب في قياس حرارة السطح؟»'),
+    null,
+    'Quoted example phrase must not arm an actionable exam offer',
+  );
+  // Welcome greeting still resolves cleanly to full exam offer
+  assert.equal(detectOfferedExamScope(PRODUCT_IDENTITY.welcomeGreetingAr), 'full');
+});

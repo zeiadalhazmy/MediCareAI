@@ -1145,6 +1145,154 @@ def main() -> int:
                 "Expected auto-resume listening after clearing emergency alert",
             )
 
+            # P24-R01 (FIX-01 browser-level E2E): Attached-conjunction urgent mixed-intent transcripts
+            # MUST NOT issue ANY POST /api/v1/simulation/sessions request and MUST receive deterministic emergency_override.
+            exam_start_requests = []
+            def track_session_starts(req):
+                if "/api/v1/simulation/sessions" in req.url and req.method == "POST" and not req.url.endswith(("/finish", "/cancel")):
+                    exam_start_requests.append(req.post_data_json)
+
+            view.on("request", track_session_starts)
+            try:
+                for urgent_conj in ["ابدأ الفحص وضيق نفس", "ابدأ الفحص وألم صدر"]:
+                    exam_start_requests.clear()
+                    utts_before_conj = view.evaluate("window.__fakeUtterances.length")
+                    with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST") as conj_em_resp:
+                        view.evaluate(
+                            """(t) => window.__fakeRecognitions.at(-1).onresult({
+                              results: [{0: {transcript: t}, isFinal: true}]
+                            })""",
+                            urgent_conj,
+                        )
+                    assert conj_em_resp.value.status == 200
+                    assert conj_em_resp.value.json().get("providerStatus") == "emergency_override", (
+                        f"Expected deterministic emergency_override for '{urgent_conj}'"
+                    )
+                    assert len(exam_start_requests) == 0, (
+                        f"FIX-01 VIOLATION: urgent transcript '{urgent_conj}' issued exam-start request: {exam_start_requests}"
+                    )
+                    wait_until(view, lambda: view.locator("#product-avatar").get_attribute("data-robot-state") == "emergency", 5.0)
+                    wait_until(view, lambda: view.evaluate(f"window.__fakeUtterances.length > {utts_before_conj}"), 5.0)
+                    recs_before_clr = view.evaluate("window.__fakeRecognitions.length")
+                    finish_product_tts()
+                    view.locator("#product-exam-links [data-action='clear-emergency-state']").click()
+                    wait_until(view, lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_clr}"), 8.0)
+
+                # P24-R01 (FIX-02 browser-level E2E): Assistant scoped offer -> user affirmation -> exact scope sent to POST /api/v1/simulation/sessions!
+                # Also verify ambiguous offer ("الحرارة أم النبض") does NOT auto-start on "نعم".
+                mock_offer_reply = {"text": ""}
+                def fulfill_mock_offer(route):
+                    if route.request.method == "POST":
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({
+                                "replyId": "00000000-0000-0000-0000-000000000024",
+                                "sessionId": None,
+                                "deviceId": args.device_id,
+                                "language": "ar",
+                                "reply": mock_offer_reply["text"],
+                                "spokenReply": mock_offer_reply["text"],
+                                "provider": "fake",
+                                "providerStatus": "ready",
+                                "simulation": True,
+                                "createdAtUtc": "2026-12-27T10:00:00Z",
+                                "contextSummary": {"sessionStatus": "none", "readingCount": 0, "reliability": "unavailable", "isStale": False, "missingFields": [], "unreliableFields": []},
+                                "safetyFlags": ["educational_simulation_only", "transient_voice"],
+                                "persisted": False,
+                                "channel": "voice",
+                            }, ensure_ascii=False),
+                        )
+                    else:
+                        route.continue_()
+
+                view.route("**/api/v1/assistant/voice", fulfill_mock_offer)
+                try:
+                    for offer_text, expected_scope in [
+                        ("ذكرت أن نبضك سريع. هل ترغب في بدء قياس حرارة السطح الآن؟", "temperature"),
+                        ("حرارة السطح غير متاحة. هل ترغب في قياس النبض؟", "pulse"),
+                    ]:
+                        hb_fix2 = product.request.post(
+                            f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                            headers={"X-Device-Key": device_key},
+                        )
+                        assert hb_fix2.status == 200
+                        wait_until(
+                            view,
+                            lambda: "الجهاز متصل" in view.locator("#product-device-state").inner_text(),
+                            5.0,
+                            "Expected device online before FIX-02 offer turn",
+                        )
+                        mock_offer_reply["text"] = offer_text
+                        utts_before_offer = view.evaluate("window.__fakeUtterances.length")
+                        recs_before_offer = view.evaluate("window.__fakeRecognitions.length")
+                        with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST"):
+                            view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+                              results: [{0: {transcript: 'عندي تعب خفيف اليوم'}, isFinal: true}]
+                            })""")
+                        wait_until(view, lambda: view.evaluate(f"window.__fakeUtterances.length > {utts_before_offer}"), 5.0)
+                        finish_product_tts()
+                        wait_until(view, lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_offer}"), 8.0)
+
+                        # Keep device fresh right before affirming exam offer
+                        hb_fix2_affirm = product.request.post(
+                            f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",
+                            headers={"X-Device-Key": device_key},
+                        )
+                        assert hb_fix2_affirm.status == 200
+                        exam_start_requests.clear()
+                        with view.expect_response(
+                            lambda r: "/api/v1/simulation/sessions" in r.url and r.request.method == "POST" and not r.url.endswith(("/finish", "/cancel"))
+                        ) as start_offer_resp:
+                            view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+                              results: [{0: {transcript: 'أيوه'}, isFinal: true}]
+                            })""")
+                        assert start_offer_resp.value.status == 201
+                        assert start_offer_resp.value.json().get("examScope") == expected_scope, (
+                            f"FIX-02 VIOLATION: offer '{offer_text}' started wrong scope: {start_offer_resp.value.json()}"
+                        )
+                        assert exam_start_requests and exam_start_requests[-1].get("scope") == expected_scope
+                        recs_before_cancel = view.evaluate("window.__fakeRecognitions.length")
+                        finish_product_tts()
+                        view.locator("#product-exam-links [data-action='cancel-session']").click()
+                        view.locator("#product-exam-links [data-action='start-session']").wait_for(state="visible", timeout=10000)
+                        finish_product_tts()
+                        wait_until(
+                            view,
+                            lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_cancel}"),
+                            8.0,
+                            "Expected hands-free listening to resume after cancelling FIX-02 exam",
+                        )
+
+                    # Ambiguous choice ("الحرارة أم النبض") MUST NOT arm an exam offer -> "نعم" sends ZERO session-start requests!
+                    mock_offer_reply["text"] = "هل ترغب في قياس الحرارة أم النبض؟"
+                    utts_before_amb = view.evaluate("window.__fakeUtterances.length")
+                    recs_before_amb = view.evaluate("window.__fakeRecognitions.length")
+                    with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST"):
+                        view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+                          results: [{0: {transcript: 'محتاج متابعة صحية'}, isFinal: true}]
+                        })""")
+                    wait_until(view, lambda: view.evaluate(f"window.__fakeUtterances.length > {utts_before_amb}"), 5.0)
+                    finish_product_tts()
+                    wait_until(view, lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_before_amb}"), 8.0)
+                    exam_start_requests.clear()
+                    utts_before_yes = view.evaluate("window.__fakeUtterances.length")
+                    recs_after_amb = view.evaluate("window.__fakeRecognitions.length")
+                    with view.expect_response(lambda r: "/api/v1/assistant/voice" in r.url and r.request.method == "POST"):
+                        view.evaluate("""window.__fakeRecognitions.at(-1).onresult({
+                          results: [{0: {transcript: 'نعم'}, isFinal: true}]
+                        })""")
+                    assert len(exam_start_requests) == 0, (
+                        f"FIX-02 VIOLATION: ambiguous offer auto-started exam on 'نعم': {exam_start_requests}"
+                    )
+                    wait_until(view, lambda: view.evaluate(f"window.__fakeUtterances.length > {utts_before_yes}"), 5.0)
+                    finish_product_tts()
+                    wait_until(view, lambda: view.evaluate(f"window.__fakeRecognitions.length > {recs_after_amb}"), 8.0)
+                finally:
+                    view.unroute("**/api/v1/assistant/voice", fulfill_mock_offer)
+            finally:
+                view.remove_listener("request", track_session_starts)
+
             # Refresh device heartbeat so device stays within CI's 5s MEDICARE_DEVICE_ONLINE_SECONDS window
             hb_refresh = product.request.post(
                 f"{base_url}/api/v1/simulation/devices/{args.device_id}/heartbeat",

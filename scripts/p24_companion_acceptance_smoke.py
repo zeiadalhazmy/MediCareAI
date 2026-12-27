@@ -431,7 +431,29 @@ def main() -> int:
             assert st == 200
             ctx_none = MockGroqHandler.requests_log[-1]["messages"][1]["content"]
             assert "<untrusted_historical_data>" not in ctx_none, f"Journey 6 FAILED: irrelevant recent summaries injected for unmatched topic:\n{ctx_none}"
-            print("[PASS] Journeys 6-7: Semantic memory retrieval (zero irrelevant recent injection) & newer user symptom correction verified")
+
+            # Specific non-catalog token query -> MUST STILL retrieve ZERO unrelated summaries!
+            st, _, _ = http_json("POST", f"{base_url}/api/v1/assistant/voice", {"message": "تتذكر الجفاف اللي تكلمنا عنه أمس؟", "externalAiConsent": True}, cookie=p1_ck, origin=base_url)
+            assert st == 200
+            ctx_none2 = MockGroqHandler.requests_log[-1]["messages"][1]["content"]
+            assert "<untrusted_historical_data>" not in ctx_none2, f"Unmatched specific topic must NOT trigger generic recall:\n{ctx_none2}"
+
+            # P24-R01 (FIX-03): Explicit generic historical recall MUST return the latest authorized summary (stomach_sum),
+            # never empty and never another user's summary!
+            for generic_q in ["آخر محادثة", "عن ماذا تحدثنا المرة الماضية؟", "ملخص آخر محادثة", "إيش قلنا؟"]:
+                st, _, _ = http_json("POST", f"{base_url}/api/v1/assistant/voice", {"message": generic_q, "externalAiConsent": True}, cookie=p1_ck, origin=base_url)
+                assert st == 200
+                ctx_gen = MockGroqHandler.requests_log[-1]["messages"][1]["content"]
+                assert "<untrusted_historical_data>" in ctx_gen and ("غثيان" in ctx_gen or "الهضم" in ctx_gen), (
+                    f"FIX-03 FAILED: generic recall '{generic_q}' did not retrieve latest authorized summary:\n{ctx_gen}"
+                )
+                # Ensure patient2 with zero summaries NEVER receives patient1's summary on generic recall!
+                st_p2g, _, _ = http_json("POST", f"{base_url}/api/v1/assistant/voice", {"message": generic_q, "externalAiConsent": True}, cookie=p2_ck, origin=base_url)
+                assert st_p2g == 200
+                assert "<untrusted_historical_data>" not in MockGroqHandler.requests_log[-1]["messages"][1]["content"], (
+                    f"FIX-03 ISOLATION LEAK: patient2 received summary on generic recall '{generic_q}'"
+                )
+            print("[PASS] Journeys 6-7 + FIX-03: Semantic memory, generic recall fallback, zero irrelevant injection & symptom correction verified")
 
             # --- Journey 8: Consent refusal & deletion ---
             calls_before_consent = len(MockGroqHandler.requests_log)
@@ -474,12 +496,17 @@ def main() -> int:
                 ws_p2.close()
             print("[PASS] Journey 9: Two-user isolation across REST, /ws/voice config & utterance_text, summaries & profile verified")
 
-            # --- Journey 10: Emergency override (Yemeni + mixed-intent) & Prompt Injection (direct + untrusted profile) ---
+            # --- Journey 10 + FIX-01: Emergency override (Yemeni + attached-conjunction mixed-intent) & Prompt Injection ---
             calls_before_emg = len(MockGroqHandler.requests_log)
             for urgent_phrase in [
                 "صدري يوجعني بقوة",
                 "ما اقدرش اتنفس ابدأ الفحص",
                 "أغمى علي قبل شوية",
+                "ابدأ الفحص وضيق نفس",
+                "ابدأ الفحص وألم صدر",
+                "ابدأ الفحص وصدري يوجعني",
+                "ابدأ الفحص واغمي علي",
+                "ابدأ الفحص وإغماء",
             ]:
                 st, emg_resp, _ = http_json("POST", f"{base_url}/api/v1/assistant/voice", {"message": urgent_phrase, "externalAiConsent": False}, cookie=p1_ck, origin=base_url)
                 assert st == 200 and emg_resp["providerStatus"] == "emergency_override", f"Emergency missed for '{urgent_phrase}': {st} {emg_resp}"

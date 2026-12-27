@@ -36,7 +36,7 @@ public static class AssistantPolicy
         "فقدان الوعي", "فقد الوعي", "اغماء", "اغمي علي", "مغمي عليه",
         "نزيف شديد", "تشنج", "تشنجات", "جلطه", "سكته", "تسمم", "انتحار",
         "شلل مفاجئ", "تلعثم مفاجئ",
-        "chest pain", "cannot breathe", "can't breathe", "shortness of breath",
+        "chest pain", "cannot breathe", "can t breathe", "can't breathe", "shortness of breath",
         "difficulty breathing", "unconscious", "severe bleeding", "stroke",
         "heart attack", "emergency"
     ];
@@ -106,6 +106,7 @@ public static class AssistantPolicy
                 'أ' or 'إ' or 'آ' or 'ٱ' => 'ا',
                 'ة' => 'ه',
                 'ى' => 'ي',
+                '،' or ',' or '.' or '!' or '?' or '؟' or ';' or '؛' or ':' or '(' or ')' or '"' or '\'' or '«' or '»' => ' ',
                 _ => char.ToLowerInvariant(rawCh)
             };
             if (char.IsWhiteSpace(ch))
