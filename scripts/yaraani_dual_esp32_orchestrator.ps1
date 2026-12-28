@@ -216,29 +216,71 @@ function Get-SerialPortCatalog {
     return $map
 }
 
+function Parse-EsptoolProbeOutput([string]$RawOutput) {
+    $chip = $null
+    if (-not [string]::IsNullOrEmpty($RawOutput)) {
+        # 1. Prefer the authoritative final "Chip is <model>" line reported by esptool.
+        $chipIsMatches = [regex]::Matches($RawOutput, '(?m)^\s*Chip is\s+([^\r\n]+)')
+        if ($chipIsMatches.Count -gt 0) {
+            $chip = $chipIsMatches[$chipIsMatches.Count - 1].Groups[1].Value.Trim()
+        } else {
+            # 2. Fall back to the final confirmed "Detecting chip type..." line, ignoring retry notices.
+            $detectMatches = [regex]::Matches($RawOutput, '(?m)^\s*Detecting chip type\.\.\.\s*([^\r\n]+)')
+            for ($i = $detectMatches.Count - 1; $i -ge 0; $i--) {
+                $candidate = $detectMatches[$i].Groups[1].Value.Trim()
+                if ($candidate -and ($candidate -notmatch '(?i)unsupported detection protocol|switching|trying again|retrying|error|failed')) {
+                    $chip = $candidate
+                    break
+                }
+            }
+        }
+    }
+
+    # Never assume ESP32 when no confirmed chip line is present.
+    if ([string]::IsNullOrWhiteSpace($chip)) {
+        $chip = 'unknown'
+    }
+
+    $mac = $null
+    if (-not [string]::IsNullOrEmpty($RawOutput)) {
+        $macMatches = [regex]::Matches($RawOutput, '(?m)^\s*MAC:\s*([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\b')
+        if ($macMatches.Count -gt 0) {
+            $mac = $macMatches[$macMatches.Count - 1].Groups[1].Value.ToLowerInvariant()
+        }
+    }
+
+    $isClassic = ($chip -match '^ESP32(?:$|[\s\-](?!S2|S3|C2|C3|C6|H2|P4))')
+    $hasIdentity = $isClassic -and (-not [string]::IsNullOrWhiteSpace($mac))
+
+    return [pscustomobject]@{
+        Chip = $chip
+        IsClassicEsp32 = $isClassic
+        Mac = $mac
+        HasConfirmedIdentity = $hasIdentity
+    }
+}
+
 function Probe-Esp32Board([string]$Port, [string]$EsptoolPath) {
     if ([string]::IsNullOrWhiteSpace($EsptoolPath) -or -not (Test-Path -LiteralPath $EsptoolPath)) {
-        return [pscustomobject]@{ Reachable = $false; Chip = 'unknown'; Mac = $null; Detail = 'esptool.exe not found' }
+        return [pscustomobject]@{ Reachable = $false; Chip = 'unknown'; IsClassicEsp32 = $false; Mac = $null; HasConfirmedIdentity = $false; Detail = 'esptool.exe not found' }
     }
     try {
-        $out = (& $EsptoolPath --port $Port --baud 115200 --before default_reset --after no_reset chip_id 2>&1) -join "`n"
+        # Use --after hard_reset so read-only probing never leaves a board stuck in bootloader mode.
+        $out = (& $EsptoolPath --port $Port --baud 115200 --before default_reset --after hard_reset chip_id 2>&1) -join "`n"
         if ($LASTEXITCODE -ne 0) {
-            return [pscustomobject]@{ Reachable = $false; Chip = 'unknown'; Mac = $null; Detail = 'Board did not answer chip_id (check cable or BOOT button)' }
+            return [pscustomobject]@{ Reachable = $false; Chip = 'unknown'; IsClassicEsp32 = $false; Mac = $null; HasConfirmedIdentity = $false; Detail = 'Board did not answer chip_id (check cable or BOOT button)' }
         }
-        $chip = if ($out -match 'Detecting chip type\.\.\.\s*([^\r\n]+)') { $Matches[1].Trim() }
-                elseif ($out -match 'Chip is\s+([^\r\n]+)') { $Matches[1].Trim() }
-                else { 'ESP32' }
-        $mac = if ($out -match 'MAC:\s*([0-9a-fA-F:]{17})') { $Matches[1].ToLowerInvariant() } else { $null }
-        $isClassic = ($chip -match 'ESP32(\s|$|\-D|\-U|\-P)') -and ($chip -notmatch 'ESP32-S2|ESP32-S3|ESP32-C3|ESP32-C6')
+        $parsed = Parse-EsptoolProbeOutput -RawOutput $out
         return [pscustomobject]@{
             Reachable = $true
-            Chip = $chip
-            IsClassicEsp32 = $isClassic
-            Mac = $mac
-            Detail = "$chip (MAC=$mac)"
+            Chip = $parsed.Chip
+            IsClassicEsp32 = $parsed.IsClassicEsp32
+            Mac = $parsed.Mac
+            HasConfirmedIdentity = $parsed.HasConfirmedIdentity
+            Detail = "$($parsed.Chip) (MAC=$($parsed.Mac))"
         }
     } catch {
-        return [pscustomobject]@{ Reachable = $false; Chip = 'unknown'; Mac = $null; Detail = $_.Exception.Message }
+        return [pscustomobject]@{ Reachable = $false; Chip = 'unknown'; IsClassicEsp32 = $false; Mac = $null; HasConfirmedIdentity = $false; Detail = $_.Exception.Message }
     }
 }
 
@@ -541,14 +583,14 @@ if ($sensorPortKey -eq $audioPortKey) {
 }
 $sensorProbe = $null
 $audioProbe = $null
-if (-not $CheckOnly -and ($sensorNeedsFlash -or $audioNeedsFlash)) {
+if ($sensorNeedsFlash -or $audioNeedsFlash) {
     if ($sensorNeedsFlash -and $sensorPortPresent) {
         $sensorProbe = Probe-Esp32Board -Port $sensorPortKey -EsptoolPath $toolchain.Esptool
-        Write-Status $(if ($sensorProbe.Reachable -and $sensorProbe.IsClassicEsp32) { 'PASS' } else { 'WARN' }) "$sensorPortKey Probe" $sensorProbe.Detail
+        Write-Status $(if ($sensorProbe.Reachable -and $sensorProbe.HasConfirmedIdentity) { 'PASS' } else { 'WARN' }) "$sensorPortKey Probe" $sensorProbe.Detail
     }
     if ($audioNeedsFlash -and $audioPortPresent) {
         $audioProbe = Probe-Esp32Board -Port $audioPortKey -EsptoolPath $toolchain.Esptool
-        Write-Status $(if ($audioProbe.Reachable -and $audioProbe.IsClassicEsp32) { 'PASS' } else { 'WARN' }) "$audioPortKey Probe" $audioProbe.Detail
+        Write-Status $(if ($audioProbe.Reachable -and $audioProbe.HasConfirmedIdentity) { 'PASS' } else { 'WARN' }) "$audioPortKey Probe" $audioProbe.Detail
     }
     if ($sensorProbe -and $audioProbe -and $sensorProbe.Reachable -and $audioProbe.Reachable -and $sensorProbe.Mac -and ($sensorProbe.Mac -eq $audioProbe.Mac)) {
         $fatalErrors.Add("Both $sensorPortKey and $audioPortKey reported identical MAC $($sensorProbe.Mac).")
@@ -608,14 +650,15 @@ if ($canFlashSensorNow -or $willProvisionAndFlashAudio) {
 }
 
 if ($flashApprovedByUser -and $canFlashSensorNow) {
-    if ($sensorProbe -and (-not $sensorProbe.Reachable -or -not $sensorProbe.IsClassicEsp32)) {
-        throw "Refusing to flash $sensorPortKey because chip probe failed or is not ESP32 Classic ($($sensorProbe.Detail))."
+    if ($null -eq $sensorProbe -or -not $sensorProbe.Reachable -or -not $sensorProbe.HasConfirmedIdentity) {
+        $probeDetail = if ($sensorProbe) { $sensorProbe.Detail } else { 'no probe result' }
+        throw "Refusing to flash $sensorPortKey because chip/MAC probe failed or is not ESP32 Classic ($probeDetail)."
     }
     Invoke-BuildAndFlashEsp32 -Toolchain $toolchain -SketchPath $sensorSketch -Port $sensorPortKey -PartitionScheme 'min_spiffs' -BoardLabel 'ESP32 #1 Sensor Node'
     $flashState['sensor'] = @{
         deviceId = $sensorDeviceId
         port = $sensorPortKey
-        mac = if ($sensorProbe) { $sensorProbe.Mac } else { $null }
+        mac = $sensorProbe.Mac
         sourceHash = $sensorHash
         flashedAtUtc = [DateTimeOffset]::UtcNow.ToString('O')
     }
@@ -624,14 +667,15 @@ if ($flashApprovedByUser -and $canFlashSensorNow) {
 }
 
 if ($flashApprovedByUser -and $willProvisionAndFlashAudio -and $hasAudioSecrets) {
-    if ($audioProbe -and (-not $audioProbe.Reachable -or -not $audioProbe.IsClassicEsp32)) {
-        throw "Refusing to flash $audioPortKey because chip probe failed or is not ESP32 Classic ($($audioProbe.Detail))."
+    if ($null -eq $audioProbe -or -not $audioProbe.Reachable -or -not $audioProbe.HasConfirmedIdentity) {
+        $probeDetail = if ($audioProbe) { $audioProbe.Detail } else { 'no probe result' }
+        throw "Refusing to flash $audioPortKey because chip/MAC probe failed or is not ESP32 Classic ($probeDetail)."
     }
     Invoke-BuildAndFlashEsp32 -Toolchain $toolchain -SketchPath $audioSketch -Port $audioPortKey -PartitionScheme 'default' -BoardLabel 'ESP32 #2 Audio Node'
     $flashState['audio'] = @{
         deviceId = $AudioDeviceId
         port = $audioPortKey
-        mac = if ($audioProbe) { $audioProbe.Mac } else { $null }
+        mac = $audioProbe.Mac
         sourceHash = $audioHash
         flashedAtUtc = [DateTimeOffset]::UtcNow.ToString('O')
     }
@@ -825,8 +869,9 @@ try {
 
             # If user already confirmed first-time flash in Step 5 and AudioSecrets.h was just created, flash ESP32 #2 now!
             if ($flashApprovedByUser -and $willProvisionAndFlashAudio -and $hasAudioSecrets) {
-                if ($audioProbe -and (-not $audioProbe.Reachable -or -not $audioProbe.IsClassicEsp32)) {
-                    Write-Status 'WARN' 'ESP32 #2 Flash' "Skipped: $audioPortKey chip probe failed ($($audioProbe.Detail))"
+                if ($null -eq $audioProbe -or -not $audioProbe.Reachable -or -not $audioProbe.HasConfirmedIdentity) {
+                    $probeDetail = if ($audioProbe) { $audioProbe.Detail } else { 'no probe result' }
+                    Write-Status 'WARN' 'ESP32 #2 Flash' "Skipped: $audioPortKey chip/MAC probe failed or is not ESP32 Classic ($probeDetail)"
                 } else {
                     Invoke-BuildAndFlashEsp32 -Toolchain $toolchain -SketchPath $audioSketch -Port $audioPortKey -PartitionScheme 'default' -BoardLabel 'ESP32 #2 Audio Node'
                     $flashState['audio'] = @{
