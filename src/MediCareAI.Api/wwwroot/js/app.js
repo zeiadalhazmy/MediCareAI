@@ -643,6 +643,90 @@ export function mountApp(root, deps = {}) {
     };
   }
 
+  let wasPhysicalAudioOwner = false;
+
+  function getActivePhysicalStation() {
+    if (!Array.isArray(state.stations) || state.stations.length === 0) return null;
+    return (
+      state.stations.find(
+        (s) =>
+          s &&
+          s.isBoundToCurrentUser &&
+          s.activeAudioOwner === 'physical_device' &&
+          s.audioNodeSocketConnected !== false,
+      ) ?? null
+    );
+  }
+
+  function isPhysicalAudioOwnerActive() {
+    return Boolean(getActivePhysicalStation());
+  }
+
+  function resolvePreferredSensorDeviceId() {
+    const selected = state.devices.find((d) => d.deviceId === state.selectedDeviceId);
+    if (selected?.active && selected.nodeRole !== 'audio') return selected.deviceId;
+    const sensor = state.devices.find((d) => d.active && d.nodeRole === 'sensor');
+    if (sensor) return sensor.deviceId;
+    const fallback = state.devices.find((d) => d.active && d.nodeRole !== 'audio');
+    return fallback?.deviceId ?? null;
+  }
+
+  /**
+   * Authoritative audioOwner enforcement:
+   * - When activeAudioOwner === 'physical_device', IMMEDIATELY stops and cancels all browser
+   *   microphone capture, WebSocket /ws/voice audio, and browser TTS playback so conversation
+   *   and speech run exclusively on ESP32 #2 (MAX4466 + LM386).
+   * - When ESP32 #2 disconnects or user switches to 'web_client', automatically clears the
+   *   physical suspension and restores browser audio fallback seamlessly.
+   */
+  function syncPhysicalAudioRouting(opEpoch = authEpoch) {
+    if (destroyed || opEpoch !== authEpoch) return;
+    const physicalNow = isPhysicalAudioOwnerActive();
+    if (physicalNow) {
+      micSuspension.suspend(MIC_SUSPEND_REASONS.PHYSICAL_AUDIO_OWNER);
+      bargeIn.stop();
+      voiceRequest?.abort();
+      voiceRequest = null;
+      activeWsTurnId = null;
+      pendingWsUnsentText = null;
+      wsStreamToken = null;
+      pendingSegmentMeta = [];
+      clearVoiceResumeTimer();
+      if (activeSttOp) cancelListeningOps(false);
+      stopTtsOps();
+      voice.stopSpeaking();
+      localSpeech.stop();
+      cloudSpeech.stop();
+      voiceSocket.disconnect();
+      state.voiceNeedsGesture = false;
+      if (productExperience && !state.voiceUserStopped) {
+        state.voiceAssistantActive = true;
+        if (!['listening', 'thinking', 'speaking', 'processing'].includes(state.voiceAssistantStatus)) {
+          state.voiceAssistantStatus = 'ready';
+        }
+      }
+      refreshSpeechDiagnostics({ wssConnected: false, micActive: false });
+      wasPhysicalAudioOwner = true;
+      return;
+    }
+
+    const hadPhysical = wasPhysicalAudioOwner || micSuspension.has(MIC_SUSPEND_REASONS.PHYSICAL_AUDIO_OWNER);
+    wasPhysicalAudioOwner = false;
+    if (hadPhysical) {
+      micSuspension.resume(MIC_SUSPEND_REASONS.PHYSICAL_AUDIO_OWNER);
+      if (
+        productExperience &&
+        state.auth &&
+        state.mobileTab === 'voice' &&
+        !state.voiceUserStopped &&
+        !state.voiceAssistantMuted
+      ) {
+        state.voiceAssistantActive = false;
+        void autoInitializeVoiceExperience(opEpoch, { fromUserGesture: false, skipGreeting: true });
+      }
+    }
+  }
+
   function stopVoiceAssistantActivity(nextStatus = null) {
     bargeIn.stop();
     voiceRequest?.abort();
@@ -1499,6 +1583,7 @@ export function mountApp(root, deps = {}) {
   function scheduleVoiceAutoResume(opEpoch, expectedModeSeq, delay = voiceResumeDelayMs) {
     clearVoiceResumeTimer();
     if (
+      isPhysicalAudioOwnerActive() ||
       !state.voiceAssistantActive ||
       state.voiceAssistantMuted ||
       state.voiceUserStopped ||
@@ -1704,6 +1789,55 @@ export function mountApp(root, deps = {}) {
       return;
     }
 
+    // P27-B02-R02: When ESP32 #2 Audio Node owns audio output (activeAudioOwner === 'physical_device'),
+    // route ALL spoken guidance, replies, results, and reminders exclusively to ESP32 #2 via
+    // POST /api/v1/stations/{stationId}/speak — NEVER play audio on the laptop speakers!
+    const physicalStation = getActivePhysicalStation();
+    if (physicalStation && typeof api.speakOnStation === 'function') {
+      localSpeech.stop();
+      cloudSpeech.stop();
+      voice.stopSpeaking();
+      voiceSocket.disconnect();
+      coordinator.setState('speaking', priority);
+      state.voiceAssistantStatus = 'speaking';
+      state.voiceAssistantError = null;
+      state.voiceCaption = text;
+      render();
+      const langCode = detectSpokenLang(text) === 'en-US' ? 'en' : 'ar';
+      void api
+        .speakOnStation(physicalStation.stationId, {
+          text: String(text ?? ''),
+          language: langCode,
+          priority: String(priority),
+        })
+        .then((res) => {
+          if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq) return;
+          if (res?.delivered) {
+            reminderDelivery.confirmPlaybackStarted({ speakToken, authEpoch: opEpoch });
+            finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
+            return;
+          }
+          if (res?.fallbackToBrowser) {
+            state.stations = state.stations.map((s) =>
+              s.stationId === physicalStation.stationId
+                ? { ...s, activeAudioOwner: 'web_client', audioNodeSocketConnected: false, audioFallbackToBrowser: true }
+                : s,
+            );
+            syncPhysicalAudioRouting(opEpoch);
+            speakVoiceAssistant(text, { resumeAfter, allowCloud, priority, cacheable, examRole, reminderReservation });
+            return;
+          }
+          reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: res?.reason ?? 'station_speak_failed' });
+          finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
+        })
+        .catch(() => {
+          if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq) return;
+          reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: 'station_speak_error' });
+          recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, speakToken, 'station_speak_error');
+        });
+      return;
+    }
+
     // Unified WSS streaming pipeline (same local SILMA female voice for greetings, guidance, commands & replies).
     // Caption updates synchronously when audio_segment playback starts rather than dumping full text early.
     const isArabic = detectSpokenLang(text) === 'ar-SA';
@@ -1836,7 +1970,7 @@ export function mountApp(root, deps = {}) {
   }
 
   function startVoiceAssistantListening(lease = null) {
-    if (!state.voiceAssistantActive || destroyed || !state.auth || state.voiceAssistantMuted ||
+    if (isPhysicalAudioOwnerActive() || !state.voiceAssistantActive || destroyed || !state.auth || state.voiceAssistantMuted ||
         micSuspension.isSuspended() ||
         state.voiceAssistantStatus === 'processing' || (typeof document !== 'undefined' && document.hidden)) {
       lease?.release();
@@ -2331,7 +2465,7 @@ export function mountApp(root, deps = {}) {
   }
 
   async function connectVoiceSocketAndMic(opEpoch) {
-    if (destroyed || opEpoch !== authEpoch || !state.auth) return false;
+    if (destroyed || opEpoch !== authEpoch || !state.auth || isPhysicalAudioOwnerActive()) return false;
     if (!voiceSocket.isConnected()) {
       const readyMsg = await voiceSocket.connect({
         onReady: (info) => {
@@ -2465,7 +2599,7 @@ export function mountApp(root, deps = {}) {
           render();
         },
         onAudioStart: (msg) => {
-          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted) {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted || isPhysicalAudioOwnerActive()) {
             voiceSocket.cancel();
             return;
           }
@@ -2678,6 +2812,11 @@ export function mountApp(root, deps = {}) {
     opEpoch = authEpoch,
     { fromUserGesture = false, skipConsentPrompt = false, skipGreeting = false } = {},
   ) {
+    if (isPhysicalAudioOwnerActive()) {
+      syncPhysicalAudioRouting(opEpoch);
+      render();
+      return;
+    }
     if (
       !productExperience ||
       destroyed ||
@@ -3155,12 +3294,23 @@ export function mountApp(root, deps = {}) {
                 }
               : s,
           );
+        } else {
+          void api.listStations().then((list) => {
+            if (!destroyed && hubEpoch === authEpoch && Array.isArray(list)) {
+              state.stations = list;
+              syncPhysicalAudioRouting(hubEpoch);
+              render();
+            }
+          }).catch(() => undefined);
         }
+        syncPhysicalAudioRouting(hubEpoch);
         if (productExperience && evt.activeAudioOwner === 'physical_device') {
           if (evt.state === 'listening') state.voiceAssistantStatus = 'listening';
           else if (evt.state === 'thinking') state.voiceAssistantStatus = 'thinking';
           else if (evt.state === 'speaking') state.voiceAssistantStatus = 'speaking';
-          else if (evt.state === 'idle' || evt.state === 'connected') state.voiceAssistantStatus = 'ready';
+          else if (evt.state === 'idle' || evt.state === 'connected' || evt.state === 'bound' || evt.state === 'audio_owner_changed') {
+            state.voiceAssistantStatus = 'ready';
+          }
           if (evt.spokenCaption) state.voiceCaption = evt.spokenCaption;
         }
         render();
@@ -3939,6 +4089,7 @@ export function mountApp(root, deps = {}) {
       ]);
       if (destroyed || opEpoch !== authEpoch) return;
       state.stations = Array.isArray(stationList) ? stationList : [];
+      syncPhysicalAudioRouting(opEpoch);
       state.devices = mergeDeviceLists(
         state.devices,
         deviceList,
@@ -4260,6 +4411,24 @@ export function mountApp(root, deps = {}) {
     }
 
     const opId = ++ttsSeq;
+    const physicalSt = getActivePhysicalStation();
+    if (physicalSt && typeof api.speakOnStation === 'function') {
+      state.speakingMessageId = messageId;
+      render();
+      void api
+        .speakOnStation(physicalSt.stationId, {
+          text: String(text ?? ''),
+          language: detectSpokenLang(text) === 'en-US' ? 'en' : 'ar',
+        })
+        .finally(() => {
+          if (!destroyed && state.speakingMessageId === messageId) {
+            state.speakingMessageId = null;
+            render();
+          }
+        });
+      return;
+    }
+
     activeTtsOp = { opId, authEpoch: opEpoch, owner: 'text-chat', sessionId: targetSessionId, messageId };
     state.speakingMessageId = messageId;
     render();
@@ -4300,6 +4469,11 @@ export function mountApp(root, deps = {}) {
   }
 
   function handleStartPushToTalk() {
+    if (isPhysicalAudioOwnerActive()) {
+      state.voiceError = 'الميكروفون النشط حاليًا هو ميكروفون الروبوت (ESP32 #2)؛ تحدث للروبوت مباشرة أو غيّر مخرج الصوت إلى المتصفح من الإعدادات.';
+      render();
+      return;
+    }
     const sess = selectedSession();
     if (!sess || state.sendingSessionId === sess.id) return;
     const targetSessionId = sess.id;
@@ -6788,11 +6962,14 @@ export function mountApp(root, deps = {}) {
     avatarScene?.setSpeechLevelSource(() => localSpeech.level() ?? cloudSpeech.level() ?? voice.getSpeechLevel?.() ?? 0);
     avatarScene?.setVisible(visible);
     setHtmlIfChanged(root.querySelector('#product-device-state'), `<span class="product-status ${online?'on':''}"><i></i>${online?'الجهاز متصل':'الجهاز غير متصل'}</span>`);
-    const statuses = {inactive: state.voiceUserStopped ? 'متوقف' : 'جاهز للبدء', ready:'جاهز', listening:'أستمع إليك', user_speaking:'أستمع إليك', transcribing:'جارٍ الفهم', processing:'أفكر', thinking:'أفكر', speaking:'أتحدث إليك', confirming:'بانتظار التأكيد', muted:'مكتوم'};
+    const physicalAudioActive = isPhysicalAudioOwnerActive();
+    const statuses = physicalAudioActive
+      ? {inactive:'صوت الروبوت جاهز', ready:'صوت الروبوت جاهز', listening:'الروبوت يستمع', user_speaking:'الروبوت يستمع', transcribing:'جارٍ الفهم', processing:'الروبوت يفكر', thinking:'الروبوت يفكر', speaking:'الروبوت يتحدث', confirming:'بانتظار التأكيد', muted:'مكتوم'}
+      : {inactive: state.voiceUserStopped ? 'متوقف' : 'جاهز للبدء', ready:'جاهز', listening:'أستمع إليك', user_speaking:'أستمع إليك', transcribing:'جارٍ الفهم', processing:'أفكر', thinking:'أفكر', speaking:'أتحدث إليك', confirming:'بانتظار التأكيد', muted:'مكتوم'};
     const voiceBadgeLabel = isExamMicPaused
       ? 'الاستماع متوقف مؤقتًا أثناء القياس'
-      : (statuses[state.voiceAssistantStatus] ?? 'جاهز');
-    const voiceBadgeActive = state.voiceAssistantActive && !state.voiceAssistantMuted && !isExamMicPaused;
+      : (statuses[state.voiceAssistantStatus] ?? (physicalAudioActive ? 'صوت الروبوت جاهز' : 'جاهز'));
+    const voiceBadgeActive = (physicalAudioActive || state.voiceAssistantActive) && !state.voiceAssistantMuted && !isExamMicPaused;
     setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="product-status ${voiceBadgeActive ? 'on' : ''}${isExamMicPaused ? ' is-exam-paused' : ''}"><i></i>${voiceBadgeLabel}</span>`);
     const caption = root.querySelector('#product-spoken-caption');
     const captionToggle = root.querySelector('#product-caption-toggle');
@@ -7393,15 +7570,21 @@ export function mountApp(root, deps = {}) {
         break;
       case 'bind-station': {
         const stationId = target.dataset.stationId || 'station-01';
+        const sensorDeviceId = resolvePreferredSensorDeviceId();
         state.stationBusy = true;
         state.stationError = null;
         state.stationMessage = null;
         render();
         void api
-          .bindStation(stationId, { leaseMode: 'timed_session', audioOwnerPreference: 'auto' })
+          .bindStation(stationId, {
+            ...(sensorDeviceId ? { sensorDeviceId } : {}),
+            leaseMode: 'timed_session',
+            audioOwnerPreference: 'auto',
+          })
           .then((snap) => {
             if (destroyed) return;
             state.stations = [snap];
+            syncPhysicalAudioRouting(authEpoch);
             state.stationMessage = 'تم ربط محطة يرعاني بحسابك بنجاح.';
           })
           .catch((err) => {
@@ -7427,6 +7610,7 @@ export function mountApp(root, deps = {}) {
           .then((list) => {
             if (destroyed) return;
             state.stations = Array.isArray(list) ? list : [];
+            syncPhysicalAudioRouting(authEpoch);
             state.stationMessage = 'تم فك ربط المحطة عن حسابك.';
           })
           .catch((err) => {
@@ -7656,6 +7840,7 @@ export function mountApp(root, deps = {}) {
         .then((snap) => {
           if (destroyed) return;
           state.stations = [snap];
+          syncPhysicalAudioRouting(authEpoch);
           state.stationMessage = 'تم تحديث مخرج الصوت النشط بنجاح.';
         })
         .catch((err) => {

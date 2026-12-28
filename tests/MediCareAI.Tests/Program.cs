@@ -664,6 +664,27 @@ internal static class Program
         var unbindAdmin = stations.UnbindStation("station-01", admin, t0.AddMinutes(5));
         Assert(unbindAdmin.Success && unbindAdmin.Binding?.BoundUsername is null, "Admin unbind must succeed");
 
+        // 4b. P27-B02-R02: Real sensor ID auto-resolution (esp32-medical-demo heals stale yaraani-sensor-01 placeholder)
+        var r02Db = Path.Combine(Path.GetDirectoryName(dbPath)!, "p27-b02-r02-heal.db");
+        var r02Store = new SqliteSimulationStore(r02Db);
+        var r02Tel = new TelemetryUseCases(r02Store);
+        var r02Stations = new StationUseCases(r02Store, r02Tel);
+        var realSensor = r02Tel.RegisterDevice("esp32-medical-demo");
+        var realAudio = r02Tel.RegisterDevice("yaraani-audio-01");
+        r02Tel.RecordHeartbeat("esp32-medical-demo", realSensor.DeviceKey, new DeviceHeartbeatMetadata(
+            NodeRole: "sensor", StationId: "station-01", MlxReady: true, MaxReady: true));
+        // Simulate stale station-01 row referencing nonexistent yaraani-sensor-01
+        r02Store.UpsertStation(new PhysicalStationBinding(
+            "station-01", "yaraani-sensor-01", "yaraani-audio-01", "alice",
+            StationRule.LeaseTimedSession, StationRule.AudioOwnerAuto, t0, t0.AddHours(2), t0));
+        var healedSnap = r02Stations.ListStationsForActor(alice, id => id == "yaraani-audio-01", t0.AddMinutes(1)).Single();
+        Assert(healedSnap.SensorDeviceId == "esp32-medical-demo" &&
+               healedSnap.SensorNode?.ConnectionStatus == DeviceConnectionStatus.Online &&
+               healedSnap.ActiveAudioOwner == StationRule.AudioOwnerPhysical,
+            $"Station must auto-heal to real active sensor esp32-medical-demo, got {healedSnap.SensorDeviceId}/{healedSnap.SensorNode?.ConnectionStatus}");
+        Assert(r02Stations.FindStationForSensorDevice("esp32-medical-demo")?.StationId == "station-01",
+            "FindStationForSensorDevice must resolve station-01 for esp32-medical-demo");
+
         // 5. PcmAudioProcessor: 8 kHz -> 16 kHz upsampling & 24 kHz WAV -> 8 kHz anti-aliased PCM16 conversion
         var pcm8k = new byte[800 * 2]; // 100 ms @ 8 kHz
         for (int i = 0; i < 800; i++)

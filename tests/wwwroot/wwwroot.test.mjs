@@ -3497,3 +3497,181 @@ test('P27-B02: Dual-ESP32 station controls, separate technical diagnostics, audi
   assert.match(diagHtml, /280 mm/);
   assert.match(diagHtml, /42 ms/);
 });
+
+test('P27-B02-R02: physical_device audioOwner blocks browser mic/WSS/TTS completely, routes speech to /stations/speak, and falls back seamlessly on disconnect', async () => {
+  const { mountApp } = await import('../../src/MediCareAI.Api/wwwroot/js/app.js');
+
+  const counts = {
+    wsConnect: 0,
+    wsStartMic: 0,
+    wsDisconnect: 0,
+    wsSpeakLocal: 0,
+    localPrepare: 0,
+    localSpeak: 0,
+    localStop: 0,
+    cloudSpeak: 0,
+    voiceSpeak: 0,
+    voiceListen: 0,
+    voiceStopSpeaking: 0,
+    stationSpeakCalls: [],
+  };
+
+  let hubHandlers = null;
+  let clickHandler = null;
+  const mockRoot = {
+    innerHTML: '',
+    contains: () => true,
+    addEventListener: (type, fn) => {
+      if (type === 'click') clickHandler = fn;
+    },
+    removeEventListener: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+
+  const stationPhysical = {
+    stationId: 'station-01',
+    sensorDeviceId: 'esp32-medical-demo',
+    audioDeviceId: 'yaraani-audio-01',
+    isBound: true,
+    isBoundToCurrentUser: true,
+    boundUsername: 'admin',
+    leaseMode: 'timed_session',
+    audioOwnerPreference: 'auto',
+    activeAudioOwner: 'physical_device',
+    audioNodeSocketConnected: true,
+    audioFallbackToBrowser: false,
+    sensorNode: { deviceId: 'esp32-medical-demo', active: true, connectionStatus: 'online', nodeRole: 'sensor' },
+    audioNode: { deviceId: 'yaraani-audio-01', active: true, connectionStatus: 'online', nodeRole: 'audio' },
+  };
+
+  const mockApi = {
+    getHealth: async () => ({ status: 'ready', serverTimeUtc: new Date().toISOString() }),
+    getCapabilities: async () => ({ localSpeechConfigured: true, aiExternalConsentRequired: false, deviceOnlineWindowSeconds: 60, serverTimeUtc: new Date().toISOString() }),
+    getCurrentAuth: async () => ({ authenticated: true, username: 'admin', role: 'admin', authMethod: 'cookie' }),
+    listDevices: async () => [stationPhysical.sensorNode, stationPhysical.audioNode],
+    listStations: async () => [stationPhysical],
+    getLatestReading: async () => null,
+    getReadingHistory: async () => [],
+    listSessions: async () => [],
+    getPreferences: async () => ({ autoSaveVoiceSummaries: false, externalAiConsentDefault: true, voicePrivacyPromptCompleted: true }),
+    listConversationSummaries: async () => [],
+    getHealthProfile: async () => null,
+    listPersonalExams: async () => ({ items: [], totalCount: 0, page: 1, pageSize: 15, hasMore: false }),
+    getLatestConfirmedExam: async () => ({ status: 'empty', record: null }),
+    listReminders: async () => [],
+    getPersonalFollowUp: async () => ({ items: [] }),
+    getSpeechStatus: async () => ({ localWorkerReady: true, sttEngine: 'faster-whisper', ttsEngine: 'silma-tts', device: 'cuda' }),
+    speakOnStation: async (stationId, payload) => {
+      counts.stationSpeakCalls.push({ stationId, payload });
+      return { delivered: true, activeAudioOwner: 'physical_device', fallbackToBrowser: false, turnId: 1 };
+    },
+  };
+
+  const mockRealtime = {
+    start: async (handlers) => { hubHandlers = handlers; handlers.onStatusChange?.('connected'); },
+    stop: async () => {},
+  };
+
+  const mockVoiceSocket = {
+    connect: async () => { counts.wsConnect += 1; return { localSpeechAvailable: true }; },
+    disconnect: () => { counts.wsDisconnect += 1; },
+    isConnected: () => false,
+    isMicActive: () => false,
+    startMicCapture: async () => { counts.wsStartMic += 1; return true; },
+    setMuted: () => {},
+    setSuspended: () => {},
+    setRobotSpeaking: () => {},
+    setRobotBusy: () => {},
+    updateConfig: () => {},
+    cancel: () => {},
+    speakLocal: () => { counts.wsSpeakLocal += 1; },
+  };
+
+  const mockLocalSpeech = {
+    prepare: async () => { counts.localPrepare += 1; return true; },
+    speak: async () => { counts.localSpeak += 1; },
+    stop: () => { counts.localStop += 1; },
+    dispose: () => {},
+    level: () => 0,
+  };
+
+  const mockCloudSpeech = {
+    prepare: async () => true,
+    speak: async () => { counts.cloudSpeak += 1; },
+    stop: () => {},
+    dispose: () => {},
+    level: () => 0,
+  };
+
+  const mockVoice = {
+    getCapabilities: () => ({ sttSupported: true, ttsSupported: true }),
+    startListening: () => { counts.voiceListen += 1; },
+    stopListening: () => {},
+    cancelListening: () => {},
+    speak: () => { counts.voiceSpeak += 1; },
+    stopSpeaking: () => { counts.voiceStopSpeaking += 1; },
+    dispose: () => {},
+  };
+
+  const app = mountApp(mockRoot, {
+    productExperience: true,
+    apiClient: mockApi,
+    realtimeClient: mockRealtime,
+    voiceSocketClient: mockVoiceSocket,
+    localSpeechPlayer: mockLocalSpeech,
+    cloudSpeechPlayer: mockCloudSpeech,
+    voiceAdapter: mockVoice,
+  });
+
+  // Allow initial resyncAll + realtime wiring to settle
+  await new Promise((r) => setTimeout(r, 40));
+
+  // 1. Under activeAudioOwner === 'physical_device': ZERO browser mic, ZERO /ws/voice, ZERO browser TTS!
+  assert.equal(counts.wsConnect, 0, 'Browser /ws/voice MUST NOT connect when physical_device owns audio');
+  assert.equal(counts.wsStartMic, 0, 'Laptop microphone MUST NOT open when physical_device owns audio');
+  assert.equal(counts.localSpeak, 0, 'Browser localSpeech MUST NOT play when physical_device owns audio');
+  assert.equal(counts.cloudSpeak, 0, 'Browser cloudSpeech MUST NOT play when physical_device owns audio');
+  assert.equal(counts.voiceSpeak, 0, 'Browser Web Speech TTS MUST NOT play when physical_device owns audio');
+  assert.equal(counts.voiceListen, 0, 'Browser Web Speech STT MUST NOT listen when physical_device owns audio');
+  assert.ok(counts.wsDisconnect >= 1, 'Physical audio owner must actively disconnect any browser voice socket');
+
+  // 1b. Triggering emergency speech/guidance while physical_device owns audio routes to /stations/speak (ZERO laptop audio!)
+  assert.ok(typeof clickHandler === 'function', 'mountApp must attach click delegation');
+  const fakeEmergencyBtn = { dataset: { action: 'trigger-emergency-help' }, closest: () => fakeEmergencyBtn };
+  clickHandler({ target: fakeEmergencyBtn, preventDefault: () => {} });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(counts.stationSpeakCalls.length >= 1, 'Speech under physical_device MUST dispatch to POST /api/v1/stations/{id}/speak');
+  assert.equal(counts.stationSpeakCalls[0].stationId, 'station-01');
+  assert.equal(counts.localSpeak, 0, 'Laptop localSpeech MUST remain 0 after station speech');
+  assert.equal(counts.voiceSpeak, 0, 'Laptop Web Speech MUST remain 0 after station speech');
+  assert.equal(counts.wsSpeakLocal, 0, 'Browser WSS speakLocal MUST remain 0 after station speech');
+
+  // 2. When ESP32 #2 disconnects via StationAudioEvent -> seamless browser fallback activates!
+  assert.ok(hubHandlers?.onStationAudioEvent, 'SignalR hub must wire onStationAudioEvent');
+  hubHandlers.onStationAudioEvent({
+    stationId: 'station-01',
+    audioDeviceId: 'yaraani-audio-01',
+    state: 'disconnected',
+    audioNodeSocketConnected: false,
+    activeAudioOwner: 'web_client',
+    audioFallbackToBrowser: true,
+  });
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(counts.localPrepare >= 1, 'Browser fallback must prepare browser audio when ESP32 #2 disconnects');
+
+  // 3. When ESP32 #2 reconnects -> immediately disconnects browser audio again!
+  const disconnectBefore = counts.wsDisconnect;
+  hubHandlers.onStationAudioEvent({
+    stationId: 'station-01',
+    audioDeviceId: 'yaraani-audio-01',
+    state: 'connected',
+    audioNodeSocketConnected: true,
+    activeAudioOwner: 'physical_device',
+    audioFallbackToBrowser: false,
+  });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(counts.wsDisconnect > disconnectBefore, 'Reconnecting ESP32 #2 must immediately disconnect browser voice socket again');
+
+  app.destroy?.();
+});

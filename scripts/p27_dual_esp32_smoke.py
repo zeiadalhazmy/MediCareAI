@@ -198,8 +198,8 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
     st, _ = bob.request("POST", "/api/v1/auth/login", {"username": "bob", "password": "BobStrongPassword123!"})
     assert st == 200, f"Bob login failed: {st}"
 
-    # Register both ESP32 boards independently
-    st, sensor_reg = admin.request("POST", "/api/v1/devices", {"deviceId": "yaraani-sensor-01"}, {"X-Admin-Key": admin_key})
+    # Register real Sensor Node (esp32-medical-demo) and Audio Node (yaraani-audio-01) independently
+    st, sensor_reg = admin.request("POST", "/api/v1/devices", {"deviceId": "esp32-medical-demo"}, {"X-Admin-Key": admin_key})
     assert st == 201, f"Sensor register failed: {st}"
     st, audio_reg = admin.request("POST", "/api/v1/devices", {"deviceId": "yaraani-audio-01"}, {"X-Admin-Key": admin_key})
     assert st == 201, f"Audio register failed: {st}"
@@ -222,7 +222,7 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
     # 2. Sensor Node heartbeat with HC-SR04 + BLE scale diagnostics
     st, _ = admin.request(
         "POST",
-        "/api/v1/simulation/devices/yaraani-sensor-01/heartbeat",
+        "/api/v1/simulation/devices/esp32-medical-demo/heartbeat",
         {
             "nodeRole": "sensor",
             "stationId": "station-01",
@@ -275,21 +275,34 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
         captions = [e["text"] for e in evs if e.get("type") == "reply_caption"]
         assert any("ربط حسابك" in c for c in captions), f"Unbound query must prompt binding: {captions}"
 
-        # 4. Alice binds station-01; Bob must get 409 on bind and 403 on audioOwner
+        # 4. Alice binds station-01 WITHOUT specifying sensorDeviceId -> MUST auto-resolve esp32-medical-demo (online)!
         st, bound_snap = alice.request("POST", "/api/v1/stations/station-01/bind", {
-            "sensorDeviceId": "yaraani-sensor-01",
             "audioDeviceId": "yaraani-audio-01",
             "leaseMode": "timed_session",
             "audioOwnerPreference": "auto",
         })
         assert st == 200 and bound_snap["activeAudioOwner"] == "physical_device" and bound_snap["audioNodeSocketConnected"] is True
-        # Drain ready update sent by server
-        await recv_until(ws, {"ready"})
+        assert bound_snap["sensorDeviceId"] == "esp32-medical-demo" and bound_snap["sensorNode"]["connectionStatus"] == "online", \
+            f"Expected auto-resolved online esp32-medical-demo, got {bound_snap}"
+        # Drain ready update sent by server (instant without reboot!)
+        ev_bind_ready, _ = await recv_until(ws, {"ready"})
+        assert ev_bind_ready[-1]["bound"] is True and ev_bind_ready[-1]["activeAudioOwner"] == "physical_device"
 
         st_bob_bind, _ = bob.request("POST", "/api/v1/stations/station-01/bind", {})
         assert st_bob_bind == 409, f"Bob must get 409 on Alice's bound station, got {st_bob_bind}"
         st_bob_owner, _ = bob.request("PATCH", "/api/v1/stations/station-01/audio-owner", {"audioOwnerPreference": "web_client"})
         assert st_bob_owner == 403, f"Bob must get 403 changing Alice's audioOwner, got {st_bob_owner}"
+        st_bob_speak, _ = bob.request("POST", "/api/v1/stations/station-01/speak", {"text": "اختبار غير مصرح"})
+        assert st_bob_speak == 403, f"Bob must get 403 calling /stations/speak, got {st_bob_speak}"
+
+        # 4b. POST /api/v1/stations/station-01/speak routes guidance directly to ESP32 #2 (never browser!)
+        speak_task = asyncio.create_task(asyncio.to_thread(
+            alice.request, "POST", "/api/v1/stations/station-01/speak", {"text": "ضع إصبعك على حساس النبض", "language": "ar"}
+        ))
+        evs_sp, pcm_sp = await recv_until(ws, {"audio_end"})
+        st_sp, sp_body = await speak_task
+        assert st_sp == 200 and sp_body["delivered"] is True and sp_body["activeAudioOwner"] == "physical_device" and pcm_sp == 1920, \
+            f"Expected physical delivery via /stations/speak: status={st_sp}, body={sp_body}, pcm={pcm_sp}"
 
         # 5. Real binary 8 kHz PCM16 uplink -> server resamples to 16 kHz for STT -> Assistant -> 8 kHz PCM16 downlink
         speech_state.next_stt_text = "مرحبا يا يرعاني"
@@ -306,11 +319,11 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
         assert any(e.get("type") == "suspend_mic" and e.get("reason") == "exam_measurement" for e in evs), \
             f"Expected suspend_mic(exam_measurement), got {evs}"
 
-        # Verify Alice owns active session on Sensor Node and Bob cannot see it
-        st, alice_sessions = alice.request("GET", "/api/v1/simulation/sessions?deviceId=yaraani-sensor-01")
+        # Verify Alice owns active session on real Sensor Node (esp32-medical-demo) and Bob cannot see it
+        st, alice_sessions = alice.request("GET", "/api/v1/simulation/sessions?deviceId=esp32-medical-demo")
         assert st == 200 and len(alice_sessions) == 1 and alice_sessions[0]["status"] == "active"
         session_id = alice_sessions[0]["id"]
-        st, bob_sessions = bob.request("GET", "/api/v1/simulation/sessions?deviceId=yaraani-sensor-01")
+        st, bob_sessions = bob.request("GET", "/api/v1/simulation/sessions?deviceId=esp32-medical-demo")
         assert st == 200 and len(bob_sessions) == 0, "Bob must NOT see Alice's voice-started exam"
 
         # 7. Sensor Node posts reading with HC-SR04 positioning + surface temp
@@ -318,7 +331,7 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
             "POST",
             "/api/v1/simulation/readings",
             {
-                "deviceId": "yaraani-sensor-01",
+                "deviceId": "esp32-medical-demo",
                 "sessionId": session_id,
                 "measurementId": "b02-dist-temp-1",
                 "objectDetected": True,
@@ -354,6 +367,8 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
     assert st == 200 and stations_after[0]["audioNodeSocketConnected"] is False
     assert stations_after[0]["activeAudioOwner"] == "web_client"
     assert stations_after[0]["audioFallbackToBrowser"] is True
+    st_fb, fb_body = alice.request("POST", "/api/v1/stations/station-01/speak", {"text": "اختبار البديل", "language": "ar"})
+    assert st_fb == 200 and fb_body["delivered"] is False and fb_body["fallbackToBrowser"] is True
 
     # 11. Reconnect then revoke Audio Node -> active socket immediately closes & reconnect rejected!
     async with websockets.connect(ws_url, additional_headers=headers) as ws2:

@@ -460,5 +460,14 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
         method: 'PATCH',
         body: JSON.stringify({ audioOwnerPreference }),
       }),
+    speakOnStation: (stationId = 'station-01', payload = {}) =>
+      request(
+        `/api/v1/stations/${encodeURIComponent(stationId)}/speak`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+        timeouts.localSpeech,
+      ),
   };
 }

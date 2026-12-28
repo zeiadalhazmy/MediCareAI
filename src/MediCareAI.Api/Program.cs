@@ -365,7 +365,8 @@ operatorGroup.MapPost("/stations/{stationId}/bind", async (
     BindStationRequest? request,
     StationUseCases stations,
     TelemetryUseCases telemetry,
-    DeviceAudioSocketRegistry audioRegistry) =>
+    DeviceAudioSocketRegistry audioRegistry,
+    IRealtimeEventBus bus) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     var outcome = stations.BindStation(stationId, actor, request);
@@ -379,20 +380,41 @@ operatorGroup.MapPost("/stations/{stationId}/bind", async (
         .Any(s => string.Equals(s.Status, "active", StringComparison.OrdinalIgnoreCase));
     await audioRegistry.NotifyStationStateAsync(outcome.Binding.AudioDeviceId, bound: true, activeOwner, examActive, context.RequestAborted);
     var devices = telemetry.ListDevices().ToDictionary(d => d.DeviceId, StringComparer.Ordinal);
-    return Results.Ok(stations.ProjectSnapshot(outcome.Binding, actor, devices, audioRegistry.IsDeviceConnected, now));
+    var snapshot = stations.ProjectSnapshot(outcome.Binding, actor, devices, audioRegistry.IsDeviceConnected, now);
+    bus.PublishStationEvent(outcome.Binding.BoundUsername, new
+    {
+        stationId = snapshot.StationId,
+        audioDeviceId = snapshot.AudioDeviceId,
+        state = "bound",
+        audioNodeSocketConnected = snapshot.AudioNodeSocketConnected,
+        activeAudioOwner = snapshot.ActiveAudioOwner,
+        audioFallbackToBrowser = snapshot.AudioFallbackToBrowser,
+        timestampUtc = now
+    });
+    return Results.Ok(snapshot);
 });
 
 operatorGroup.MapPost("/stations/{stationId}/unbind", (
     HttpContext context,
     string stationId,
     StationUseCases stations,
-    DeviceAudioSocketRegistry audioRegistry) =>
+    DeviceAudioSocketRegistry audioRegistry,
+    IRealtimeEventBus bus) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     var outcome = stations.UnbindStation(stationId, actor);
     if (!outcome.Success)
         return Results.Json(new { error = outcome.Error }, statusCode: outcome.StatusCode);
     audioRegistry.DisconnectStation(stationId);
+    bus.PublishStationEvent(actor.Username, new
+    {
+        stationId,
+        state = "unbound",
+        audioNodeSocketConnected = false,
+        activeAudioOwner = StationRule.AudioOwnerWeb,
+        audioFallbackToBrowser = false,
+        timestampUtc = DateTimeOffset.UtcNow
+    });
     return Results.NoContent();
 });
 
@@ -402,7 +424,8 @@ operatorGroup.MapPatch("/stations/{stationId}/audio-owner", async (
     UpdateAudioOwnerRequest request,
     StationUseCases stations,
     TelemetryUseCases telemetry,
-    DeviceAudioSocketRegistry audioRegistry) =>
+    DeviceAudioSocketRegistry audioRegistry,
+    IRealtimeEventBus bus) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     var outcome = stations.SetAudioOwnerPreference(stationId, actor, request.AudioOwnerPreference);
@@ -416,7 +439,54 @@ operatorGroup.MapPatch("/stations/{stationId}/audio-owner", async (
         .Any(s => string.Equals(s.Status, "active", StringComparison.OrdinalIgnoreCase));
     await audioRegistry.NotifyStationStateAsync(outcome.Binding.AudioDeviceId, bound: true, activeOwner, examActive, context.RequestAborted);
     var devices = telemetry.ListDevices().ToDictionary(d => d.DeviceId, StringComparer.Ordinal);
-    return Results.Ok(stations.ProjectSnapshot(outcome.Binding, actor, devices, audioRegistry.IsDeviceConnected, now));
+    var snapshot = stations.ProjectSnapshot(outcome.Binding, actor, devices, audioRegistry.IsDeviceConnected, now);
+    bus.PublishStationEvent(outcome.Binding.BoundUsername, new
+    {
+        stationId = snapshot.StationId,
+        audioDeviceId = snapshot.AudioDeviceId,
+        state = "audio_owner_changed",
+        audioNodeSocketConnected = snapshot.AudioNodeSocketConnected,
+        activeAudioOwner = snapshot.ActiveAudioOwner,
+        audioFallbackToBrowser = snapshot.AudioFallbackToBrowser,
+        timestampUtc = now
+    });
+    return Results.Ok(snapshot);
+});
+
+operatorGroup.MapPost("/stations/{stationId}/speak", async (
+    HttpContext context,
+    string stationId,
+    StationSpeakRequest request,
+    ISimulationStore simStore,
+    DeviceAudioSocketRegistry audioRegistry) =>
+{
+    if (!StationRule.IsValidStationId(stationId))
+        return Results.BadRequest(new { error = "Invalid stationId." });
+    var text = request.Text?.Trim();
+    if (string.IsNullOrWhiteSpace(text) || text.Length > SpeechTextFormatter.MaxSpokenCharacters)
+        return Results.BadRequest(new { error = "Provide valid text within speech length limits." });
+
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var now = DateTimeOffset.UtcNow;
+    var binding = simStore.GetStation(stationId);
+    if (!StationRule.IsLeaseActive(binding, now))
+        return Results.Json(new { error = "Station is not bound to an active user session." }, statusCode: StatusCodes.Status409Conflict);
+    if (!string.Equals(binding!.BoundUsername, OwnershipRule.NormalizeUsername(actor.Username), StringComparison.OrdinalIgnoreCase) &&
+        actor.Role != AppRole.Admin)
+    {
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+
+    var connected = audioRegistry.IsDeviceConnected(binding.AudioDeviceId);
+    var activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, connected, now);
+    if (!string.Equals(activeOwner, StationRule.AudioOwnerPhysical, StringComparison.OrdinalIgnoreCase))
+    {
+        return Results.Ok(new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: connected ? "audio_owner_web_client" : "audio_node_disconnected"));
+    }
+
+    var lang = string.Equals(request.Language, "en", StringComparison.OrdinalIgnoreCase) ? "en" : "ar";
+    var spoken = await audioRegistry.SpeakToAudioDeviceAsync(binding.AudioDeviceId, text, lang, context.RequestAborted);
+    return Results.Ok(spoken);
 });
 
 api.MapGet("/simulation/devices/{deviceId}/session", (HttpContext context, string deviceId, TelemetryUseCases telemetry) =>

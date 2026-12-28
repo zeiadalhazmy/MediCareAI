@@ -18,7 +18,8 @@ public sealed class DeviceAudioSocketRegistry
         string DeviceId,
         string StationId,
         CancellationTokenSource Cts,
-        Func<object, CancellationToken, Task> SendJsonAsync);
+        Func<object, CancellationToken, Task> SendJsonAsync,
+        Func<string, string, CancellationToken, Task<StationSpeakResult>> SpeakAsync);
 
     private readonly object _gate = new();
     private readonly Dictionary<string, ActiveAudioLink> _byDevice = new(StringComparer.Ordinal);
@@ -32,18 +33,47 @@ public sealed class DeviceAudioSocketRegistry
         lock (_gate) return _byDevice.ContainsKey(deviceId);
     }
 
-    public void Register(string deviceId, string stationId, CancellationTokenSource cts, Func<object, CancellationToken, Task> sendJsonAsync)
+    public void Register(
+        string deviceId,
+        string stationId,
+        CancellationTokenSource cts,
+        Func<object, CancellationToken, Task> sendJsonAsync,
+        Func<string, string, CancellationToken, Task<StationSpeakResult>> speakAsync)
     {
         CancellationTokenSource? replaced = null;
         lock (_gate)
         {
             if (_byDevice.TryGetValue(deviceId, out var old))
                 replaced = old.Cts;
-            _byDevice[deviceId] = new ActiveAudioLink(deviceId, stationId, cts, sendJsonAsync);
+            _byDevice[deviceId] = new ActiveAudioLink(deviceId, stationId, cts, sendJsonAsync, speakAsync);
         }
         if (replaced is not null)
         {
             try { replaced.Cancel(); } catch { }
+        }
+    }
+
+    public async Task<StationSpeakResult> SpeakToAudioDeviceAsync(
+        string audioDeviceId,
+        string text,
+        string language,
+        CancellationToken ct = default)
+    {
+        ActiveAudioLink? link;
+        lock (_gate) _byDevice.TryGetValue(audioDeviceId, out link);
+        if (link is null)
+            return new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: "audio_node_disconnected");
+        try
+        {
+            return await link.SpeakAsync(text, language, ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: "audio_node_disconnected");
+        }
+        catch
+        {
+            return new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: "audio_node_send_failed");
         }
     }
 
@@ -223,7 +253,13 @@ public static class DeviceAudioWebSocketEndpoint
                 finally { sendLock.Release(); }
             }
 
-            registry.Register(deviceId!, stationId, socketCts, SendJsonAsync);
+            Func<string, string, CancellationToken, Task<StationSpeakResult>>? speakHandler = null;
+            Task<StationSpeakResult> DispatchSpeakAsync(string text, string lang, CancellationToken reqCt) =>
+                speakHandler is null
+                    ? Task.FromResult(new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: "audio_node_initializing"))
+                    : speakHandler(text, lang, reqCt);
+
+            registry.Register(deviceId!, stationId, socketCts, SendJsonAsync, DispatchSpeakAsync);
             PublishOwnerStationStatus(stations, realtime, deviceId!, stationId, "connected", audioConnected: true);
 
             await RunLoopAsync(
@@ -232,6 +268,7 @@ public static class DeviceAudioWebSocketEndpoint
                 stationId,
                 SendJsonAsync,
                 SendBinaryAsync,
+                handler => speakHandler = handler,
                 store,
                 stations,
                 telemetry,
@@ -289,6 +326,7 @@ public static class DeviceAudioWebSocketEndpoint
         string stationId,
         Func<object, CancellationToken, Task> sendJsonAsync,
         Func<ReadOnlyMemory<byte>, CancellationToken, Task> sendBinaryAsync,
+        Action<Func<string, string, CancellationToken, Task<StationSpeakResult>>> registerSpeakHandler,
         ISimulationStore store,
         StationUseCases stations,
         TelemetryUseCases telemetry,
@@ -304,6 +342,7 @@ public static class DeviceAudioWebSocketEndpoint
         int playbackRateHz = 8000;
         string safetyMode = "bench_limited";
         long turnSeq = 0;
+        var speakSerializeLock = new SemaphoreSlim(1, 1);
         var ephemeralHistory = new List<VoiceConversationTurn>();
         using var pcmBuffer = new MemoryStream(capacity: 32768);
         bool capturingUtterance = false;
@@ -313,7 +352,7 @@ public static class DeviceAudioWebSocketEndpoint
         bool IsExamActiveForStation()
         {
             var binding = stations.FindStationForAudioDevice(deviceId, stationId);
-            var sensorId = binding?.SensorDeviceId ?? StationRule.DefaultSensorDeviceId;
+            var sensorId = stations.ResolveEffectiveSensorDeviceIdForStation(binding);
             return telemetry.ListSessions(sensorId).Any(s => string.Equals(s.Status, "active", StringComparison.OrdinalIgnoreCase));
         }
 
@@ -340,70 +379,95 @@ public static class DeviceAudioWebSocketEndpoint
 
         await SendReadyAsync();
 
-        async Task SpeakReplyAsync(string spokenText, string lang, string? boundUser, long turnId, string? transcriptForUi = null, string? startedScope = null)
+        async Task<StationSpeakResult> SpeakReplyAsync(string spokenText, string lang, string? boundUser, long turnId, string? transcriptForUi = null, string? startedScope = null, CancellationToken? overrideCt = null)
         {
+            var token = overrideCt ?? ct;
             var formatted = SpeechTextFormatter.FormatForSpeech(spokenText, lang);
-            if (string.IsNullOrWhiteSpace(formatted)) return;
+            if (string.IsNullOrWhiteSpace(formatted))
+                return new StationSpeakResult(false, StationRule.AudioOwnerPhysical, false, turnId, Reason: "empty_text");
 
-            PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "speaking", true, transcriptForUi, formatted, startedScope);
-            await sendJsonAsync(new
+            await speakSerializeLock.WaitAsync(token);
+            try
             {
-                type = "reply_caption",
-                turnId,
-                text = formatted,
-                language = lang
-            }, ct);
-
-            // Check audioOwner: if user explicitly routed audio to web_client, do not play duplicate audio on ESP32 #2.
-            var now = DateTimeOffset.UtcNow;
-            var binding = stations.FindStationForAudioDevice(deviceId, stationId);
-            var activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, audioNodeSocketConnected: true, now);
-            var isEmergency = string.IsNullOrEmpty(boundUser) && formatted.Contains("الطوارئ", StringComparison.Ordinal);
-            if (!isEmergency && boundUser is not null && string.Equals(activeOwner, StationRule.AudioOwnerWeb, StringComparison.OrdinalIgnoreCase))
-            {
+                PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "speaking", true, transcriptForUi, formatted, startedScope);
                 await sendJsonAsync(new
                 {
-                    type = "audio_skipped",
+                    type = "reply_caption",
                     turnId,
-                    reason = "audio_owner_web_client"
-                }, ct);
-                return;
+                    text = formatted,
+                    language = lang
+                }, token);
+
+                // Check audioOwner: if user explicitly routed audio to web_client, do not play duplicate audio on ESP32 #2.
+                var now = DateTimeOffset.UtcNow;
+                var binding = stations.FindStationForAudioDevice(deviceId, stationId);
+                var activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, audioNodeSocketConnected: true, now);
+                var isEmergency = string.IsNullOrEmpty(boundUser) && formatted.Contains("الطوارئ", StringComparison.Ordinal);
+                if (!isEmergency && boundUser is not null && string.Equals(activeOwner, StationRule.AudioOwnerWeb, StringComparison.OrdinalIgnoreCase))
+                {
+                    await sendJsonAsync(new
+                    {
+                        type = "audio_skipped",
+                        turnId,
+                        reason = "audio_owner_web_client"
+                    }, token);
+                    return new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, turnId, Reason: "audio_owner_web_client");
+                }
+
+                if (!speechWorker.IsConfigured)
+                {
+                    await sendJsonAsync(new { type = "audio_unavailable", turnId, reason = "speech_worker_not_configured" }, token);
+                    return new StationSpeakResult(false, activeOwner, true, turnId, Reason: "speech_worker_not_configured");
+                }
+
+                var tts = await speechWorker.SynthesizeAsync(formatted, lang, token);
+                if (tts.StatusCode != 200 || tts.WavBytes is null ||
+                    !PcmAudioProcessor.TryConvertWavToPcm16Mono(tts.WavBytes, playbackRateHz, out var pcmBytes, out var srcRate))
+                {
+                    logger.LogWarning("Device audio TTS failed for {DeviceId} (status={Status}, diag={Diag}).", deviceId, tts.StatusCode, tts.DiagnosticCode);
+                    await sendJsonAsync(new { type = "audio_unavailable", turnId, reason = tts.DiagnosticCode ?? "tts_failed" }, token);
+                    return new StationSpeakResult(false, activeOwner, true, turnId, Reason: tts.DiagnosticCode ?? "tts_failed");
+                }
+
+                logger.LogInformation(
+                    "Device audio TTS streaming to {DeviceId}: turn={TurnId} wavRate={SrcRate}Hz -> pcmRate={DstRate}Hz pcmBytes={Bytes} safety={Safety}",
+                    deviceId, turnId, srcRate, playbackRateHz, pcmBytes.Length, safetyMode);
+
+                await sendJsonAsync(new
+                {
+                    type = "audio_start",
+                    turnId,
+                    sampleRateHz = playbackRateHz,
+                    format = "pcm16_le_mono",
+                    byteLength = pcmBytes.Length,
+                    provider = tts.Provider ?? "local-worker"
+                }, token);
+
+                for (int offset = 0; offset < pcmBytes.Length; offset += DownlinkPcmChunkBytes)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var len = Math.Min(DownlinkPcmChunkBytes, pcmBytes.Length - offset);
+                    await sendBinaryAsync(pcmBytes.AsMemory(offset, len), token);
+                }
+
+                await sendJsonAsync(new { type = "audio_end", turnId }, token);
+                return new StationSpeakResult(true, StationRule.AudioOwnerPhysical, false, turnId, tts.Provider ?? "local-worker");
             }
-
-            if (!speechWorker.IsConfigured)
+            finally
             {
-                await sendJsonAsync(new { type = "audio_unavailable", turnId, reason = "speech_worker_not_configured" }, ct);
-                return;
+                speakSerializeLock.Release();
             }
-
-            var tts = await speechWorker.SynthesizeAsync(formatted, lang, ct);
-            if (tts.StatusCode != 200 || tts.WavBytes is null ||
-                !PcmAudioProcessor.TryConvertWavToPcm16Mono(tts.WavBytes, playbackRateHz, out var pcmBytes, out _))
-            {
-                logger.LogWarning("Device audio TTS failed for {DeviceId} (status={Status}, diag={Diag}).", deviceId, tts.StatusCode, tts.DiagnosticCode);
-                await sendJsonAsync(new { type = "audio_unavailable", turnId, reason = tts.DiagnosticCode ?? "tts_failed" }, ct);
-                return;
-            }
-
-            await sendJsonAsync(new
-            {
-                type = "audio_start",
-                turnId,
-                sampleRateHz = playbackRateHz,
-                format = "pcm16_le_mono",
-                byteLength = pcmBytes.Length,
-                provider = tts.Provider ?? "local-worker"
-            }, ct);
-
-            for (int offset = 0; offset < pcmBytes.Length; offset += DownlinkPcmChunkBytes)
-            {
-                ct.ThrowIfCancellationRequested();
-                var len = Math.Min(DownlinkPcmChunkBytes, pcmBytes.Length - offset);
-                await sendBinaryAsync(pcmBytes.AsMemory(offset, len), ct);
-            }
-
-            await sendJsonAsync(new { type = "audio_end", turnId }, ct);
         }
+
+        registerSpeakHandler((text, lang, reqCt) =>
+        {
+            var tid = Interlocked.Increment(ref turnSeq);
+            var now = DateTimeOffset.UtcNow;
+            var binding = stations.FindStationForAudioDevice(deviceId, stationId);
+            var boundUser = StationRule.IsLeaseActive(binding, now) ? binding!.BoundUsername : null;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, reqCt);
+            return SpeakReplyAsync(text, string.IsNullOrWhiteSpace(lang) ? "ar" : lang, boundUser, tid, null, null, linked.Token);
+        });
 
         async Task HandleTranscriptAsync(string transcript)
         {
@@ -435,7 +499,7 @@ public static class DeviceAudioWebSocketEndpoint
             }
 
             var ownerUsername = binding!.BoundUsername!;
-            var sensorId = binding.SensorDeviceId;
+            var sensorId = stations.ResolveEffectiveSensorDeviceIdForStation(binding);
             PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "thinking", true, cleaned);
 
             // 3. Deterministic Voice Commands for Bound Owner (Exam Start / Latest Exam Result / Identity)
@@ -583,6 +647,9 @@ public static class DeviceAudioWebSocketEndpoint
                     var rawPcm = pcmBuffer.ToArray();
                     pcmBuffer.SetLength(0);
                     var pcm16k = PcmAudioProcessor.ResamplePcm16Mono(rawPcm, uplinkRateHz, PcmAudioProcessor.WhisperSampleRateHz);
+                    logger.LogInformation(
+                        "Device audio utterance captured from {DeviceId}: rawBytes={RawBytes} ({Rate}Hz) -> pcm16kBytes={Pcm16k}",
+                        deviceId, rawPcm.Length, uplinkRateHz, pcm16k.Length);
                     if (!speechWorker.IsConfigured)
                     {
                         await sendJsonAsync(new { type = "error", code = "speech_worker_not_configured" }, ct);

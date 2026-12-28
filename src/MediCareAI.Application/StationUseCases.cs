@@ -11,6 +11,19 @@ public sealed record BindStationRequest(
 
 public sealed record UpdateAudioOwnerRequest(string? AudioOwnerPreference);
 
+public sealed record StationSpeakRequest(
+    string? Text,
+    string? Language = "ar",
+    string? Priority = "normal");
+
+public sealed record StationSpeakResult(
+    bool Delivered,
+    string ActiveAudioOwner,
+    bool FallbackToBrowser,
+    long? TurnId = null,
+    string? Provider = null,
+    string? Reason = null);
+
 public sealed record StationMutationOutcome(
     bool Success,
     int StatusCode,
@@ -24,6 +37,57 @@ public sealed record StationMutationOutcome(
 public sealed class StationUseCases(ISimulationStore store, TelemetryUseCases telemetry)
 {
     public const int DefaultTimedLeaseMinutes = 120;
+
+    public string ResolveEffectiveSensorDeviceId(
+        string? requestedSensorId,
+        string? existingSensorId,
+        string stationId,
+        string audioDeviceId,
+        IReadOnlyDictionary<string, DeviceInfo> devices)
+    {
+        if (!string.IsNullOrWhiteSpace(requestedSensorId) &&
+            devices.TryGetValue(requestedSensorId.Trim(), out var reqDev) &&
+            reqDev.Active &&
+            !string.Equals(reqDev.DeviceId, audioDeviceId, StringComparison.Ordinal))
+        {
+            return reqDev.DeviceId;
+        }
+
+        if (!string.IsNullOrWhiteSpace(existingSensorId) &&
+            devices.TryGetValue(existingSensorId.Trim(), out var exDev) &&
+            exDev.Active &&
+            !string.Equals(exDev.DeviceId, audioDeviceId, StringComparison.Ordinal))
+        {
+            return exDev.DeviceId;
+        }
+
+        var candidates = devices.Values
+            .Where(d => d.Active &&
+                        !string.Equals(d.DeviceId, audioDeviceId, StringComparison.Ordinal) &&
+                        !string.Equals(d.NodeRole, "audio", StringComparison.OrdinalIgnoreCase))
+            .OrderByDescending(d => string.Equals(d.NodeRole, "sensor", StringComparison.OrdinalIgnoreCase) &&
+                                    string.Equals(d.StationId, stationId, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(d => string.Equals(d.NodeRole, "sensor", StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(d => string.Equals(d.ConnectionStatus, DeviceConnectionStatus.Online, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(d => d.LastSeenUtc ?? DateTimeOffset.MinValue)
+            .ThenBy(d => d.DeviceId, StringComparer.Ordinal)
+            .ToArray();
+
+        if (candidates.Length > 0)
+            return candidates[0].DeviceId;
+
+        if (!string.IsNullOrWhiteSpace(requestedSensorId)) return requestedSensorId.Trim();
+        if (!string.IsNullOrWhiteSpace(existingSensorId)) return existingSensorId.Trim();
+        return StationRule.DefaultSensorDeviceId;
+    }
+
+    public string ResolveEffectiveSensorDeviceIdForStation(PhysicalStationBinding? binding)
+    {
+        var devices = telemetry.ListDevices().ToDictionary(d => d.DeviceId, StringComparer.Ordinal);
+        var stationId = binding?.StationId ?? StationRule.DefaultStationId;
+        var audioId = binding?.AudioDeviceId ?? StationRule.DefaultAudioDeviceId;
+        return ResolveEffectiveSensorDeviceId(null, binding?.SensorDeviceId, stationId, audioId, devices);
+    }
 
     public IReadOnlyList<StationStatusSnapshot> ListStationsForActor(
         AuthenticatedActor actor,
@@ -39,7 +103,7 @@ public sealed class StationUseCases(ISimulationStore store, TelemetryUseCases te
             [
                 new PhysicalStationBinding(
                     StationRule.DefaultStationId,
-                    StationRule.DefaultSensorDeviceId,
+                    ResolveEffectiveSensorDeviceId(null, null, StationRule.DefaultStationId, StationRule.DefaultAudioDeviceId, devices),
                     StationRule.DefaultAudioDeviceId,
                     null,
                     StationRule.LeaseTimedSession,
@@ -49,7 +113,26 @@ public sealed class StationUseCases(ISimulationStore store, TelemetryUseCases te
                     now)
             ];
 
-        return list.Select(b => ProjectSnapshot(b, actor, devices, isAudioNodeConnected, now)).ToArray();
+        var healed = new List<PhysicalStationBinding>(list.Count);
+        foreach (var b in list)
+        {
+            var resolvedSensor = ResolveEffectiveSensorDeviceId(null, b.SensorDeviceId, b.StationId, b.AudioDeviceId, devices);
+            if (!string.Equals(resolvedSensor, b.SensorDeviceId, StringComparison.Ordinal) &&
+                devices.ContainsKey(resolvedSensor))
+            {
+                // Auto-heal stale placeholder sensor ID (e.g. yaraani-sensor-01 -> esp32-medical-demo)
+                // while preserving existing binding ownership, lease, audioOwner, and all historical records.
+                var updated = b with { SensorDeviceId = resolvedSensor, UpdatedAtUtc = now };
+                if (stored.Count > 0) store.UpsertStation(updated);
+                healed.Add(updated);
+            }
+            else
+            {
+                healed.Add(b);
+            }
+        }
+
+        return healed.Select(b => ProjectSnapshot(b, actor, devices, isAudioNodeConnected, now)).ToArray();
     }
 
     public StationMutationOutcome BindStation(
@@ -76,12 +159,11 @@ public sealed class StationUseCases(ISimulationStore store, TelemetryUseCases te
                 "المحطة مرتبطة حاليًا بمستخدم آخر. يجب فك الربط أولًا لحماية الخصوصية.");
         }
 
-        var sensorId = string.IsNullOrWhiteSpace(request?.SensorDeviceId)
-            ? (existing?.SensorDeviceId ?? StationRule.DefaultSensorDeviceId)
-            : request.SensorDeviceId.Trim();
+        var devices = telemetry.ListDevices().ToDictionary(d => d.DeviceId, StringComparer.Ordinal);
         var audioId = string.IsNullOrWhiteSpace(request?.AudioDeviceId)
             ? (existing?.AudioDeviceId ?? StationRule.DefaultAudioDeviceId)
             : request.AudioDeviceId.Trim();
+        var sensorId = ResolveEffectiveSensorDeviceId(request?.SensorDeviceId, existing?.SensorDeviceId, stationId, audioId, devices);
 
         if (!DeviceIdRule.IsValid(sensorId) || !DeviceIdRule.IsValid(audioId))
             return new StationMutationOutcome(false, 400, "Invalid sensorDeviceId or audioDeviceId.");
@@ -181,9 +263,17 @@ public sealed class StationUseCases(ISimulationStore store, TelemetryUseCases te
             .FirstOrDefault(s => string.Equals(s.AudioDeviceId, audioDeviceId, StringComparison.Ordinal));
     }
 
-    public PhysicalStationBinding? FindStationForSensorDevice(string sensorDeviceId) =>
-        store.ListStations()
-            .FirstOrDefault(s => string.Equals(s.SensorDeviceId, sensorDeviceId, StringComparison.Ordinal));
+    public PhysicalStationBinding? FindStationForSensorDevice(string sensorDeviceId)
+    {
+        var all = store.ListStations();
+        var exact = all.FirstOrDefault(s => string.Equals(s.SensorDeviceId, sensorDeviceId, StringComparison.Ordinal));
+        if (exact is not null) return exact;
+        var devices = telemetry.ListDevices().ToDictionary(d => d.DeviceId, StringComparer.Ordinal);
+        return all.FirstOrDefault(s =>
+            string.Equals(ResolveEffectiveSensorDeviceId(null, s.SensorDeviceId, s.StationId, s.AudioDeviceId, devices),
+                          sensorDeviceId,
+                          StringComparison.Ordinal));
+    }
 
     public string? ResolveActiveBoundUsername(string audioDeviceId, string? stationHint, DateTimeOffset? nowUtc = null)
     {
