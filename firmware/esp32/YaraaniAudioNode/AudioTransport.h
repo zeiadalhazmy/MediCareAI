@@ -27,8 +27,12 @@ namespace AudioLan {
 static_assert(TlsVerify::BadCertCnMismatch == MBEDTLS_X509_BADCERT_CN_MISMATCH,
               "BadCertCnMismatch constant must match mbedTLS");
 
-// 40 ms audio frame @ 8000 Hz = 320 int16 samples = 640 bytes; @ 16000 Hz = 640 samples = 1280 bytes.
-constexpr size_t MaxFrameSamples = 640;
+// 40 ms audio frame @ 8000 Hz = 320 int16 samples (640 B); @ 16000 Hz = 640 samples (1280 B).
+#ifndef YARAANI_AUDIO_SAMPLE_RATE
+#define YARAANI_AUDIO_SAMPLE_RATE 8000
+#endif
+constexpr size_t MaxFrameSamples = (YARAANI_AUDIO_SAMPLE_RATE > 8000) ? 640 : 320;
+constexpr size_t UplinkQueueDepth = (YARAANI_AUDIO_SAMPLE_RATE > 8000) ? 16 : 24;
 
 enum class MicEventKind : uint8_t {
   SpeechStart = 1,
@@ -45,54 +49,77 @@ struct UplinkMessage {
   int16_t samples[MaxFrameSamples];
 };
 
-constexpr uint32_t HeartbeatMs = 5000;
+constexpr uint32_t HeartbeatMs = 10000; // Server online window is 30 s; deferred during active audio!
 constexpr uint32_t NtpRetryMs = 60000;
 constexpr uint32_t WsPingIntervalMs = 15000;
 constexpr time_t MinValidEpochUtc = 1700000000;
 
 static QueueHandle_t uplinkQueue = nullptr;
-static portMUX_TYPE playbackMux = portMUX_INITIALIZER_UNLOCKED;
-// 16 KB static DAC playback ring buffer (~2.04 seconds @ 8 kHz, ~1.02 seconds @ 16 kHz), zero heap churn!
-static AudioDsp::ByteRingBuffer<16384> dacRing;
+// 32 KB wait-free SPSC signed 8-bit normalized PCM ring buffer (~4.09 s @ 8 kHz, ~2.04 s @ 16 kHz).
+// Producer: Core 0 WebSocket receiver. Consumer: Core 1 32 kHz hardware timer DAC ISR. Zero heap churn!
+static AudioDsp::SpscInt8RingBuffer<32768> pcmRing;
 static std::atomic<bool> wsConnected{false};
 static std::atomic<bool> serverMicSuspended{false};
+static std::atomic<bool> micSpeechActive{false};
 static std::atomic<bool> playbackActiveFlag{false};
 static std::atomic<bool> playbackStreamEnded{true};
+static std::atomic<bool> playbackAbortRequested{false};
 static std::atomic<uint32_t> activeTurnId{0};
 static std::atomic<uint32_t> configuredSampleRate{8000};
 static std::atomic<bool> conditioningVerifiedFlag{false};
+static std::atomic<uint32_t> uplinkPcmSentCount{0};
+static std::atomic<uint32_t> uplinkDroppedCount{0};
 
-inline bool isWsConnected() { return wsConnected.load(); }
-inline bool isServerMicSuspended() { return serverMicSuspended.load(); }
-inline bool isPlaybackActive() { return playbackActiveFlag.load(); }
-inline bool isPlaybackStreamEnded() { return playbackStreamEnded.load(); }
-inline uint32_t currentTurnId() { return activeTurnId.load(); }
+inline bool isWsConnected() { return wsConnected.load(std::memory_order_relaxed); }
+inline bool isServerMicSuspended() { return serverMicSuspended.load(std::memory_order_relaxed); }
+inline bool isPlaybackActive() { return playbackActiveFlag.load(std::memory_order_acquire); }
+inline bool isPlaybackStreamEnded() { return playbackStreamEnded.load(std::memory_order_acquire); }
+inline bool isPlaybackAbortRequested() { return playbackAbortRequested.load(std::memory_order_acquire); }
+inline uint32_t currentTurnId() { return activeTurnId.load(std::memory_order_acquire); }
+inline uint32_t uplinkPcmFramesSent() { return uplinkPcmSentCount.load(std::memory_order_relaxed); }
+inline uint32_t uplinkFramesDropped() { return uplinkDroppedCount.load(std::memory_order_relaxed); }
+inline void setMicSpeechActive(bool active) { micSpeechActive.store(active, std::memory_order_relaxed); }
 
-inline bool popPlaybackSample(uint8_t& outDac) {
-  portENTER_CRITICAL(&playbackMux);
-  const bool ok = dacRing.pop(outDac);
-  portEXIT_CRITICAL(&playbackMux);
-  return ok;
+// Wait-free SPSC pop inlined directly into the 32 kHz hardware timer DAC ISR.
+inline __attribute__((always_inline)) bool popPlaybackPcmSample(int8_t& outSample) {
+  return pcmRing.pop(outSample);
 }
 
-inline size_t playbackBufferedBytes() {
-  portENTER_CRITICAL(&playbackMux);
-  const size_t n = dacRing.size();
-  portEXIT_CRITICAL(&playbackMux);
-  return n;
+inline size_t playbackBufferedSamples() {
+  return pcmRing.size();
+}
+
+// Called ONLY when DAC timer ISR is stopped (or before playback starts).
+inline void clearPlaybackRingStopped() {
+  pcmRing.clear();
 }
 
 inline void clearPlaybackBuffer() {
-  portENTER_CRITICAL(&playbackMux);
-  dacRing.clear();
-  portEXIT_CRITICAL(&playbackMux);
-  playbackActiveFlag.store(false);
-  playbackStreamEnded.store(true);
+  playbackAbortRequested.store(true, std::memory_order_release);
+  playbackActiveFlag.store(false, std::memory_order_release);
+  playbackStreamEnded.store(true, std::memory_order_release);
 }
 
-inline bool enqueueUplink(const UplinkMessage& msg) {
-  if (!uplinkQueue || !wsConnected.load()) return false;
-  return xQueueSend(uplinkQueue, &msg, 0) == pdTRUE;
+inline void finishPlaybackTurn(uint32_t finishedTurnId) {
+  // Only clear active flag if no newer audio_start has already replaced this turn!
+  if (activeTurnId.load(std::memory_order_acquire) == finishedTurnId) {
+    pcmRing.clear();
+    playbackAbortRequested.store(false, std::memory_order_release);
+    playbackActiveFlag.store(false, std::memory_order_release);
+    playbackStreamEnded.store(true, std::memory_order_release);
+  }
+}
+
+inline bool enqueueUplink(const UplinkMessage& msg, uint32_t waitMs = 0) {
+  if (!uplinkQueue || !wsConnected.load(std::memory_order_relaxed)) {
+    if (msg.kind == MicEventKind::PcmFrame) uplinkDroppedCount.fetch_add(1, std::memory_order_relaxed);
+    return false;
+  }
+  const bool ok = xQueueSend(uplinkQueue, &msg, pdMS_TO_TICKS(waitMs)) == pdTRUE;
+  if (!ok) {
+    uplinkDroppedCount.fetch_add(1, std::memory_order_relaxed);
+  }
+  return ok;
 }
 
 inline bool due(uint32_t now, uint32_t before, uint32_t ms) {
@@ -160,7 +187,7 @@ inline bool sendHeartbeat() {
   JsonDocument body;
   body["nodeRole"] = "audio";
   body["stationId"] = STATION_ID;
-  body["firmwareVersion"] = "0.14.2-p27b02-audio";
+  body["firmwareVersion"] = "0.14.3-p27b02-r03-audio";
   body["micReady"] = true;
   body["speakerReady"] = true;
   body["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
@@ -269,7 +296,7 @@ inline bool connectDeviceAudioWs(AudioTlsClient& wsClient) {
   hello["playbackSampleRateHz"] = configuredSampleRate.load();
   hello["halfDuplex"] = true;
   hello["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
-  hello["firmwareVersion"] = "0.14.2-p27b02-audio";
+  hello["firmwareVersion"] = "0.14.3-p27b02-r03-audio";
   String helloJson;
   serializeJson(hello, helloJson);
   if (!wsSendText(wsClient, helloJson)) {
@@ -313,12 +340,21 @@ inline void handleServerText(const uint8_t* data, size_t len) {
     Serial.println("Audio WSS: mic resumed");
   } else if (strcmp(type, "audio_start") == 0) {
     const uint32_t tid = doc["turnId"] | 0u;
-    activeTurnId.store(tid);
-    clearPlaybackBuffer();
-    playbackStreamEnded.store(false);
-    playbackActiveFlag.store(true);
+    // Wait briefly if previous playback ISR is still finishing ramp-down before resetting ring.
+    if (playbackActiveFlag.load(std::memory_order_acquire)) {
+      playbackAbortRequested.store(true, std::memory_order_release);
+      const uint32_t waitStop = millis();
+      while (playbackActiveFlag.load(std::memory_order_acquire) && !due(millis(), waitStop, 300)) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+      }
+    }
+    pcmRing.clear();
+    activeTurnId.store(tid, std::memory_order_release);
+    playbackAbortRequested.store(false, std::memory_order_release);
+    playbackStreamEnded.store(false, std::memory_order_release);
+    playbackActiveFlag.store(true, std::memory_order_release);
   } else if (strcmp(type, "audio_end") == 0) {
-    playbackStreamEnded.store(true);
+    playbackStreamEnded.store(true, std::memory_order_release);
   } else if (strcmp(type, "audio_stop") == 0) {
     clearPlaybackBuffer();
   } else if (strcmp(type, "ready") == 0) {
@@ -336,9 +372,8 @@ inline void worker(void*) {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 
   AudioTlsClient wsClient;
-  AudioDsp::SafeDacMapper dacMapper(conditioningVerifiedFlag.load());
   static uint8_t rxBuf[4096];
-  static uint8_t dacChunk[2048];
+  static int8_t pcmChunk[2048];
 
   bool timeStarted = false;
   uint32_t ntpRequestedAt = 0;
@@ -371,7 +406,12 @@ inline void worker(void*) {
       continue;
     }
 
-    if (!heartbeatAttempted || due(now, heartbeatAt, HeartbeatMs)) {
+    // Defer blocking TLS heartbeat whenever speaker playback or speech uplink is active so
+    // Core 0 NEVER stalls WebSocket audio streaming (server online timeout is 30 s).
+    const bool audioBusy = playbackActiveFlag.load(std::memory_order_acquire) ||
+                           micSpeechActive.load(std::memory_order_relaxed) ||
+                           (uplinkQueue && uxQueueMessagesWaiting(uplinkQueue) > 0);
+    if (!audioBusy && (!heartbeatAttempted || due(now, heartbeatAt, HeartbeatMs))) {
       heartbeatAttempted = true;
       heartbeatAt = now;
       sendHeartbeat();
@@ -428,25 +468,30 @@ inline void worker(void*) {
       if (parsed.opcode == AudioDsp::WsCodec::OpText) {
         handleServerText(rxBuf, parsed.payloadLen);
       } else if (parsed.opcode == AudioDsp::WsCodec::OpBinary) {
-        // Server streams little-endian signed PCM16 mono at configuredSampleRate.
-        // Map immediately through SafeDacMapper (strictly clamped to MAX_DAC=16 in bench mode!)
-        // and write into static DAC ring buffer without heap allocation.
+        // Server streams little-endian signed normalized PCM16 mono at configuredSampleRate.
+        // Store 8-bit signed PCM (256 levels) into the wait-free 32 KB SPSC ring buffer; Core 1's
+        // 32 kHz hardware timer ISR performs 4x linear interpolation + Q12 noise shaping strictly
+        // clamped to MAX_DAC=16 (bench_limited) for clear speech with zero voltage overshoot!
         const size_t sampleCount = parsed.payloadLen / 2;
         size_t offset = 0;
         while (offset < sampleCount) {
-          const size_t batch = (sampleCount - offset) < sizeof(dacChunk) ? (sampleCount - offset) : sizeof(dacChunk);
+          const size_t batch = (sampleCount - offset) < sizeof(pcmChunk) ? (sampleCount - offset) : sizeof(pcmChunk);
           for (size_t i = 0; i < batch; ++i) {
             const size_t bi = (offset + i) * 2;
             const int16_t s = static_cast<int16_t>(
                 static_cast<uint16_t>(rxBuf[bi]) | (static_cast<uint16_t>(rxBuf[bi + 1]) << 8));
-            dacChunk[i] = dacMapper.mapPcm16(s);
+            int32_t q = (static_cast<int32_t>(s) + (s >= 0 ? 128 : -128)) >> 8;
+            if (q > 127) q = 127;
+            else if (q < -128) q = -128;
+            pcmChunk[i] = static_cast<int8_t>(q);
           }
           size_t written = 0;
           const uint32_t waitStart = millis();
-          while (written < batch && playbackActiveFlag.load() && !due(millis(), waitStart, 1500)) {
-            portENTER_CRITICAL(&playbackMux);
-            written += dacRing.write(dacChunk + written, batch - written);
-            portEXIT_CRITICAL(&playbackMux);
+          while (written < batch &&
+                 playbackActiveFlag.load(std::memory_order_acquire) &&
+                 !playbackAbortRequested.load(std::memory_order_acquire) &&
+                 !due(millis(), waitStart, 4000)) {
+            written += pcmRing.write(pcmChunk + written, batch - written);
             if (written < batch) vTaskDelay(pdMS_TO_TICKS(5));
           }
           offset += batch;
@@ -469,6 +514,7 @@ inline void worker(void*) {
       } else if (msg.kind == MicEventKind::PcmFrame && msg.sampleCount > 0 && msg.sampleCount <= MaxFrameSamples) {
         ok = wsSendFrame(wsClient, AudioDsp::WsCodec::OpBinary,
                          reinterpret_cast<const uint8_t*>(msg.samples), msg.sampleCount * sizeof(int16_t));
+        if (ok) uplinkPcmSentCount.fetch_add(1, std::memory_order_relaxed);
       } else if (msg.kind == MicEventKind::SpeechEnd) {
         ok = wsSendText(wsClient, "{\"type\":\"speech_end\"}");
       } else if (msg.kind == MicEventKind::PlaybackStarted) {
@@ -499,7 +545,7 @@ inline void worker(void*) {
 inline void begin(uint32_t sampleRateHz, bool conditioningVerified) {
   configuredSampleRate.store(sampleRateHz);
   conditioningVerifiedFlag.store(conditioningVerified);
-  uplinkQueue = xQueueCreate(8, sizeof(UplinkMessage));
+  uplinkQueue = xQueueCreate(UplinkQueueDepth, sizeof(UplinkMessage));
   if (!uplinkQueue) {
     Serial.println("Audio uplink queue allocation failed");
     return;

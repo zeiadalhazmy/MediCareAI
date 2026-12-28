@@ -346,6 +346,7 @@ public static class DeviceAudioWebSocketEndpoint
         var ephemeralHistory = new List<VoiceConversationTurn>();
         using var pcmBuffer = new MemoryStream(capacity: 32768);
         bool capturingUtterance = false;
+        int utteranceFrames = 0;
         var recvBuf = new byte[MaxBinaryFrameBytes];
         using var msgBuffer = new MemoryStream();
 
@@ -422,16 +423,23 @@ public static class DeviceAudioWebSocketEndpoint
 
                 var tts = await speechWorker.SynthesizeAsync(formatted, lang, token);
                 if (tts.StatusCode != 200 || tts.WavBytes is null ||
-                    !PcmAudioProcessor.TryConvertWavToPcm16Mono(tts.WavBytes, playbackRateHz, out var pcmBytes, out var srcRate))
+                    !PcmAudioProcessor.TryConvertWavToPcm16Mono(tts.WavBytes, playbackRateHz, out var rawPcmBytes, out var srcRate))
                 {
                     logger.LogWarning("Device audio TTS failed for {DeviceId} (status={Status}, diag={Diag}).", deviceId, tts.StatusCode, tts.DiagnosticCode);
                     await sendJsonAsync(new { type = "audio_unavailable", turnId, reason = tts.DiagnosticCode ?? "tts_failed" }, token);
                     return new StationSpeakResult(false, activeOwner, true, turnId, Reason: tts.DiagnosticCode ?? "tts_failed");
                 }
 
+                // Speech-active loudness normalization + smooth soft-knee DRC maximizes 0..16 DAC resolution
+                // without ever exceeding MAX_DAC=16 on the ESP32 side.
+                var preStats = PcmAudioProcessor.ComputePcm16Stats(rawPcmBytes, playbackRateHz);
+                var pcmBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(rawPcmBytes);
+                var postStats = PcmAudioProcessor.ComputePcm16Stats(pcmBytes, playbackRateHz);
+                TryWriteOptInDiagWav("latest_silma_tx.wav", pcmBytes, playbackRateHz, logger);
+
                 logger.LogInformation(
-                    "Device audio TTS streaming to {DeviceId}: turn={TurnId} wavRate={SrcRate}Hz -> pcmRate={DstRate}Hz pcmBytes={Bytes} safety={Safety}",
-                    deviceId, turnId, srcRate, playbackRateHz, pcmBytes.Length, safetyMode);
+                    "Device audio TTS streaming to {DeviceId}: turn={TurnId} wavRate={SrcRate}Hz -> pcmRate={DstRate}Hz pcmBytes={Bytes} durMs={DurMs:0} rms={PreRms:0}->{PostRms:0} peak={PrePeak}->{PostPeak} safety={Safety}",
+                    deviceId, turnId, srcRate, playbackRateHz, pcmBytes.Length, postStats.DurationMs, preStats.Rms, postStats.Rms, preStats.PeakAbs, postStats.PeakAbs, safetyMode);
 
                 await sendJsonAsync(new
                 {
@@ -592,6 +600,7 @@ public static class DeviceAudioWebSocketEndpoint
             {
                 if (!capturingUtterance) continue;
                 var bytes = msgBuffer.ToArray();
+                utteranceFrames++;
                 if (pcmBuffer.Length + bytes.Length <= MaxPcmUtteranceBytes)
                     pcmBuffer.Write(bytes, 0, bytes.Length);
                 continue;
@@ -626,30 +635,38 @@ public static class DeviceAudioWebSocketEndpoint
                     {
                         await sendJsonAsync(new { type = "suspend_mic", reason = "exam_measurement" }, ct);
                         capturingUtterance = false;
+                        utteranceFrames = 0;
                         pcmBuffer.SetLength(0);
                     }
                     else
                     {
                         capturingUtterance = true;
+                        utteranceFrames = 0;
                         pcmBuffer.SetLength(0);
+                        logger.LogInformation("Device audio speech_start from {DeviceId} (uplinkRate={Rate}Hz)", deviceId, uplinkRateHz);
                         PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "listening", true);
                     }
                     break;
 
                 case "speech_end":
                     capturingUtterance = false;
+                    var capturedFrames = utteranceFrames;
+                    utteranceFrames = 0;
                     if (pcmBuffer.Length < 1600)
                     {
+                        logger.LogInformation("Device audio speech_end ignored (too short: bytes={Bytes}, frames={Frames}) from {DeviceId}", pcmBuffer.Length, capturedFrames, deviceId);
                         pcmBuffer.SetLength(0);
                         PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "idle", true);
                         break;
                     }
                     var rawPcm = pcmBuffer.ToArray();
                     pcmBuffer.SetLength(0);
+                    var rawStats = PcmAudioProcessor.ComputePcm16Stats(rawPcm, uplinkRateHz);
                     var pcm16k = PcmAudioProcessor.ResamplePcm16Mono(rawPcm, uplinkRateHz, PcmAudioProcessor.WhisperSampleRateHz);
+                    TryWriteOptInDiagWav("latest_esp32_mic_16k.wav", pcm16k, PcmAudioProcessor.WhisperSampleRateHz, logger);
                     logger.LogInformation(
-                        "Device audio utterance captured from {DeviceId}: rawBytes={RawBytes} ({Rate}Hz) -> pcm16kBytes={Pcm16k}",
-                        deviceId, rawPcm.Length, uplinkRateHz, pcm16k.Length);
+                        "Device audio utterance captured from {DeviceId}: frames={Frames} samples={Samples} durMs={DurMs:0} rms={Rms:0.0} peak={Peak} clipped={Clipped} ({Rate}Hz -> 16kHz bytes={Pcm16k})",
+                        deviceId, capturedFrames, rawStats.SampleCount, rawStats.DurationMs, rawStats.Rms, rawStats.PeakAbs, rawStats.ClippedSamples, uplinkRateHz, pcm16k.Length);
                     if (!speechWorker.IsConfigured)
                     {
                         await sendJsonAsync(new { type = "error", code = "speech_worker_not_configured" }, ct);
@@ -657,7 +674,12 @@ public static class DeviceAudioWebSocketEndpoint
                         break;
                     }
                     PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "thinking", true);
+                    var sttSw = System.Diagnostics.Stopwatch.StartNew();
                     var stt = await speechWorker.TranscribePcm16Async(pcm16k, "ar", ct);
+                    sttSw.Stop();
+                    logger.LogInformation(
+                        "Device audio STT result for {DeviceId}: status={Status} hasText={HasText} lang={Lang} elapsedMs={ElapsedMs:0.0} diag={Diag}",
+                        deviceId, stt.StatusCode, !string.IsNullOrWhiteSpace(stt.Text), stt.Language ?? "ar", sttSw.Elapsed.TotalMilliseconds, stt.DiagnosticCode ?? "ok");
                     if (stt.StatusCode == 200 && !string.IsNullOrWhiteSpace(stt.Text))
                     {
                         await sendJsonAsync(new { type = "transcript", text = stt.Text, language = stt.Language ?? "ar" }, ct);
@@ -759,5 +781,27 @@ public static class DeviceAudioWebSocketEndpoint
             return "آخر فحص محفوظ لم يحتوي على قياسات مؤكدة مكتملة. يمكنك إعادة الفحص في أي وقت.";
 
         return $"آخر نتيجة فحص مؤكدة لديك كانت: {string.Join("، و", parts)}. هذه قراءات تعليمية تجريبية وليست تشخيصًا طبيًا.";
+    }
+
+    /// <summary>
+    /// Strictly opt-in temporary diagnostic WAV capture (OFF by default; zero disk writes unless
+    /// the operator explicitly sets YARAANI_DIAG_CAPTURE_WAV_DIR for bench verification).
+    /// </summary>
+    private static void TryWriteOptInDiagWav(string fileName, ReadOnlySpan<byte> pcm16Mono, int sampleRateHz, ILogger logger)
+    {
+        var dir = Environment.GetEnvironmentVariable("YARAANI_DIAG_CAPTURE_WAV_DIR")?.Trim();
+        if (string.IsNullOrEmpty(dir)) return;
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var fullPath = Path.Combine(dir, Path.GetFileName(fileName));
+            var wavBytes = PcmAudioProcessor.WrapPcm16AsWav(pcm16Mono, sampleRateHz);
+            File.WriteAllBytes(fullPath, wavBytes);
+            logger.LogInformation("Opt-in diagnostic WAV saved: {Path} ({Bytes} bytes, {Rate}Hz)", fullPath, wavBytes.Length, sampleRateHz);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Opt-in diagnostic WAV write skipped: {Message}", ex.Message);
+        }
     }
 }

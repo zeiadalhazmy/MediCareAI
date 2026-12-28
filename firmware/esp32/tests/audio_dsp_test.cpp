@@ -8,29 +8,34 @@
 namespace {
 
 void testDcOffsetRemovalAndAntiClipping() {
-  AudioDsp::MicSignalProcessor proc(8.0f, 26000.0f);
+  AudioDsp::MicSignalProcessor proc(14.0f, 26000.0f);
   proc.reset();
 
-  // Pure DC bias at 2048 (MAX4466 VCC/2 silence) must settle near 0 with zero clipping.
+  // Pure DC bias at 1849 (actual measured MAX4466 VCC/2 silence) must settle near 0 with zero clipping.
   uint16_t dcSilent[320];
   int16_t pcm[320];
-  for (size_t i = 0; i < 320; ++i) dcSilent[i] = 2048;
-  float rms = proc.processFrame(dcSilent, pcm, 320);
-  assert(rms < 5.0f);
+  for (size_t i = 0; i < 320; ++i) dcSilent[i] = 1849;
+  auto silentMetrics = proc.processFrameDetailed(dcSilent, pcm, 320);
+  assert(silentMetrics.rms < 5.0f);
+  assert(fabsf(silentMetrics.dcOffsetAdc - 1849.0f) < 1.0f);
+  assert(silentMetrics.clippedAdcSamples == 0);
 
-  // Realistic human voice sine wave (~300 Hz at 8 kHz, amplitude 500 counts around 2048)
+  // Realistic human voice sine wave (~300 Hz at 8 kHz, amplitude 500 counts around 1849)
   uint16_t voiceFrame[320];
   for (size_t i = 0; i < 320; ++i) {
-    const float s = 2048.0f + 500.0f * sinf(2.0f * 3.1415926f * 300.0f * static_cast<float>(i) / 8000.0f);
+    const float s = 1849.0f + 500.0f * sinf(2.0f * 3.1415926f * 300.0f * static_cast<float>(i) / 8000.0f);
     voiceFrame[i] = static_cast<uint16_t>(s);
   }
-  const float voiceRms = proc.processFrame(voiceFrame, pcm, 320);
-  assert(voiceRms > 1500.0f && voiceRms < 20000.0f); // voice preserved cleanly!
+  const auto voiceMetrics = proc.processFrameDetailed(voiceFrame, pcm, 320);
+  assert(voiceMetrics.rms > 2500.0f && voiceMetrics.rms < 24000.0f); // voice preserved cleanly!
+  assert(voiceMetrics.peakPcm > 4000);
+  assert(voiceMetrics.clippedAdcSamples == 0);
 
-  // Extreme full-rail ADC spike (0 / 4095) must be soft-limited without integer overflow/wraparound!
+  // Extreme full-rail ADC spike (0 / 4095) must be counted and soft-limited without integer wraparound!
   uint16_t loudFrame[320];
   for (size_t i = 0; i < 320; ++i) loudFrame[i] = (i % 2 == 0) ? 4095 : 0;
-  proc.processFrame(loudFrame, pcm, 320);
+  const auto loudMetrics = proc.processFrameDetailed(loudFrame, pcm, 320);
+  assert(loudMetrics.clippedAdcSamples == 320);
   for (size_t i = 0; i < 320; ++i) {
     assert(pcm[i] >= -32767 && pcm[i] <= 32767);
   }
@@ -40,34 +45,42 @@ void testAdaptiveVadOnsetHangoverAndCap() {
   AudioDsp::AdaptiveVad vad;
   vad.reset();
 
-  // Ambient quiet room noise (~180 RMS) stays idle
+  // First 12 frames (480 ms) calibrate ambient quiet floor (~306 RMS @ gain=14, matching COM13 field 175@8x)
+  assert(!vad.isCalibrated());
+  for (int i = 0; i < AudioDsp::AdaptiveVad::CalibrationFrames; ++i) {
+    assert(vad.observeFrame(306.0f) == AudioDsp::VadAction::Idle);
+  }
+  assert(vad.isCalibrated());
+  assert(!vad.inSpeech());
+  assert(fabsf(vad.noiseFloorRms() - 306.0f) < 5.0f);
+
+  // Ambient quiet room fluctuations (~280..360 RMS) stay idle
   for (int i = 0; i < 10; ++i) {
-    assert(vad.observeFrame(180.0f) == AudioDsp::VadAction::Idle);
+    assert(vad.observeFrame(i % 2 == 0 ? 310.0f : 340.0f) == AudioDsp::VadAction::Idle);
   }
   assert(!vad.inSpeech());
 
-  // Single 40 ms click spike must NOT trigger speech onset
-  assert(vad.observeFrame(2000.0f) == AudioDsp::VadAction::Idle);
-  assert(vad.observeFrame(180.0f) == AudioDsp::VadAction::Idle);
+  // Single 40 ms click spike must NOT trigger speech onset (MinOnsetFrames = 2)
+  assert(vad.observeFrame(2200.0f) == AudioDsp::VadAction::Idle);
+  assert(vad.observeFrame(305.0f) == AudioDsp::VadAction::Idle);
   assert(!vad.inSpeech());
 
-  // 3 consecutive sustained speech frames (120 ms) trigger SpeechStarted
-  assert(vad.observeFrame(1800.0f) == AudioDsp::VadAction::Idle);
-  assert(vad.observeFrame(1900.0f) == AudioDsp::VadAction::Idle);
-  assert(vad.observeFrame(2100.0f) == AudioDsp::VadAction::SpeechStarted);
+  // Field-observed speech level (466@8x = 815@14x) sustained for 2 frames (80 ms) triggers SpeechStarted!
+  assert(vad.observeFrame(815.0f) == AudioDsp::VadAction::Idle);
+  assert(vad.observeFrame(815.0f) == AudioDsp::VadAction::SpeechStarted);
   assert(vad.inSpeech());
 
   // Brief pause inside sentence (< 18 frames) stays in speech
   for (int i = 0; i < 5; ++i) {
-    assert(vad.observeFrame(170.0f) == AudioDsp::VadAction::SpeechContinue);
+    assert(vad.observeFrame(295.0f) == AudioDsp::VadAction::SpeechContinue);
   }
-  assert(vad.observeFrame(1800.0f) == AudioDsp::VadAction::SpeechContinue);
+  assert(vad.observeFrame(950.0f) == AudioDsp::VadAction::SpeechContinue);
 
   // 18 consecutive silent frames close utterance cleanly with SpeechEnded
   for (int i = 0; i < 17; ++i) {
-    assert(vad.observeFrame(160.0f) == AudioDsp::VadAction::SpeechContinue);
+    assert(vad.observeFrame(300.0f) == AudioDsp::VadAction::SpeechContinue);
   }
-  assert(vad.observeFrame(160.0f) == AudioDsp::VadAction::SpeechEnded);
+  assert(vad.observeFrame(300.0f) == AudioDsp::VadAction::SpeechEnded);
   assert(!vad.inSpeech());
 }
 
@@ -124,6 +137,45 @@ void testSafeDacMapperElectricalSafetyAndRingBuffer() {
     assert(ring.pop(v) && v == expected);
   }
   assert(ring.empty());
+
+  // NoiseShapedDacMapper MUST strictly clamp to MAX_DAC=16 in bench_limited and hold dead-silent midpoint=8 on 0
+  AudioDsp::NoiseShapedDacMapper shaper(false);
+  assert(shaper.maxLevel() == 16);
+  assert(shaper.idleLevel() == 0);
+  assert(shaper.activeMidpoint() == 8);
+  for (int i = 0; i < 200; ++i) {
+    assert(shaper.mapPcm16(0) == 8);
+  }
+  // Full-scale sweep must never exceed [0..16]
+  for (int s = -32768; s <= 32767; s += 257) {
+    const uint8_t d = shaper.mapPcm16(static_cast<int16_t>(s));
+    assert(d <= 16);
+  }
+  // Quiet 400 Hz tone @ 32 kHz (amplitude 2500 PCM16 — where plain SafeDacMapper produces flat 8s!)
+  // must produce non-flat pulse-density modulated output around 8 within [0..16].
+  shaper.reset();
+  int nonMidCount = 0;
+  for (int i = 0; i < 320; ++i) {
+    const int16_t s = static_cast<int16_t>(2500.0f * sinf(2.0f * 3.1415926f * 400.0f * static_cast<float>(i) / 32000.0f));
+    const uint8_t d = shaper.mapPcm16(s);
+    assert(d <= 16);
+    if (d != 8) nonMidCount++;
+  }
+  assert(nonMidCount > 40);
+
+  // Wait-free SPSC int8 ring buffer wrap-around integrity
+  AudioDsp::SpscInt8RingBuffer<256> spsc;
+  int8_t block[100];
+  for (int i = 0; i < 100; ++i) block[i] = static_cast<int8_t>(i - 50);
+  for (int round = 0; round < 5; ++round) {
+    assert(spsc.write(block, 100) == 100);
+    assert(spsc.size() == 100);
+    for (int i = 0; i < 100; ++i) {
+      int8_t out = 0;
+      assert(spsc.pop(out) && out == static_cast<int8_t>(i - 50));
+    }
+    assert(spsc.empty());
+  }
 }
 
 void testWsFrameCodecRoundTrip() {

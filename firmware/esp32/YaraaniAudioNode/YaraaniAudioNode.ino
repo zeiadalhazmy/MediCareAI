@@ -1,4 +1,6 @@
 #include <Arduino.h>
+#include <driver/dac_common.h>
+#include <hal/dac_ll.h>
 #include "AudioDsp.h"
 
 // Yaraani ESP32 #2 — Audio Node Firmware (Device ID: yaraani-audio-01, Expected Port: COM13)
@@ -33,6 +35,12 @@ constexpr uint8_t SpeakerDac = 26; // LM386 Audio IN (DAC2)
 
 constexpr uint32_t SampleRateHz = YARAANI_AUDIO_SAMPLE_RATE;
 constexpr uint32_t SamplePeriodUs = 1000000UL / SampleRateHz;
+// Oversampled DAC clock: 32000 Hz (4x from 8 kHz, 2x from 16 kHz) pushes 4-bit bench_limited
+// quantization noise above 4 kHz while staying 100% within MAX_DAC=16!
+constexpr uint32_t DacOversampleFactor = (SampleRateHz <= 8000) ? 4u : 2u;
+constexpr uint32_t DacOutputRateHz = SampleRateHz * DacOversampleFactor;
+constexpr uint32_t DacTimerClockHz = 40000000UL; // 80 MHz APB / prescaler 2 => exact integer ticks
+constexpr uint32_t DacTimerTicks = DacTimerClockHz / DacOutputRateHz;
 constexpr size_t FrameSamples = SampleRateHz / 25; // 40 ms frame (320 @ 8kHz, 640 @ 16kHz)
 constexpr size_t PreRollFrames = 6;                // 240 ms pre-roll preserves start of utterance
 
@@ -45,10 +53,83 @@ static size_t preRollCount = 0;
 AudioDsp::MicSignalProcessor micProcessor;
 AudioDsp::AdaptiveVad vad;
 AudioDsp::HalfDuplexGate halfDuplex;
-AudioDsp::SafeDacMapper localDacMapper(YARAANI_LM386_CONDITIONING_VERIFIED != 0);
+AudioDsp::NoiseShapedDacMapper dacShaper(YARAANI_LM386_CONDITIONING_VERIFIED != 0);
 
-bool playbackStartedNotified = false;
-uint32_t lastDiagAt = 0;
+static hw_timer_t* dacTimer = nullptr;
+static volatile bool isrPlaybackRunning = false;
+static volatile bool isrPlaybackDone = false;
+static volatile uint8_t isrLastDacLevel = 0;
+static volatile uint32_t isrDacTicksPlayed = 0;
+static volatile uint32_t isrInputSamplesPlayed = 0;
+static volatile uint32_t isrUnderruns = 0;
+static volatile int16_t isrPrevPcm = 0;
+static volatile int16_t isrCurPcm = 0;
+static volatile uint8_t isrSubStep = 0;
+
+// Cumulative field diagnostics
+static uint32_t diagSpeechStarts = 0;
+static uint32_t diagSpeechEnds = 0;
+static uint32_t diagTotalUnderruns = 0;
+static uint32_t diagTotalAdcLate = 0;
+static uint32_t diagLastActualRateHz = SampleRateHz;
+static uint32_t diagWindowAdcClipped = 0;
+static uint32_t curUtteranceFrames = 0;
+static uint32_t curUtteranceSamples = 0;
+static uint32_t curUtteranceDropStart = 0;
+static uint32_t curUtteranceStartedMs = 0;
+static uint32_t lastDiagAt = 0;
+
+static void IRAM_ATTR writeDacSafe(uint8_t level) {
+  const uint8_t maxAllowed = dacShaper.maxLevel();
+  if (level > maxAllowed) level = maxAllowed;
+  dac_ll_update_output_value(DAC_CHANNEL_2, level);
+  isrLastDacLevel = level;
+}
+
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+void IRAM_ATTR onDacTimerIsr() {
+  if (!isrPlaybackRunning) return;
+
+  if (AudioLan::isPlaybackAbortRequested()) {
+    isrPlaybackRunning = false;
+    isrPlaybackDone = true;
+    return;
+  }
+
+  if (isrSubStep == 0) {
+    int8_t nextS8 = 0;
+    if (AudioLan::popPlaybackPcmSample(nextS8)) {
+      isrPrevPcm = isrCurPcm;
+      isrCurPcm = static_cast<int16_t>(nextS8) << 8;
+      isrInputSamplesPlayed++;
+    } else if (AudioLan::isPlaybackStreamEnded()) {
+      isrPlaybackRunning = false;
+      isrPlaybackDone = true;
+      return;
+    } else {
+      // Smoothly decay toward zero during brief Wi-Fi jitter instead of clicking!
+      isrPrevPcm = isrCurPcm;
+      isrCurPcm = static_cast<int16_t>(isrCurPcm / 2);
+      isrUnderruns++;
+    }
+  }
+
+  // Linear interpolation across DacOversampleFactor sub-steps (4x @ 8kHz -> 32kHz DAC)
+  const int32_t p0 = isrPrevPcm;
+  const int32_t p1 = isrCurPcm;
+  const int32_t step = isrSubStep + 1;
+  const int16_t interp = static_cast<int16_t>(p0 + ((p1 - p0) * step) / static_cast<int32_t>(DacOversampleFactor));
+
+  const uint8_t dacVal = dacShaper.mapPcm16(interp);
+  writeDacSafe(dacVal);
+  isrDacTicksPlayed++;
+
+  isrSubStep++;
+  if (isrSubStep >= DacOversampleFactor) {
+    isrSubStep = 0;
+  }
+}
+#endif
 
 void clearPreRoll() {
   preRollHead = 0;
@@ -62,21 +143,29 @@ void pushPreRoll(const int16_t* frame) {
 }
 
 void rampDacTo(uint8_t fromLevel, uint8_t toLevel) {
+  const uint8_t maxAllowed = dacShaper.maxLevel();
+  if (fromLevel > maxAllowed) fromLevel = maxAllowed;
+  if (toLevel > maxAllowed) toLevel = maxAllowed;
   if (fromLevel == toLevel) {
-    dacWrite(AudioPins::SpeakerDac, toLevel);
+    writeDacSafe(toLevel);
     return;
   }
   const int step = toLevel > fromLevel ? 1 : -1;
   uint8_t cur = fromLevel;
   while (cur != toLevel) {
     cur = static_cast<uint8_t>(static_cast<int>(cur) + step);
-    dacWrite(AudioPins::SpeakerDac, cur);
-    delayMicroseconds(250);
+    writeDacSafe(cur);
+    delayMicroseconds(300);
   }
 }
 
 void setup() {
-  dacWrite(AudioPins::SpeakerDac, localDacMapper.idleLevel());
+  // Enable DAC2 ONCE at startup with idle=0 and decouple ADC1-DAC RTC sync so mic capture
+  // never disturbs GPIO 26 DAC level!
+  dac_output_enable(DAC_CHANNEL_2);
+  dac_ll_rtc_sync_by_adc(false);
+  writeDacSafe(dacShaper.idleLevel());
+
   Serial.begin(115200);
   analogReadResolution(12);
   analogSetPinAttenuation(AudioPins::MicAdc, ADC_11db);
@@ -86,11 +175,21 @@ void setup() {
   halfDuplex.reset();
   clearPreRoll();
 
-  Serial.printf("Yaraani Audio Node (yaraani-audio-01) rate=%uHz frame=%u safety=%s maxDac=%u\n",
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+  dacTimer = timerBegin(0, 2, true); // 40 MHz tick -> exact 32000.000 Hz alarm (1250 ticks)
+  timerAttachInterrupt(dacTimer, &onDacTimerIsr, true);
+  timerAlarmWrite(dacTimer, DacTimerTicks, true);
+  timerAlarmDisable(dacTimer);
+#endif
+
+  Serial.printf("Yaraani Audio Node (yaraani-audio-01) rate=%uHz dacRate=%uHz(%ux) frame=%u gain=%.1f safety=%s maxDac=%u\n",
                 (unsigned)SampleRateHz,
+                (unsigned)DacOutputRateHz,
+                (unsigned)DacOversampleFactor,
                 (unsigned)FrameSamples,
-                localDacMapper.safetyModeName(),
-                (unsigned)localDacMapper.maxLevel());
+                micProcessor.gain(),
+                dacShaper.safetyModeName(),
+                (unsigned)dacShaper.maxLevel());
 
 #ifdef YARAANI_AUDIO_LAN_ENABLED
   AudioLan::begin(SampleRateHz, YARAANI_LM386_CONDITIONING_VERIFIED != 0);
@@ -103,56 +202,89 @@ void runPlaybackStep() {
 #ifdef YARAANI_AUDIO_LAN_ENABLED
   if (!AudioLan::isPlaybackActive()) return;
 
-  // Wait briefly for initial jitter buffer (~160 ms) unless stream already ended
-  const size_t minPrebuffer = (SampleRateHz / 6);
-  if (!playbackStartedNotified) {
-    if (AudioLan::playbackBufferedBytes() < minPrebuffer && !AudioLan::isPlaybackStreamEnded()) {
-      delay(5);
-      return;
-    }
-    halfDuplex.setPlaying(true, millis());
-    vad.resetTurnPreserveNoise();
-    clearPreRoll();
-    rampDacTo(localDacMapper.idleLevel(), localDacMapper.activeMidpoint());
-
-    AudioLan::UplinkMessage ev{};
-    ev.kind = AudioLan::MicEventKind::PlaybackStarted;
-    ev.turnId = AudioLan::currentTurnId();
-    AudioLan::enqueueUplink(ev);
-    playbackStartedNotified = true;
+  // Wait briefly for initial jitter pre-buffer (~200 ms) unless stream already ended or aborted.
+  const size_t minPrebuffer = SampleRateHz / 5;
+  const uint32_t prebufWaitStart = millis();
+  while (AudioLan::isPlaybackActive() &&
+         !AudioLan::isPlaybackAbortRequested() &&
+         AudioLan::playbackBufferedSamples() < minPrebuffer &&
+         !AudioLan::isPlaybackStreamEnded() &&
+         !AudioDsp::elapsedMs(millis(), prebufWaitStart, 1500)) {
+    delay(5);
   }
 
-  // Deterministic paced DAC playback (strictly Half-Duplex: zero mic sampling while playing!)
-  uint8_t lastDac = localDacMapper.activeMidpoint();
-  uint32_t nextUs = micros();
-  uint8_t sample = lastDac;
-  while (AudioLan::isPlaybackActive()) {
-    if (!AudioLan::popPlaybackSample(sample)) {
-      if (AudioLan::isPlaybackStreamEnded()) break;
-      // Hold midpoint smoothly during brief network jitter instead of clicking to 0
-      dacWrite(AudioPins::SpeakerDac, localDacMapper.activeMidpoint());
-      delay(2);
-      nextUs = micros();
-      continue;
-    }
-    while (int32_t(micros() - nextUs) < 0) {}
-    // Defense-in-depth clamp before DAC hardware write
-    if (sample > localDacMapper.maxLevel()) sample = localDacMapper.maxLevel();
-    dacWrite(AudioPins::SpeakerDac, sample);
-    lastDac = sample;
-    nextUs += SamplePeriodUs;
+  if (!AudioLan::isPlaybackActive() || AudioLan::isPlaybackAbortRequested()) {
+    const uint32_t abortedTurn = AudioLan::currentTurnId();
+    AudioLan::finishPlaybackTurn(abortedTurn);
+    return;
   }
 
-  rampDacTo(lastDac, localDacMapper.idleLevel());
-  const uint32_t finishedTurn = AudioLan::currentTurnId();
-  AudioLan::clearPlaybackBuffer();
+  const uint32_t turnId = AudioLan::currentTurnId();
+  const size_t initialBuffered = AudioLan::playbackBufferedSamples();
+
+  halfDuplex.setPlaying(true, millis());
+  AudioLan::setMicSpeechActive(false);
+  vad.resetTurnPreserveNoise();
+  clearPreRoll();
+
+  dacShaper.reset();
+  isrPrevPcm = 0;
+  isrCurPcm = 0;
+  isrSubStep = 0;
+  isrDacTicksPlayed = 0;
+  isrInputSamplesPlayed = 0;
+  isrUnderruns = 0;
+  isrPlaybackDone = false;
+
+  rampDacTo(dacShaper.idleLevel(), dacShaper.activeMidpoint());
+
+  AudioLan::UplinkMessage ev{};
+  ev.kind = AudioLan::MicEventKind::PlaybackStarted;
+  ev.turnId = turnId;
+  AudioLan::enqueueUplink(ev, 10);
+
+  Serial.printf("[DAC] playback_start turn=%lu buffered=%u dacRate=%uHz safety=%s maxDac=%u\n",
+                (unsigned long)turnId,
+                (unsigned)initialBuffered,
+                (unsigned)DacOutputRateHz,
+                dacShaper.safetyModeName(),
+                (unsigned)dacShaper.maxLevel());
+
+  const uint32_t playStartUs = micros();
+  isrPlaybackRunning = true;
+  timerAlarmEnable(dacTimer);
+
+  // Cooperative wait while hardware timer ISR clocks exact 32 kHz samples to GPIO 26!
+  while (!isrPlaybackDone && AudioLan::isPlaybackActive() && !AudioLan::isPlaybackAbortRequested()) {
+    delay(5);
+  }
+
+  timerAlarmDisable(dacTimer);
+  isrPlaybackRunning = false;
+  const uint32_t elapsedUs = micros() - playStartUs;
+
+  rampDacTo(isrLastDacLevel, dacShaper.idleLevel());
+
+  const uint32_t ticks = isrDacTicksPlayed;
+  const uint32_t inSamples = isrInputSamplesPlayed;
+  const uint32_t underruns = isrUnderruns;
+  diagTotalUnderruns += underruns;
+  const uint32_t actualDacHz = elapsedUs > 1000 ? static_cast<uint32_t>((uint64_t)ticks * 1000000ULL / elapsedUs) : 0;
+
+  Serial.printf("[DAC] playback_end turn=%lu inSamples=%lu dacTicks=%lu actualDacHz=%lu underruns=%lu\n",
+                (unsigned long)turnId,
+                (unsigned long)inSamples,
+                (unsigned long)ticks,
+                (unsigned long)actualDacHz,
+                (unsigned long)underruns);
+
+  AudioLan::finishPlaybackTurn(turnId);
   halfDuplex.setPlaying(false, millis());
-  playbackStartedNotified = false;
 
   AudioLan::UplinkMessage doneEv{};
   doneEv.kind = AudioLan::MicEventKind::PlaybackEnded;
-  doneEv.turnId = finishedTurn;
-  AudioLan::enqueueUplink(doneEv);
+  doneEv.turnId = turnId;
+  AudioLan::enqueueUplink(doneEv, 10);
 #endif
 }
 
@@ -163,30 +295,50 @@ void runMicCaptureFrame() {
 #endif
 
   if (!halfDuplex.canCaptureMic(nowMs)) {
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+    AudioLan::setMicSpeechActive(false);
+#endif
     vad.resetTurnPreserveNoise();
     clearPreRoll();
     delay(10);
     return;
   }
 
-  // Deterministic paced 12-bit ADC capture on GPIO 34 (matches proven AudioBench.ino timing).
-  uint32_t nextUs = micros();
+  // Deterministic paced 12-bit ADC capture on GPIO 34 (mirrors AudioBench.ino + measures actualRate & lateSamples).
+  const uint32_t capStartUs = micros();
+  uint32_t nextUs = capStartUs;
+  uint32_t lateSamples = 0;
   for (size_t i = 0; i < FrameSamples; ++i) {
     while (int32_t(micros() - nextUs) < 0) {}
     rawAdcFrame[i] = analogRead(AudioPins::MicAdc);
     nextUs += SamplePeriodUs;
+    if (int32_t(micros() - nextUs) > 0) lateSamples++;
   }
+  const uint32_t capElapsedUs = micros() - capStartUs;
+  if (capElapsedUs > 0) {
+    diagLastActualRateHz = static_cast<uint32_t>((uint64_t)FrameSamples * 1000000ULL / capElapsedUs);
+  }
+  diagTotalAdcLate += lateSamples;
 
-  const float rms = micProcessor.processFrame(rawAdcFrame, pcmFrame, FrameSamples);
-  const auto action = vad.observeFrame(rms);
+  const auto metrics = micProcessor.processFrameDetailed(rawAdcFrame, pcmFrame, FrameSamples);
+  diagWindowAdcClipped += metrics.clippedAdcSamples;
+  const auto action = vad.observeFrame(metrics.rms);
 
 #ifdef YARAANI_AUDIO_LAN_ENABLED
+  AudioLan::setMicSpeechActive(vad.inSpeech());
   if (AudioLan::isWsConnected()) {
     if (action == AudioDsp::VadAction::SpeechStarted) {
+      diagSpeechStarts++;
+      curUtteranceFrames = 0;
+      curUtteranceSamples = 0;
+      curUtteranceDropStart = AudioLan::uplinkFramesDropped();
+      curUtteranceStartedMs = nowMs;
+
       AudioLan::UplinkMessage startMsg{};
       startMsg.kind = AudioLan::MicEventKind::SpeechStart;
-      AudioLan::enqueueUplink(startMsg);
+      AudioLan::enqueueUplink(startMsg, 10);
 
+      const size_t flushedPreRoll = preRollCount;
       // Flush buffered pre-roll frames first so utterance onset is never clipped!
       const size_t oldest = (preRollHead + PreRollFrames - preRollCount) % PreRollFrames;
       for (size_t k = 0; k < preRollCount; ++k) {
@@ -195,7 +347,10 @@ void runMicCaptureFrame() {
         pr.kind = AudioLan::MicEventKind::PcmFrame;
         pr.sampleCount = FrameSamples;
         memcpy(pr.samples, preRollRing[idx], FrameSamples * sizeof(int16_t));
-        AudioLan::enqueueUplink(pr);
+        if (AudioLan::enqueueUplink(pr, 2)) {
+          curUtteranceFrames++;
+          curUtteranceSamples += FrameSamples;
+        }
       }
       clearPreRoll();
 
@@ -203,18 +358,39 @@ void runMicCaptureFrame() {
       cur.kind = AudioLan::MicEventKind::PcmFrame;
       cur.sampleCount = FrameSamples;
       memcpy(cur.samples, pcmFrame, FrameSamples * sizeof(int16_t));
-      AudioLan::enqueueUplink(cur);
+      if (AudioLan::enqueueUplink(cur, 2)) {
+        curUtteranceFrames++;
+        curUtteranceSamples += FrameSamples;
+      }
+
+      Serial.printf("[VAD] speech_start rms=%.1f peak=%d nf=%.1f thr=%.1f preRoll=%u\n",
+                    metrics.rms,
+                    (int)metrics.peakPcm,
+                    vad.noiseFloorRms(),
+                    vad.startThreshold(),
+                    (unsigned)flushedPreRoll);
     } else if (action == AudioDsp::VadAction::SpeechContinue) {
       AudioLan::UplinkMessage cur{};
       cur.kind = AudioLan::MicEventKind::PcmFrame;
       cur.sampleCount = FrameSamples;
       memcpy(cur.samples, pcmFrame, FrameSamples * sizeof(int16_t));
-      AudioLan::enqueueUplink(cur);
+      if (AudioLan::enqueueUplink(cur, 0)) {
+        curUtteranceFrames++;
+        curUtteranceSamples += FrameSamples;
+      }
     } else if (action == AudioDsp::VadAction::SpeechEnded) {
+      diagSpeechEnds++;
       AudioLan::UplinkMessage endMsg{};
       endMsg.kind = AudioLan::MicEventKind::SpeechEnd;
-      AudioLan::enqueueUplink(endMsg);
+      AudioLan::enqueueUplink(endMsg, 15);
       clearPreRoll();
+
+      const uint32_t droppedInUtt = AudioLan::uplinkFramesDropped() - curUtteranceDropStart;
+      Serial.printf("[VAD] speech_end frames=%lu samples=%lu dropped=%lu durMs=%lu\n",
+                    (unsigned long)curUtteranceFrames,
+                    (unsigned long)curUtteranceSamples,
+                    (unsigned long)droppedInUtt,
+                    (unsigned long)(nowMs - curUtteranceStartedMs));
     } else {
       pushPreRoll(pcmFrame);
     }
@@ -225,15 +401,36 @@ void runMicCaptureFrame() {
   pushPreRoll(pcmFrame);
 #endif
 
-  if (AudioDsp::elapsedMs(nowMs, lastDiagAt, 5000)) {
+  if (AudioDsp::elapsedMs(nowMs, lastDiagAt, 2000)) {
     lastDiagAt = nowMs;
-    Serial.printf("{\"node\":\"audio\",\"rateHz\":%u,\"rms\":%.1f,\"noiseFloor\":%.1f,\"inSpeech\":%s,\"safety\":\"%s\",\"freeHeap\":%u}\n",
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+    const uint32_t pcmSent = AudioLan::uplinkPcmFramesSent();
+    const uint32_t pcmDrop = AudioLan::uplinkFramesDropped();
+#else
+    const uint32_t pcmSent = 0;
+    const uint32_t pcmDrop = 0;
+#endif
+    Serial.printf("{\"node\":\"audio\",\"rateHz\":%u,\"actualRateHz\":%lu,\"lateAdc\":%lu,\"dcAdc\":%.1f,\"rms\":%.1f,\"peak\":%d,\"clippedAdc\":%lu,\"noiseFloor\":%.1f,\"startThr\":%.1f,\"cal\":%s,\"inSpeech\":%s,\"starts\":%lu,\"ends\":%lu,\"pcmSent\":%lu,\"pcmDrop\":%lu,\"underruns\":%lu,\"safety\":\"%s\",\"maxDac\":%u,\"freeHeap\":%u}\n",
                   (unsigned)SampleRateHz,
-                  rms,
+                  (unsigned long)diagLastActualRateHz,
+                  (unsigned long)diagTotalAdcLate,
+                  metrics.dcOffsetAdc,
+                  metrics.rms,
+                  (int)metrics.peakPcm,
+                  (unsigned long)diagWindowAdcClipped,
                   vad.noiseFloorRms(),
+                  vad.startThreshold(),
+                  vad.isCalibrated() ? "true" : "false",
                   vad.inSpeech() ? "true" : "false",
-                  localDacMapper.safetyModeName(),
+                  (unsigned long)diagSpeechStarts,
+                  (unsigned long)diagSpeechEnds,
+                  (unsigned long)pcmSent,
+                  (unsigned long)pcmDrop,
+                  (unsigned long)diagTotalUnderruns,
+                  dacShaper.safetyModeName(),
+                  (unsigned)dacShaper.maxLevel(),
                   ESP.getFreeHeap());
+    diagWindowAdcClipped = 0;
   }
 }
 

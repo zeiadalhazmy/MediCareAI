@@ -719,6 +719,40 @@ internal static class Program
                srcRate == 24000 && down8k.Length == 800 * 2,
             "24 kHz SILMA WAV must decimate cleanly to 8 kHz PCM16 mono");
 
-        Console.WriteLine("[PASS] P27-B02 Dual-ESP32 station binding, isolation, audioOwner arbitration/fallback, HC-SR04 validation, and PCM resampling verified");
+        // 6. P27-B02-R03: Anti-alias FIR rejection, speech DRC normalization for MAX_DAC=16, stats, and WAV round-trip
+        var alias24k = new byte[2400 * 2];
+        for (int i = 0; i < 2400; i++)
+        {
+            // 9 kHz out-of-band tone above 4 kHz Nyquist for 8 kHz target must be heavily attenuated by 15-tap FIR
+            var v = (short)Math.Round(12000 * Math.Sin(2 * Math.PI * 9000.0 * i / 24000.0));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(alias24k.AsSpan(i * 2, 2), v);
+        }
+        var aliasDown = PcmAudioProcessor.ResamplePcm16Mono(alias24k, 24000, 8000);
+        var aliasStats = PcmAudioProcessor.ComputePcm16Stats(aliasDown, 8000);
+        Assert(aliasStats.Rms < 600.0, $"Expected 15-tap anti-alias FIR to reject 9 kHz tone (<600 RMS), got {aliasStats.Rms:0.0}");
+
+        // Quiet SILMA-like speech (RMS ~4100) must be boosted smoothly into ~10500 active RMS without hard clipping
+        var quietSpeech = new byte[800 * 2];
+        for (int i = 0; i < 800; i++)
+        {
+            var v = i < 200 ? (short)0 : (short)Math.Round(5800 * Math.Sin(2 * Math.PI * 400.0 * i / 8000.0));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(quietSpeech.AsSpan(i * 2, 2), v);
+        }
+        var preDrc = PcmAudioProcessor.ComputePcm16Stats(quietSpeech, 8000);
+        var postDrcBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(quietSpeech);
+        var postDrc = PcmAudioProcessor.ComputePcm16Stats(postDrcBytes, 8000);
+        Assert(postDrc.Rms > preDrc.Rms * 2.0 && postDrc.PeakAbs <= 31500 && postDrc.ClippedSamples == 0,
+            $"DRC normalization must raise speech loudness cleanly without clipping (preRms={preDrc.Rms:0}, postRms={postDrc.Rms:0}, peak={postDrc.PeakAbs})");
+        // Leading silence must remain pure zero
+        Assert(System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(postDrcBytes.AsSpan(20, 2)) == 0,
+            "DRC normalization must preserve pure silence");
+
+        // WrapPcm16AsWav -> TryConvertWavToPcm16Mono round-trip
+        var wrappedWav = PcmAudioProcessor.WrapPcm16AsWav(postDrcBytes, 8000);
+        Assert(PcmAudioProcessor.TryConvertWavToPcm16Mono(wrappedWav, 8000, out var unwrapped, out var wrappedSr) &&
+               wrappedSr == 8000 && unwrapped.Length == postDrcBytes.Length,
+            "WrapPcm16AsWav must produce a valid RIFF/WAVE round-trippable payload");
+
+        Console.WriteLine("[PASS] P27-B02 Dual-ESP32 station binding, isolation, audioOwner arbitration/fallback, HC-SR04 validation, PCM FIR/DRC, and resampling verified");
     }
 }
