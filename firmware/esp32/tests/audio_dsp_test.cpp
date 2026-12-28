@@ -138,6 +138,15 @@ void testSafeDacMapperElectricalSafetyAndRingBuffer() {
   }
   assert(ring.empty());
 
+  // R05 DAC idle mode labels & smooth 128-sample onset fade-in envelope
+  assert(strcmp(AudioDsp::dacIdleModeName(AudioDsp::DacIdleMode::DisabledLow), "dac_disabled_low") == 0);
+  assert(strcmp(AudioDsp::dacIdleModeName(AudioDsp::DacIdleMode::DacZero), "dac_zero") == 0);
+  assert(strcmp(AudioDsp::dacIdleModeName(AudioDsp::DacIdleMode::DacMidpoint), "dac_mid8") == 0);
+  assert(AudioDsp::applyFadeIn128(16000, 0) == 0);
+  assert(AudioDsp::applyFadeIn128(16000, 64) == 8000);
+  assert(AudioDsp::applyFadeIn128(16000, 128) == 16000);
+  assert(AudioDsp::applyFadeIn128(-16000, 64) == -8000);
+
   // Symmetric PCM16 -> int8 quantization must have ZERO negative zero-crossing bias!
   assert(AudioDsp::quantizePcm16ToInt8(0) == 0);
   assert(AudioDsp::quantizePcm16ToInt8(127) == 0);

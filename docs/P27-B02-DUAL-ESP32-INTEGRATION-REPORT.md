@@ -219,3 +219,23 @@ Following R03 bench verification, quantitative spectral & LM386 intermodulation 
   - Upgraded hardware timer ISR to exact **`64,000.000 Hz` (`40 MHz / 625`, `8x` bit-shift interpolation `>> 3`)** with `NoiseShapedDacMapper` (`alpha = 12/16`, `YARAANI_ALWAYS_INLINE`, hard `MAX_DAC=16` clamp), measuring exact `actualDacHz`, `maxTickGapUs`, `underruns`, `minDac`, `maxDac` on every playback.
   - Embedded a verified 2.14 s Arabic SILMA clip (`LocalSpeechClip.h` in `PROGMEM` Flash, 0 B DRAM; Faster-Whisper verified `"أنا يرعاني، نرعاك بين أهلك."`) with live Serial A/B/C/D Direct vs WSS benchmark commands (`1` = Local R03, `2` = Local R04, `3` = No-NS control, `4` = `-3 dB` gentle LM386 drive, `A` = back-to-back R03 → R04 A/B comparison).
 - **COM13 Flash Gate:** Compiled cleanly against ESP32 Core 2.0.17 (`COM5` untouched; awaiting owner approval before flashing `COM13` and running live Direct vs WSS + R03 vs R04 listening comparison).
+
+---
+
+## 12. P27-B02-R05 — GPIO26 Hardware DAC Idle Silencing & Click-Free Transitions (`MAX_DAC=16` Preserved)
+
+### Confirmed Physical Hardware Root Cause
+Owner's physical isolation test proved:
+- Connecting `LM386 IN` directly to `GND` **completely eliminates speaker hiss**.
+- Connecting `LM386 IN` to `GPIO 26` **immediately restores hiss** — even during silence and even when writing `DAC = 0`, because `dac_output_enable(DAC_CHANNEL_2)` kept ESP32's internal RTC DAC2 analog output buffer powered ON (`xpd_dac = 1`), coupling `VDD3P3_RTC` switching/Wi-Fi rail noise directly into `LM386`'s high-gain input.
+
+### Hardware-Level Firmware Fix (`0.14.5-p27b02-r05-audio`, Zero Extra Components)
+1. **Default Idle Hardware Ground Clamp (`DacIdleMode::DisabledLow`):**
+   - When idle/listening: `dacTimer` is stopped (`timerAlarmDisable`), `DAC2` analog buffer is powered OFF (`dac_output_disable(DAC_CHANNEL_2)`), pin is returned to the digital GPIO matrix (`rtc_gpio_deinit(GPIO_NUM_26)`), and `GPIO 26` is driven `OUTPUT LOW` (~25–40 Ω internal N-MOSFET clamp directly to `GND`).
+2. **Pop-Free Playback Lifecycle (`beginDacOutputForPlayback` / `applyDacIdleMode`):**
+   - **Onset:** Preloads DAC register to `0` (`0 V`, matching `LOW`), enables `DAC2` at `0 V` (zero voltage step), smoothly ramps `0 → 8` over `~12 ms` (`1500 µs/step`), applies a `16 ms` (`128`-sample) audio fade-in envelope (`applyFadeIn128`), and starts the `64 kHz` hardware timer ONLY during active speech.
+   - **End:** Applies an `8 ms` (`64`-sample) smooth audio fade-out tail, stops `dacTimer`, smoothly ramps `8 → 0` over `~12 ms`, powers OFF `DAC2`, and clamps `GPIO 26 = OUTPUT LOW` (`GND`).
+3. **Quiet WSS Pre-Buffer (`450 ms` / full short-reply buffer):**
+   - Short Arabic replies (≤ 3.5 s) finish Wi-Fi/TLS transfer into the 32 KB SPSC ring BEFORE `DAC2` powers on (`fullBuf=true`), avoiding concurrent Wi-Fi RX bursts on `VDD3P3_RTC` during playback while preserving half-duplex mic protection (`350 ms` tail guard).
+4. **Built-in Live Idle Noise A/B/C Test (`COM13` Serial):**
+   - Command `I` cycles automatically through `4 s` of **`DAC=8` (`dac_mid8`)** → `4 s` of **`DAC=0` (`dac_zero`)** → `4 s` of **`DAC OFF + GPIO26=LOW` (`dac_disabled_low`)** (also individually selectable via `8`, `0`, `G`), alongside `2` (Local R05 speech) and live WSS speech.

@@ -380,6 +380,29 @@ class SafeDacMapper {
 #define YARAANI_ALWAYS_INLINE inline
 #endif
 
+// DAC idle electrical clamp modes for physical LM386 noise A/B diagnostics & production silencing.
+// Production default is DisabledLow: powers down ESP32 RTC DAC2 op-amp buffer (eliminating
+// VDD3P3_RTC Wi-Fi/switching hiss on GPIO26) and drives GPIO26 OUTPUT LOW (~25 ohm GND clamp).
+enum class DacIdleMode : uint8_t {
+  DisabledLow = 0, // DAC2 disabled + GPIO26 digital OUTPUT LOW (production default)
+  DacZero = 1,     // DAC2 enabled holding code 0 (diagnostic A/B comparison)
+  DacMidpoint = 2  // DAC2 enabled holding code 8 (diagnostic A/B comparison)
+};
+
+inline const char* dacIdleModeName(DacIdleMode mode) {
+  switch (mode) {
+    case DacIdleMode::DacZero: return "dac_zero";
+    case DacIdleMode::DacMidpoint: return "dac_mid8";
+    default: return "dac_disabled_low";
+  }
+}
+
+// Smooth 16 ms (128-sample @ 8 kHz) linear fade-in envelope scaler to eliminate playback onset clicks.
+YARAANI_ALWAYS_INLINE int16_t applyFadeIn128(int16_t pcm, uint32_t sampleIndex) {
+  if (sampleIndex >= 128u) return pcm;
+  return static_cast<int16_t>((static_cast<int32_t>(pcm) * static_cast<int32_t>(sampleIndex)) >> 7);
+}
+
 // Symmetric rounding conversion from signed PCM16 [-32768..32767] to signed PCM8 [-128..127].
 // Uses +128 with arithmetic floor shift (>> 8) for BOTH positive and negative samples so zero-crossing
 // has zero asymmetric -1 LSB bias.

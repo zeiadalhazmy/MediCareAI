@@ -187,7 +187,7 @@ inline bool sendHeartbeat() {
   JsonDocument body;
   body["nodeRole"] = "audio";
   body["stationId"] = STATION_ID;
-  body["firmwareVersion"] = "0.14.4-p27b02-r04-audio";
+  body["firmwareVersion"] = "0.14.5-p27b02-r05-audio";
   body["micReady"] = true;
   body["speakerReady"] = true;
   body["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
@@ -296,7 +296,7 @@ inline bool connectDeviceAudioWs(AudioTlsClient& wsClient) {
   hello["playbackSampleRateHz"] = configuredSampleRate.load();
   hello["halfDuplex"] = true;
   hello["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
-  hello["firmwareVersion"] = "0.14.4-p27b02-r04-audio";
+  hello["firmwareVersion"] = "0.14.5-p27b02-r05-audio";
   String helloJson;
   serializeJson(hello, helloJson);
   if (!wsSendText(wsClient, helloJson)) {

@@ -1,5 +1,6 @@
 #include <Arduino.h>
 #include <driver/dac_common.h>
+#include <driver/rtc_io.h>
 #include <hal/dac_ll.h>
 #include "AudioDsp.h"
 #include "LocalSpeechClip.h"
@@ -61,10 +62,13 @@ AudioDsp::NoiseShapedDacMapper dacShaper(YARAANI_LM386_CONDITIONING_VERIFIED != 
 static AudioDsp::SpscInt8RingBuffer<4096> localBenchRing;
 
 static hw_timer_t* dacTimer = nullptr;
+static bool dacHardwareEnabled = false;
+static AudioDsp::DacIdleMode activeIdleMode = AudioDsp::DacIdleMode::DisabledLow;
 static volatile bool isrUseLocalRing = false;
 static volatile bool isrLocalFeedEnded = true;
 static volatile bool isrPlaybackRunning = false;
 static volatile bool isrPlaybackDone = false;
+static volatile uint8_t isrFadeOutRemaining = 0;
 static volatile uint8_t isrOsrShift = static_cast<uint8_t>(DacOversampleShift);
 static volatile uint8_t isrOsrFactor = static_cast<uint8_t>(DacOversampleFactor);
 static volatile int16_t isrScaleNum = 16; // 16 = 100%, 11 = ~-3 dB gentle LM386 headroom test
@@ -142,12 +146,20 @@ void IRAM_ATTR onDacTimerIsr() {
       if (isrScaleNum != 16) {
         pcm = (pcm * isrScaleNum) >> 4;
       }
-      isrCurPcm = static_cast<int16_t>(pcm);
+      // Smooth 16 ms (128-sample) onset fade-in prevents edge pop at first speech sample.
+      isrCurPcm = AudioDsp::applyFadeIn128(static_cast<int16_t>(pcm), isrInputSamplesPlayed);
       isrInputSamplesPlayed++;
+      isrFadeOutRemaining = 64; // 8 ms smooth fade-out tail ready when stream finishes
     } else if (streamEnded) {
-      isrPlaybackRunning = false;
-      isrPlaybackDone = true;
-      return;
+      if (isrFadeOutRemaining > 0 && isrCurPcm != 0) {
+        isrPrevPcm = isrCurPcm;
+        isrCurPcm = static_cast<int16_t>((static_cast<int32_t>(isrCurPcm) * 3) / 4);
+        isrFadeOutRemaining--;
+      } else {
+        isrPlaybackRunning = false;
+        isrPlaybackDone = true;
+        return;
+      }
     } else {
       // Smoothly decay toward zero during brief Wi-Fi jitter instead of clicking!
       isrPrevPcm = isrCurPcm;
@@ -183,7 +195,8 @@ void pushPreRoll(const int16_t* frame) {
   if (preRollCount < PreRollFrames) preRollCount++;
 }
 
-void rampDacTo(uint8_t fromLevel, uint8_t toLevel) {
+// Smooth, pop-free DAC bias transition (~1.5 ms per step => ~12 ms for 0 <-> 8).
+void rampDacTo(uint8_t fromLevel, uint8_t toLevel, uint16_t stepDelayUs = 1500) {
   const uint8_t maxAllowed = dacShaper.maxLevel();
   if (fromLevel > maxAllowed) fromLevel = maxAllowed;
   if (toLevel > maxAllowed) toLevel = maxAllowed;
@@ -196,8 +209,95 @@ void rampDacTo(uint8_t fromLevel, uint8_t toLevel) {
   while (cur != toLevel) {
     cur = static_cast<uint8_t>(static_cast<int>(cur) + step);
     writeDacSafe(cur);
-    delayMicroseconds(300);
+    delayMicroseconds(stepDelayUs);
   }
+}
+
+// Powers ON DAC2 strictly at 0 V (matching GPIO26 LOW) then smoothly ramps to midpoint (8)
+// without audible thump or pop. DAC timer remains stopped until caller enables it.
+void beginDacOutputForPlayback() {
+  if (!dacHardwareEnabled) {
+    digitalWrite(AudioPins::SpeakerDac, LOW);
+    pinMode(AudioPins::SpeakerDac, INPUT);
+    dac_ll_update_output_value(DAC_CHANNEL_2, 0);
+    dac_output_enable(DAC_CHANNEL_2);
+    dac_ll_rtc_sync_by_adc(false);
+    dacHardwareEnabled = true;
+    isrLastDacLevel = 0;
+    delayMicroseconds(500);
+  }
+  rampDacTo(isrLastDacLevel, dacShaper.activeMidpoint(), 1500);
+}
+
+// Applies the selected idle electrical state on GPIO 26 (always with DAC timer stopped):
+// - DisabledLow (production default): ramps smoothly to 0, powers OFF RTC DAC2 buffer, and
+//   clamps GPIO26 digital OUTPUT LOW (~25 ohm to GND) to silence LM386 completely!
+// - DacZero / DacMidpoint: diagnostic A/B modes holding DAC2 enabled at 0 or 8.
+void applyDacIdleMode(AudioDsp::DacIdleMode mode, bool announce = false) {
+  if (dacTimer) timerAlarmDisable(dacTimer);
+  isrPlaybackRunning = false;
+
+  if (mode == AudioDsp::DacIdleMode::DisabledLow) {
+    if (dacHardwareEnabled) {
+      rampDacTo(isrLastDacLevel, 0, 1500);
+      dac_ll_update_output_value(DAC_CHANNEL_2, 0);
+      dac_output_disable(DAC_CHANNEL_2);
+      dacHardwareEnabled = false;
+    }
+    rtc_gpio_deinit(static_cast<gpio_num_t>(AudioPins::SpeakerDac));
+    pinMode(AudioPins::SpeakerDac, OUTPUT);
+    digitalWrite(AudioPins::SpeakerDac, LOW);
+    isrLastDacLevel = 0;
+  } else {
+    const uint8_t target = (mode == AudioDsp::DacIdleMode::DacMidpoint)
+                               ? dacShaper.activeMidpoint()
+                               : dacShaper.idleLevel();
+    if (!dacHardwareEnabled) {
+      digitalWrite(AudioPins::SpeakerDac, LOW);
+      pinMode(AudioPins::SpeakerDac, INPUT);
+      dac_ll_update_output_value(DAC_CHANNEL_2, 0);
+      dac_output_enable(DAC_CHANNEL_2);
+      dac_ll_rtc_sync_by_adc(false);
+      dacHardwareEnabled = true;
+      isrLastDacLevel = 0;
+      delayMicroseconds(500);
+    }
+    rampDacTo(isrLastDacLevel, target, 1500);
+  }
+
+  activeIdleMode = mode;
+  if (announce) {
+    Serial.printf("[DAC] idle_mode=%s dacEnabled=%s gpio26=%s timerRunning=false maxDac=%u\n",
+                  AudioDsp::dacIdleModeName(mode),
+                  dacHardwareEnabled ? "true" : "false",
+                  dacHardwareEnabled ? "dac" : "OUTPUT_LOW",
+                  (unsigned)dacShaper.maxLevel());
+  }
+}
+
+void runIdleNoiseAbTest() {
+  halfDuplex.setPlaying(true, millis());
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+  AudioLan::setMicSpeechActive(false);
+#endif
+  vad.resetTurnPreserveNoise();
+  clearPreRoll();
+
+  Serial.println("[IDLE-AB] START: Comparing 3 idle states (4.0s each, DAC timer OFF, MAX_DAC=16)...");
+  Serial.println("[IDLE-AB] STEP 1/3: DAC ENABLED, idle=8 (midpoint) — listen for hiss...");
+  applyDacIdleMode(AudioDsp::DacIdleMode::DacMidpoint, true);
+  delay(4000);
+
+  Serial.println("[IDLE-AB] STEP 2/3: DAC ENABLED, idle=0 (zero code, DAC powered) — listen for hiss...");
+  applyDacIdleMode(AudioDsp::DacIdleMode::DacZero, true);
+  delay(4000);
+
+  Serial.println("[IDLE-AB] STEP 3/3: DAC DISABLED + GPIO26=OUTPUT LOW (GND clamp) — listen for silence...");
+  applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, true);
+  delay(4000);
+
+  Serial.println("[IDLE-AB] DONE: Staying in production default (dac_disabled_low).");
+  halfDuplex.setPlaying(false, millis());
 }
 
 void resetIsrTelemetry(bool useLocal, uint8_t osrShift, int32_t alphaNum, int16_t scaleNum) {
@@ -208,6 +308,7 @@ void resetIsrTelemetry(bool useLocal, uint8_t osrShift, int32_t alphaNum, int16_
   isrOsrShift = osrShift;
   isrOsrFactor = static_cast<uint8_t>(1u << osrShift);
   isrScaleNum = scaleNum;
+  isrFadeOutRemaining = 0;
   isrPrevPcm = 0;
   isrCurPcm = 0;
   isrSubStep = 0;
@@ -252,7 +353,7 @@ void runLocalBenchClip(const char* modeName,
   }
   if (fed >= clipLen) isrLocalFeedEnded = true;
 
-  rampDacTo(dacShaper.idleLevel(), dacShaper.activeMidpoint());
+  beginDacOutputForPlayback();
   Serial.printf("[DAC] playback_start src=%s targetDacHz=%lu osr=%ux nsAlpha=%d/16 scale=%d/16 safety=%s maxDac=%u\n",
                 modeName,
                 (unsigned long)targetDacHz,
@@ -281,7 +382,8 @@ void runLocalBenchClip(const char* modeName,
   timerAlarmDisable(dacTimer);
   isrPlaybackRunning = false;
   const uint32_t elapsedUs = micros() - playStartUs;
-  rampDacTo(isrLastDacLevel, dacShaper.idleLevel());
+  // Pop-free ramp down + disable DAC2 + clamp GPIO26 OUTPUT LOW (or active diagnostic idle mode)
+  applyDacIdleMode(activeIdleMode, false);
 
   // Restore default WSS timer rate & R04 alpha
   timerAlarmWrite(dacTimer, DacTimerTicks, true);
@@ -304,12 +406,14 @@ void runLocalBenchClip(const char* modeName,
 }
 
 void printBenchMenu() {
-  Serial.println("=== Yaraani LM386 Local Direct vs WSS Audio Benchmark (MAX_DAC=16 STRICT) ===");
-  Serial.println("  Send '1': Local Direct R03 Baseline  (32 kHz 4x, NS 15/16, StaticDRC)");
-  Serial.println("  Send '2': Local Direct R04 Improved  (64 kHz 8x, NS 12/16, VocalBP+AGC)");
-  Serial.println("  Send '3': Local Direct R04 Control   (64 kHz 8x, NS 0/16,  No Noise Shaping)");
-  Serial.println("  Send '4': Local Direct R04 Gentle-3dB(64 kHz 8x, NS 12/16, 70% drive inside 0..16)");
-  Serial.println("  Send 'A': Back-to-Back A/B Compare   (Plays R03 then pause then R04)");
+  Serial.println("=== Yaraani LM386 R05 Silence & Speech Clarity Benchmark (MAX_DAC=16 STRICT) ===");
+  Serial.println("  Send 'I': Idle Noise A/B/C Test (4s DAC=8 -> 4s DAC=0 -> 4s DAC-OFF+GPIO26=LOW)");
+  Serial.println("  Send '8': Hold Idle DAC=8 (timer OFF) | '0': Hold Idle DAC=0 | 'G': DAC-OFF + GPIO26=LOW");
+  Serial.println("  Send '1': Local Direct R03 Baseline   (32 kHz 4x, NS 15/16, StaticDRC)");
+  Serial.println("  Send '2': Local Direct R05 Production (64 kHz 8x, NS 12/16, VocalBP+AGC + Soft Ramp)");
+  Serial.println("  Send '3': Local Direct R05 Control    (64 kHz 8x, NS 0/16,  No Noise Shaping)");
+  Serial.println("  Send '4': Local Direct R05 Gentle-3dB (64 kHz 8x, NS 12/16, 70% drive inside 0..16)");
+  Serial.println("  Send 'A': Back-to-Back A/B Compare    (Plays R03 -> silent clamp -> R05)");
   Serial.println("  Send '?': Print this menu");
 }
 
@@ -319,20 +423,28 @@ void pollSerialBenchCommands() {
   if (AudioLan::isPlaybackActive()) return;
 #endif
   const int ch = Serial.read();
-  if (ch == '1') {
+  if (ch == 'I' || ch == 'i') {
+    runIdleNoiseAbTest();
+  } else if (ch == '8') {
+    applyDacIdleMode(AudioDsp::DacIdleMode::DacMidpoint, true);
+  } else if (ch == '0') {
+    applyDacIdleMode(AudioDsp::DacIdleMode::DacZero, true);
+  } else if (ch == 'G' || ch == 'g') {
+    applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, true);
+  } else if (ch == '1') {
     runLocalBenchClip("local_r03", LocalSpeechClipR03, LocalSpeechClipSamples, 2, 15, 16);
   } else if (ch == '2') {
-    runLocalBenchClip("local_r04", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 16);
+    runLocalBenchClip("local_r05", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 16);
   } else if (ch == '3') {
-    runLocalBenchClip("local_r04_nons", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 0, 16);
+    runLocalBenchClip("local_r05_nons", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 0, 16);
   } else if (ch == '4') {
-    runLocalBenchClip("local_r04_gentle", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 11);
+    runLocalBenchClip("local_r05_gentle", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 11);
   } else if (ch == 'A' || ch == 'a') {
     Serial.println("[BENCH] A/B START: Playing [A] R03 (32kHz NS15) first...");
     runLocalBenchClip("local_r03", LocalSpeechClipR03, LocalSpeechClipSamples, 2, 15, 16);
     delay(700);
-    Serial.println("[BENCH] A/B NEXT: Playing [B] R04 (64kHz VocalBP+AGC+NS12)...");
-    runLocalBenchClip("local_r04", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 16);
+    Serial.println("[BENCH] A/B NEXT: Playing [B] R05 (64kHz VocalBP+AGC+NS12 + Soft Ramp)...");
+    runLocalBenchClip("local_r05", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 16);
     Serial.println("[BENCH] A/B DONE");
   } else if (ch == '?') {
     printBenchMenu();
@@ -340,11 +452,11 @@ void pollSerialBenchCommands() {
 }
 
 void setup() {
-  // Enable DAC2 ONCE at startup with idle=0 and decouple ADC1-DAC RTC sync so mic capture
-  // never disturbs GPIO 26 DAC level!
-  dac_output_enable(DAC_CHANNEL_2);
-  dac_ll_rtc_sync_by_adc(false);
-  writeDacSafe(dacShaper.idleLevel());
+  // Start immediately in silent hardware ground-clamp idle (DAC2 OFF + GPIO26 OUTPUT LOW)
+  // so LM386 sees zero RTC DAC rail hiss at boot and between utterances!
+  dac_output_disable(DAC_CHANNEL_2);
+  dacHardwareEnabled = false;
+  applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, false);
 
   Serial.begin(115200);
   analogReadResolution(12);
@@ -360,11 +472,12 @@ void setup() {
   timerAlarmWrite(dacTimer, DacTimerTicks, true);
   timerAlarmDisable(dacTimer);
 
-  Serial.printf("Yaraani Audio Node (yaraani-audio-01) ver=0.14.4-r04 rate=%uHz dacRate=%uHz(%ux) nsAlpha=%d/16 frame=%u gain=%.1f safety=%s maxDac=%u\n",
+  Serial.printf("Yaraani Audio Node (yaraani-audio-01) ver=0.14.5-r05 rate=%uHz dacRate=%uHz(%ux) nsAlpha=%d/16 idle=%s frame=%u gain=%.1f safety=%s maxDac=%u\n",
                 (unsigned)SampleRateHz,
                 (unsigned)DacOutputRateHz,
                 (unsigned)DacOversampleFactor,
                 (int)dacShaper.alphaNum(),
+                AudioDsp::dacIdleModeName(activeIdleMode),
                 (unsigned)FrameSamples,
                 micProcessor.gain(),
                 dacShaper.safetyModeName(),
@@ -382,9 +495,20 @@ void runPlaybackStep() {
 #ifdef YARAANI_AUDIO_LAN_ENABLED
   if (!AudioLan::isPlaybackActive()) return;
 
-  // Wait briefly for initial jitter pre-buffer (~200 ms) unless stream already ended or aborted.
-  const size_t minPrebuffer = SampleRateHz / 5;
+  // Smart pre-buffer: wait up to 450 ms OR until stream ends OR >= 2.0 s buffered.
+  // Short replies (<= 3.5 s) finish Wi-Fi/TLS transfer completely BEFORE DAC2 powers on,
+  // eliminating concurrent Wi-Fi TX/RX burst noise on VDD3P3_RTC during speech playback!
+  const size_t deepPrebuffer = SampleRateHz * 2;
   const uint32_t prebufWaitStart = millis();
+  while (AudioLan::isPlaybackActive() &&
+         !AudioLan::isPlaybackAbortRequested() &&
+         AudioLan::playbackBufferedSamples() < deepPrebuffer &&
+         !AudioLan::isPlaybackStreamEnded() &&
+         !AudioDsp::elapsedMs(millis(), prebufWaitStart, 450)) {
+    delay(5);
+  }
+  // Ensure at least minimal jitter cushion (200 ms) if stream is still arriving slowly
+  const size_t minPrebuffer = SampleRateHz / 5;
   while (AudioLan::isPlaybackActive() &&
          !AudioLan::isPlaybackAbortRequested() &&
          AudioLan::playbackBufferedSamples() < minPrebuffer &&
@@ -401,6 +525,7 @@ void runPlaybackStep() {
 
   const uint32_t turnId = AudioLan::currentTurnId();
   const size_t initialBuffered = AudioLan::playbackBufferedSamples();
+  const bool fullyBufferedBeforeStart = AudioLan::isPlaybackStreamEnded();
 
   halfDuplex.setPlaying(true, millis());
   AudioLan::setMicSpeechActive(false);
@@ -410,16 +535,17 @@ void runPlaybackStep() {
   resetIsrTelemetry(false, static_cast<uint8_t>(DacOversampleShift), AudioDsp::NoiseShapedDacMapper::DefaultAlphaNum, 16);
   timerAlarmWrite(dacTimer, DacTimerTicks, true);
 
-  rampDacTo(dacShaper.idleLevel(), dacShaper.activeMidpoint());
+  beginDacOutputForPlayback();
 
   AudioLan::UplinkMessage ev{};
   ev.kind = AudioLan::MicEventKind::PlaybackStarted;
   ev.turnId = turnId;
   AudioLan::enqueueUplink(ev, 10);
 
-  Serial.printf("[DAC] playback_start src=wss turn=%lu buffered=%u targetDacHz=%u osr=%ux nsAlpha=%d/16 safety=%s maxDac=%u\n",
+  Serial.printf("[DAC] playback_start src=wss turn=%lu buffered=%u fullBuf=%s targetDacHz=%u osr=%ux nsAlpha=%d/16 safety=%s maxDac=%u\n",
                 (unsigned long)turnId,
                 (unsigned)initialBuffered,
+                fullyBufferedBeforeStart ? "true" : "false",
                 (unsigned)DacOutputRateHz,
                 (unsigned)DacOversampleFactor,
                 (int)dacShaper.alphaNum(),
@@ -439,7 +565,8 @@ void runPlaybackStep() {
   isrPlaybackRunning = false;
   const uint32_t elapsedUs = micros() - playStartUs;
 
-  rampDacTo(isrLastDacLevel, dacShaper.idleLevel());
+  // Pop-free smooth ramp down to 0, power OFF DAC2, and clamp GPIO26 OUTPUT LOW (GND)!
+  applyDacIdleMode(activeIdleMode, false);
 
   const uint32_t ticks = isrDacTicksPlayed;
   const uint32_t inSamples = isrInputSamplesPlayed;
