@@ -61,12 +61,35 @@ public static class DeviceConnectionStatus
     public const string NeverSeen = "never_seen";
 }
 
+public sealed record DeviceHardwareDiagnostics(
+    bool? MlxReady = null,
+    bool? MaxReady = null,
+    bool? DistanceReady = null,
+    bool? MicReady = null,
+    bool? SpeakerReady = null,
+    string? AudioOutputSafetyMode = null,
+    int? SampleRateHz = null,
+    long? FreeHeapBytes = null,
+    int? MaxPulseGapMs = null);
+
 public sealed record DeviceHeartbeatMetadata(
     bool? ScaleConnected = null,
     string? ScaleProtocol = null,
     bool? ScaleSupportsWeight = null,
     bool? ScaleSupportsBodyComp = null,
-    bool? ScaleSelectionRequired = null);
+    bool? ScaleSelectionRequired = null,
+    string? NodeRole = null,
+    string? StationId = null,
+    string? FirmwareVersion = null,
+    bool? MlxReady = null,
+    bool? MaxReady = null,
+    bool? DistanceReady = null,
+    bool? MicReady = null,
+    bool? SpeakerReady = null,
+    string? AudioOutputSafetyMode = null,
+    int? SampleRateHz = null,
+    long? FreeHeapBytes = null,
+    int? MaxPulseGapMs = null);
 
 public sealed record DeviceInfo(
     string DeviceId,
@@ -75,7 +98,39 @@ public sealed record DeviceInfo(
     string ConnectionStatus = DeviceConnectionStatus.NeverSeen,
     bool? ScaleConnected = null,
     string? ScaleProtocol = null,
-    IReadOnlyList<string>? ScaleCapabilities = null);
+    IReadOnlyList<string>? ScaleCapabilities = null,
+    string? NodeRole = null,
+    string? StationId = null,
+    string? FirmwareVersion = null,
+    DeviceHardwareDiagnostics? Diagnostics = null);
+
+public sealed record PhysicalStationBinding(
+    string StationId,
+    string SensorDeviceId,
+    string AudioDeviceId,
+    string? BoundUsername,
+    string LeaseMode,
+    string AudioOwnerPreference,
+    DateTimeOffset? BoundAtUtc,
+    DateTimeOffset? ExpiresAtUtc,
+    DateTimeOffset UpdatedAtUtc);
+
+public sealed record StationStatusSnapshot(
+    string StationId,
+    string SensorDeviceId,
+    string AudioDeviceId,
+    bool IsBound,
+    bool IsBoundToCurrentUser,
+    string? BoundUsername,
+    string LeaseMode,
+    DateTimeOffset? ExpiresAtUtc,
+    string AudioOwnerPreference,
+    string ActiveAudioOwner,
+    bool AudioNodeSocketConnected,
+    bool AudioFallbackToBrowser,
+    DeviceInfo? SensorNode,
+    DeviceInfo? AudioNode,
+    DateTimeOffset ServerTimeUtc);
 
 public sealed record DeviceActiveSessionSync(
     string DeviceId,
@@ -129,7 +184,9 @@ public sealed record ReadingInput(
     bool? WeightStable = null,
     string? WeightSource = null,
     BodyCompositionMetrics? BodyComposition = null,
-    string? MeasurementCycleId = null);
+    string? MeasurementCycleId = null,
+    int? DistanceMm = null,
+    string? PositioningStatus = null);
 
 public sealed record Reading(
     Guid Id,
@@ -146,7 +203,9 @@ public sealed record Reading(
     bool? WeightStable = null,
     string? WeightSource = null,
     BodyCompositionMetrics? BodyComposition = null,
-    string? MeasurementCycleId = null);
+    string? MeasurementCycleId = null,
+    int? DistanceMm = null,
+    string? PositioningStatus = null);
 
 public sealed record ExamSession(
     Guid Id,

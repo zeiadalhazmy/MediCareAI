@@ -100,7 +100,8 @@ public sealed class MqttSimulationBroker(ISimulationStore store, NetworkSecurity
                 return Task.CompletedTask;
             var reading = new Reading(Guid.NewGuid(), e.ClientId, DateTimeOffset.UtcNow,
                 input.TemperatureC, input.HeartRateBpm, input.Spo2Percent, input.ObjectDetected, "simulation", input.SessionId, input.MeasurementId,
-                input.WeightKg, input.WeightStable, input.WeightSource, input.BodyComposition, input.MeasurementCycleId);
+                input.WeightKg, input.WeightStable, input.WeightSource, input.BodyComposition, input.MeasurementCycleId,
+                input.DistanceMm, input.PositioningStatus);
             var attempt = store.TryIngest(reading, hash, ReadingValidation.Validate(input).Count == 0);
             e.Response.ReasonCode = attempt.Status switch
             {

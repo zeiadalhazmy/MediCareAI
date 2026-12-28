@@ -191,6 +191,12 @@ public sealed class RealtimeEventBus : IRealtimeEventBus
             targetOwnerUsername: reminder.OwnerUsername,
             allowLegacyAdminKey: false);
 
+    public void PublishStationEvent(string? targetOwnerUsername, object payload)
+    {
+        if (string.IsNullOrWhiteSpace(targetOwnerUsername)) return;
+        Enqueue("StationAudioEvent", payload, targetOwnerUsername, allowLegacyAdminKey: false);
+    }
+
     private void Enqueue(string method, object payload, string? targetOwnerUsername, bool allowLegacyAdminKey) =>
         _channel.Writer.TryWrite(new RealtimeEvent(method, payload, targetOwnerUsername, allowLegacyAdminKey));
 }
@@ -215,7 +221,7 @@ public sealed class RealtimeBroadcaster(
                 try
                 {
                     auth.PurgeExpiredSessions();
-                    var isOwnerScoped = evt.Method is "SessionChanged" or "ReadingReceived" or "ReminderChanged" or "ReminderDue";
+                    var isOwnerScoped = evt.Method is "SessionChanged" or "ReadingReceived" or "ReminderChanged" or "ReminderDue" or "StationAudioEvent";
                     if (isOwnerScoped)
                     {
                         var targetConnections = registry.GetAuthorizedConnectionIds(evt.TargetOwnerUsername, evt.AllowLegacyAdminKey);

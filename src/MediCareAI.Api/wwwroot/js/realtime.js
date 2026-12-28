@@ -50,6 +50,9 @@ export function createSimulationHubClient(
       hub.on('ReminderDue', (reminder) => {
         if (!stopped) handlers.onReminderDue?.(reminder);
       });
+      hub.on('StationAudioEvent', (evt) => {
+        if (!stopped) handlers.onStationAudioEvent?.(evt);
+      });
 
       hub.onreconnecting((err) => {
         if (!stopped) {

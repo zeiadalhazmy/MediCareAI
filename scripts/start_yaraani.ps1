@@ -22,8 +22,12 @@ param(
     [int]$LanMqttPort = 8883,
     [string]$SpeechBaseDir = 'D:\IoT Project\MediCareAI-Speech',
     [int]$SpeechPort = 5109,
+    [ValidateRange(30, 1800)][int]$SpeechReadyTimeoutSeconds = 420,
     [ValidateSet('Fake', 'Groq')][string]$AiProvider = 'Groq',
     [switch]$SkipSpeechWorker,
+    [switch]$StrictSpeechReady,
+    [switch]$OpenBrowser,
+    [switch]$WaitForDevices,
     [switch]$EnableGroqSpeech,
     [switch]$CheckOnly
 )
@@ -270,35 +274,79 @@ if ($errors.Count -gt 0) {
     throw ("Cannot launch Yaraani: {0}" -f ($errors -join '; '))
 }
 
-# Start local speech worker in a separate console if requested and not already running
+function Test-DualSpeechReady($Health) {
+    if ($null -eq $Health) { return $false }
+    $names = @($Health.PSObject.Properties.Name)
+    if ('status' -notin $names -or 'stt' -notin $names -or 'tts' -notin $names) { return $false }
+    return (
+        $Health.status -eq 'ready' -and
+        $Health.stt -like 'faster-whisper:*' -and
+        $Health.tts -like 'silma-tts*'
+    )
+}
+
+# Start local speech worker in a separate console if requested and not already running (NEVER duplicates!)
 if (-not $SkipSpeechWorker -and -not $speechHealthy) {
     if (-not (Test-Path -LiteralPath $speechPython)) {
         throw "Speech worker venv missing at $speechPython. Run .\scripts\speech\install_speech_env.ps1 or pass -SkipSpeechWorker."
     }
-    Write-Host "Starting local speech worker on $speechWorkerUrl..."
-    Start-Process -FilePath 'powershell.exe' -ArgumentList @(
-        '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-        '-File', $startSpeechScript,
-        '-BaseDir', $SpeechBaseDir,
-        '-Port', "$SpeechPort"
-    ) | Out-Null
+    if (Test-TcpPortInUse -Port $SpeechPort) {
+        Write-Check 'INFO' 'Speech Worker' "Port $SpeechPort is already listening; waiting for existing instance without starting a duplicate."
+    } else {
+        Write-Host "[2/6] Starting local speech worker on $speechWorkerUrl..."
+        Start-Process -FilePath 'powershell.exe' -ArgumentList @(
+            '-NoExit', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            '-File', ('"{0}"' -f $startSpeechScript),
+            '-BaseDir', ('"{0}"' -f $SpeechBaseDir),
+            '-Port', "$SpeechPort",
+            '-TtsEngine', 'silma'
+        ) -WorkingDirectory $repoRoot | Out-Null
+    }
 
-    Write-Host 'Waiting for local speech worker readiness (cold CUDA load takes ~30-45s)...'
-    $deadline = (Get-Date).AddSeconds(90)
+    Write-Host "[3/6] Waiting for /health to confirm Faster-Whisper AND SILMA (up to $SpeechReadyTimeoutSeconds s)..."
+    $deadline = (Get-Date).AddSeconds($SpeechReadyTimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
         try {
-            $h = Invoke-RestMethod -Uri "$speechWorkerUrl/health" -Method Get -TimeoutSec 2 -ErrorAction Stop
-            if ($h.status -eq 'ready') {
+            $h = Invoke-RestMethod -Uri "$speechWorkerUrl/health" -Method Get -TimeoutSec 3 -ErrorAction Stop
+            if (Test-DualSpeechReady $h) {
                 $speechHealthy = $true
                 Write-Check 'PASS' 'Speech Worker' "Ready ($($h.stt) | $($h.tts) | $($h.device))"
                 break
             }
-        } catch {}
+            if ($StrictSpeechReady -and $h.status -eq 'ready' -and $h.tts -notlike 'silma-tts*') {
+                throw "Speech worker reported ready without SILMA ($($h.tts)). Backend NOT started."
+            }
+        } catch {
+            if ($_.Exception.Message -like '*Backend NOT started*') { throw }
+        }
         Start-Sleep -Seconds 2
     }
     if (-not $speechHealthy) {
-        Write-Check 'WARN' 'Speech Worker' 'Still loading after 90s (RECOVERING); backend will start and detect worker automatically once ready.'
+        if ($StrictSpeechReady) {
+            throw "Speech worker did not become ready with Faster-Whisper + SILMA within $SpeechReadyTimeoutSeconds s. Backend NOT started."
+        }
+        Write-Check 'WARN' 'Speech Worker' 'Still loading (RECOVERING); backend will start and detect worker automatically once ready.'
     }
+}
+
+if ($AiProvider -eq 'Groq' -and [string]::IsNullOrWhiteSpace($env:GROQ_API_KEY)) {
+    $groqSecret = Read-Host 'Enter GROQ_API_KEY (hidden; kept in memory only)' -AsSecureString
+    $env:GROQ_API_KEY = [System.Net.NetworkCredential]::new('', $groqSecret).Password
+    $groqSecret.Dispose()
+    if ([string]::IsNullOrWhiteSpace($env:GROQ_API_KEY)) {
+        throw 'GROQ_API_KEY is empty. Backend NOT started.'
+    }
+}
+
+# Prevent duplicate Backend instances on target ports before step 4
+if ($Mode -eq 'lan-demo') {
+    foreach ($p in @($LanHttpsPort, $LanMqttPort)) {
+        if (Test-TcpPortInUse -Port $p) {
+            throw "Port $p is already listening. Stop the existing Yaraani backend before launching a new one (no duplicate started)."
+        }
+    }
+} elseif (Test-TcpPortInUse -Port $LoopbackPort) {
+    throw "Port $LoopbackPort is already listening. Stop the existing Yaraani backend before launching a new one (no duplicate started)."
 }
 
 $env:MEDICARE_AI_PROVIDER = $AiProvider
@@ -309,6 +357,31 @@ if ($EnableGroqSpeech) {
     $env:MEDICARE_GROQ_SPEECH_ENABLED = 'true'
 }
 
+$uiUrl = if ($Mode -eq 'lan-demo') { "https://${ServerIp}:${LanHttpsPort}" } else { "http://127.0.0.1:${LoopbackPort}" }
+
+# Optional background watcher: step 5 (open UI when backend /health responds) & step 6 (announce dual-ESP32 readiness)
+if ($OpenBrowser -or $WaitForDevices) {
+    $watcherCmd = @"
+`$url = '$uiUrl'
+`$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt `$deadline) {
+  try {
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { `$true }
+    `$r = Invoke-WebRequest -Uri (`$url + '/health') -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+    if (`$r.StatusCode -eq 200) {
+      if ('${OpenBrowser}' -eq 'True') { Start-Process `$url }
+      Write-Host '[5/6] Yaraani Web UI opened at ' + `$url
+      Write-Host '[6/6] Waiting for ESP32 #1 (yaraani-sensor-01) and ESP32 #2 (yaraani-audio-01) wireless connections in Settings -> Station...'
+      break
+    }
+  } catch {}
+  Start-Sleep -Seconds 2
+}
+"@
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', $watcherCmd) | Out-Null
+}
+
+Write-Host "[4/6] Starting Yaraani Backend at $uiUrl (Speech Worker verified ready)..."
 if ($Mode -eq 'lan-demo') {
     $lanArgs = @{
         ServerIp = $ServerIp

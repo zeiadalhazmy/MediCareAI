@@ -244,6 +244,7 @@ public interface IRealtimeEventBus
     void PublishSession(ExamSession session);
     void PublishDevice(DeviceInfo device);
     void PublishReminder(PersonalReminder reminder, bool isDueNotification = false);
+    void PublishStationEvent(string? targetOwnerUsername, object payload);
 }
 
 public sealed record IngestAttempt(IngestResult Status, Reading? StoredReading = null);
@@ -301,4 +302,8 @@ public interface ISimulationStore
 
     SymptomFollowUpCheckIn AddFollowUpCheckIn(SymptomFollowUpCheckIn checkIn);
     IReadOnlyList<SymptomFollowUpCheckIn> ListFollowUpCheckIns(string ownerUsername, int limit = 30);
+
+    PhysicalStationBinding? GetStation(string stationId);
+    IReadOnlyList<PhysicalStationBinding> ListStations();
+    PhysicalStationBinding UpsertStation(PhysicalStationBinding binding);
 }

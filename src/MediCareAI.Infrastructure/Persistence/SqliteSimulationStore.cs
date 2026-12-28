@@ -65,6 +65,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         InitializeConversationMemory(connection);
         InitializeHealthProfiles(connection);
         InitializeReminders(connection);
+        InitializeStations(connection);
     }
 
     private static void EnsureLastSeenColumn(SqliteConnection connection)
@@ -101,6 +102,63 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             alter.CommandText = "ALTER TABLE devices ADD COLUMN scale_capabilities TEXT;";
             alter.ExecuteNonQuery();
         }
+        if (!cols.Contains("node_role"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE devices ADD COLUMN node_role TEXT;";
+            alter.ExecuteNonQuery();
+        }
+        if (!cols.Contains("station_id"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE devices ADD COLUMN station_id TEXT;";
+            alter.ExecuteNonQuery();
+        }
+        if (!cols.Contains("firmware_version"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE devices ADD COLUMN firmware_version TEXT;";
+            alter.ExecuteNonQuery();
+        }
+        if (!cols.Contains("hw_diagnostics_json"))
+        {
+            using var alter = connection.CreateCommand();
+            alter.CommandText = "ALTER TABLE devices ADD COLUMN hw_diagnostics_json TEXT;";
+            alter.ExecuteNonQuery();
+        }
+    }
+
+    private static DeviceHardwareDiagnostics? DeserializeDiagnostics(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        try { return JsonSerializer.Deserialize<DeviceHardwareDiagnostics>(json); }
+        catch { return null; }
+    }
+
+    private static DeviceHardwareDiagnostics? MergeDiagnostics(
+        DeviceHardwareDiagnostics? existing,
+        DeviceHeartbeatMetadata? metadata)
+    {
+        if (metadata is null) return existing;
+        var hasAny = metadata.MlxReady.HasValue || metadata.MaxReady.HasValue || metadata.DistanceReady.HasValue ||
+                     metadata.MicReady.HasValue || metadata.SpeakerReady.HasValue ||
+                     !string.IsNullOrWhiteSpace(metadata.AudioOutputSafetyMode) ||
+                     metadata.SampleRateHz.HasValue || metadata.FreeHeapBytes.HasValue ||
+                     metadata.MaxPulseGapMs.HasValue;
+        if (!hasAny) return existing;
+        var safety = !string.IsNullOrWhiteSpace(metadata.AudioOutputSafetyMode)
+            ? metadata.AudioOutputSafetyMode.Trim()[..Math.Min(32, metadata.AudioOutputSafetyMode.Trim().Length)]
+            : existing?.AudioOutputSafetyMode;
+        return new DeviceHardwareDiagnostics(
+            metadata.MlxReady ?? existing?.MlxReady,
+            metadata.MaxReady ?? existing?.MaxReady,
+            metadata.DistanceReady ?? existing?.DistanceReady,
+            metadata.MicReady ?? existing?.MicReady,
+            metadata.SpeakerReady ?? existing?.SpeakerReady,
+            safety,
+            metadata.SampleRateHz ?? existing?.SampleRateHz,
+            metadata.FreeHeapBytes ?? existing?.FreeHeapBytes,
+            metadata.MaxPulseGapMs ?? existing?.MaxPulseGapMs);
     }
 
     private static IReadOnlyList<string>? ParseCapabilitiesCsv(string? csv)
@@ -161,7 +219,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
     public IReadOnlyList<DeviceInfo> Devices()
     {
         using var connection = Open();
-        using var cmd = Command(connection, "SELECT id,active,last_seen_utc,scale_connected,scale_protocol,scale_capabilities FROM devices ORDER BY id;");
+        using var cmd = Command(connection, "SELECT id,active,last_seen_utc,scale_connected,scale_protocol,scale_capabilities,node_role,station_id,firmware_version,hw_diagnostics_json FROM devices ORDER BY id;");
         using var reader = cmd.ExecuteReader();
         var now = DateTimeOffset.UtcNow;
         var result = new List<DeviceInfo>();
@@ -174,7 +232,11 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             bool? scaleConnected = reader.IsDBNull(3) ? null : reader.GetInt64(3) == 1;
             string? scaleProtocol = reader.IsDBNull(4) ? null : reader.GetString(4);
             var scaleCaps = reader.IsDBNull(5) ? null : ParseCapabilitiesCsv(reader.GetString(5));
-            result.Add(new DeviceInfo(deviceId, active, lastSeen, status, scaleConnected, scaleProtocol, scaleCaps));
+            string? nodeRole = reader.IsDBNull(6) ? null : reader.GetString(6);
+            string? stationId = reader.IsDBNull(7) ? null : reader.GetString(7);
+            string? firmwareVersion = reader.IsDBNull(8) ? null : reader.GetString(8);
+            var diagnostics = reader.IsDBNull(9) ? null : DeserializeDiagnostics(reader.GetString(9));
+            result.Add(new DeviceInfo(deviceId, active, lastSeen, status, scaleConnected, scaleProtocol, scaleCaps, nodeRole, stationId, firmwareVersion, diagnostics));
         }
         return result;
     }
@@ -266,7 +328,11 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             bool? existingScaleConn;
             string? existingScaleProto;
             string? existingScaleCaps;
-            using (var auth = Command(connection, "SELECT key_hash,last_seen_utc,scale_connected,scale_protocol,scale_capabilities FROM devices WHERE id=$id AND active=1;", ("$id", deviceId)))
+            string? existingNodeRole;
+            string? existingStationId;
+            string? existingFw;
+            string? existingDiagJson;
+            using (var auth = Command(connection, "SELECT key_hash,last_seen_utc,scale_connected,scale_protocol,scale_capabilities,node_role,station_id,firmware_version,hw_diagnostics_json FROM devices WHERE id=$id AND active=1;", ("$id", deviceId)))
             {
                 auth.Transaction = tx;
                 using var reader = auth.ExecuteReader();
@@ -277,6 +343,10 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                 existingScaleConn = reader.IsDBNull(2) ? null : reader.GetInt64(2) == 1;
                 existingScaleProto = reader.IsDBNull(3) ? null : reader.GetString(3);
                 existingScaleCaps = reader.IsDBNull(4) ? null : reader.GetString(4);
+                existingNodeRole = reader.IsDBNull(5) ? null : reader.GetString(5);
+                existingStationId = reader.IsDBNull(6) ? null : reader.GetString(6);
+                existingFw = reader.IsDBNull(7) ? null : reader.GetString(7);
+                existingDiagJson = reader.IsDBNull(8) ? null : reader.GetString(8);
             }
             var effectiveLastSeen = MaxUtc(existingLastSeen, seenAtUtc);
             var effectiveScaleConn = metadata?.ScaleConnected ?? existingScaleConn;
@@ -286,11 +356,26 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             var effectiveScaleCaps = metadata is not null && (metadata.ScaleSupportsWeight.HasValue || metadata.ScaleSupportsBodyComp.HasValue)
                 ? FormatCapabilitiesCsv(metadata)
                 : existingScaleCaps;
+            var effectiveNodeRole = !string.IsNullOrWhiteSpace(metadata?.NodeRole)
+                ? metadata.NodeRole.Trim()[..Math.Min(32, metadata.NodeRole.Trim().Length)]
+                : existingNodeRole;
+            var effectiveStationId = !string.IsNullOrWhiteSpace(metadata?.StationId) && StationRule.IsValidStationId(metadata.StationId.Trim())
+                ? metadata.StationId.Trim()
+                : existingStationId;
+            var effectiveFw = !string.IsNullOrWhiteSpace(metadata?.FirmwareVersion)
+                ? metadata.FirmwareVersion.Trim()[..Math.Min(64, metadata.FirmwareVersion.Trim().Length)]
+                : existingFw;
+            var mergedDiag = MergeDiagnostics(DeserializeDiagnostics(existingDiagJson), metadata);
+            var effectiveDiagJson = mergedDiag is null ? null : JsonSerializer.Serialize(mergedDiag);
 
             var metadataChanged = metadata is not null &&
                 (effectiveScaleConn != existingScaleConn ||
                  !string.Equals(effectiveScaleProto, existingScaleProto, StringComparison.Ordinal) ||
-                 !string.Equals(effectiveScaleCaps, existingScaleCaps, StringComparison.Ordinal));
+                 !string.Equals(effectiveScaleCaps, existingScaleCaps, StringComparison.Ordinal) ||
+                 !string.Equals(effectiveNodeRole, existingNodeRole, StringComparison.Ordinal) ||
+                 !string.Equals(effectiveStationId, existingStationId, StringComparison.Ordinal) ||
+                 !string.Equals(effectiveFw, existingFw, StringComparison.Ordinal) ||
+                 !string.Equals(effectiveDiagJson, existingDiagJson, StringComparison.Ordinal));
 
             if (existingLastSeen is null || effectiveLastSeen > existingLastSeen.Value || metadataChanged)
             {
@@ -299,13 +384,21 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
                     SET last_seen_utc=$seen,
                         scale_connected=$sc,
                         scale_protocol=$sp,
-                        scale_capabilities=$scap
+                        scale_capabilities=$scap,
+                        node_role=$role,
+                        station_id=$sid,
+                        firmware_version=$fw,
+                        hw_diagnostics_json=$diag
                     WHERE id=$id AND active=1;
                     """,
                     ("$seen", effectiveLastSeen.ToString("O")),
                     ("$sc", effectiveScaleConn.HasValue ? (effectiveScaleConn.Value ? 1 : 0) : DBNull.Value),
                     ("$sp", (object?)effectiveScaleProto ?? DBNull.Value),
                     ("$scap", (object?)effectiveScaleCaps ?? DBNull.Value),
+                    ("$role", (object?)effectiveNodeRole ?? DBNull.Value),
+                    ("$sid", (object?)effectiveStationId ?? DBNull.Value),
+                    ("$fw", (object?)effectiveFw ?? DBNull.Value),
+                    ("$diag", (object?)effectiveDiagJson ?? DBNull.Value),
                     ("$id", deviceId));
                 update.Transaction = tx;
                 update.ExecuteNonQuery();
@@ -317,7 +410,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             var nowForEval = effectiveLastSeen > seenAtUtc ? effectiveLastSeen : seenAtUtc;
             var status = DeviceConnectionRule.Evaluate(true, effectiveLastSeen, nowForEval, onlineWindow);
             var capsList = ParseCapabilitiesCsv(effectiveScaleCaps);
-            _events?.PublishDevice(new DeviceInfo(deviceId, true, effectiveLastSeen, status, effectiveScaleConn, effectiveScaleProto, capsList));
+            _events?.PublishDevice(new DeviceInfo(deviceId, true, effectiveLastSeen, status, effectiveScaleConn, effectiveScaleProto, capsList, effectiveNodeRole, effectiveStationId, effectiveFw, mergedDiag));
             return new DeviceActiveSessionSync(deviceId, true, effectiveLastSeen, status, seenAtUtc, activeSession, lastEndedSession, effectiveScaleConn, effectiveScaleProto, capsList);
         }
     }

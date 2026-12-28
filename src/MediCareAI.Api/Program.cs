@@ -20,6 +20,7 @@ var adminHash = KeyHash(adminKey);
 var security = NetworkSecurityConfig.Load(key => builder.Configuration[key]);
 var signalRRegistry = new SignalRSessionRegistry();
 var voiceSocketRegistry = new VoiceSocketRegistry();
+var deviceAudioRegistry = new DeviceAudioSocketRegistry();
 var auth = AppAuthService.Load(builder.Configuration, adminHash, security, hash =>
 {
     signalRRegistry.InvalidateSession(hash);
@@ -94,6 +95,7 @@ var staleReadingSeconds = Math.Clamp(builder.Configuration.GetValue<int?>("MEDIC
 builder.Services.AddSingleton(security);
 builder.Services.AddSingleton(signalRRegistry);
 builder.Services.AddSingleton(voiceSocketRegistry);
+builder.Services.AddSingleton(deviceAudioRegistry);
 builder.Services.AddSingleton(auth);
 builder.Services.AddSingleton(realtime);
 builder.Services.AddSingleton<IRealtimeEventBus>(realtime);
@@ -101,7 +103,9 @@ builder.Services.AddSingleton(store);
 builder.Services.AddSingleton(aiProvider);
 builder.Services.AddSingleton<ISpeechWorkerClient>(speechWorker);
 var healthRecordsUseCases = new HealthRecordsUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds));
-builder.Services.AddSingleton(new TelemetryUseCases(store, deviceOnlineWindow, TimeSpan.FromSeconds(staleReadingSeconds)));
+var telemetryUseCases = new TelemetryUseCases(store, deviceOnlineWindow, TimeSpan.FromSeconds(staleReadingSeconds));
+builder.Services.AddSingleton(telemetryUseCases);
+builder.Services.AddSingleton(new StationUseCases(store, telemetryUseCases));
 builder.Services.AddSingleton(new ConversationMemoryUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds)));
 builder.Services.AddSingleton(healthRecordsUseCases);
 builder.Services.AddSingleton(new RemindersAndFollowUpUseCases(store, healthRecordsUseCases, realtime));
@@ -205,6 +209,23 @@ app.Map("/ws/voice", async (
     await VoiceWebSocketEndpoint.HandleAsync(context, registry, authSvc, assistant, memory, telemetry, healthRecords, worker, speechProvider, logger);
 }).WithMetadata(new RequireRoleMetadata(AppRole.User));
 
+app.Map("/ws/device-audio", async (
+    HttpContext context,
+    DeviceAudioSocketRegistry audioRegistry,
+    ISimulationStore simStore,
+    StationUseCases stations,
+    TelemetryUseCases telemetry,
+    AssistantUseCases assistant,
+    HealthRecordsUseCases healthRecords,
+    ConversationMemoryUseCases memory,
+    ISpeechWorkerClient worker,
+    IRealtimeEventBus bus,
+    ILogger<DeviceAudioSocketRegistry> logger) =>
+{
+    await DeviceAudioWebSocketEndpoint.HandleAsync(
+        context, audioRegistry, simStore, stations, telemetry, assistant, healthRecords, memory, worker, bus, logger);
+});
+
 app.MapGet("/health", () => Results.Ok(new
 {
     status = "ready",
@@ -255,7 +276,10 @@ api.MapGet("/capabilities", () => Results.Ok(new
     healthAnalytics = true,
     healthProfile = true,
     healthReports = true,
-    measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent" }
+    dualEsp32Station = true,
+    deviceAudioWebSocket = true,
+    distancePositioning = true,
+    measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent", "weightKg" }
 }));
 
 api.MapPost("/auth/login", (HttpContext context, LoginRequest input) =>
@@ -322,8 +346,78 @@ adminOnlyGroup.MapPost("/devices", (DeviceRegistration input, TelemetryUseCases 
 
 operatorGroup.MapGet("/devices", (TelemetryUseCases telemetry) => Results.Ok(telemetry.ListDevices()));
 
-adminOnlyGroup.MapPost("/devices/{deviceId}/revoke", (string deviceId, TelemetryUseCases telemetry) =>
-    telemetry.RevokeDevice(deviceId) ? Results.NoContent() : Results.NotFound());
+adminOnlyGroup.MapPost("/devices/{deviceId}/revoke", (string deviceId, TelemetryUseCases telemetry, DeviceAudioSocketRegistry audioRegistry) =>
+{
+    if (!telemetry.RevokeDevice(deviceId)) return Results.NotFound();
+    audioRegistry.DisconnectDevice(deviceId);
+    return Results.NoContent();
+});
+
+operatorGroup.MapGet("/stations", (HttpContext context, StationUseCases stations, DeviceAudioSocketRegistry audioRegistry) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    return Results.Ok(stations.ListStationsForActor(actor, audioRegistry.IsDeviceConnected));
+});
+
+operatorGroup.MapPost("/stations/{stationId}/bind", async (
+    HttpContext context,
+    string stationId,
+    BindStationRequest? request,
+    StationUseCases stations,
+    TelemetryUseCases telemetry,
+    DeviceAudioSocketRegistry audioRegistry) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = stations.BindStation(stationId, actor, request);
+    if (!outcome.Success || outcome.Binding is null)
+        return Results.Json(new { error = outcome.Error }, statusCode: outcome.StatusCode);
+
+    var now = DateTimeOffset.UtcNow;
+    var connected = audioRegistry.IsDeviceConnected(outcome.Binding.AudioDeviceId);
+    var activeOwner = StationRule.ResolveEffectiveAudioOwner(outcome.Binding, connected, now);
+    var examActive = telemetry.ListSessions(outcome.Binding.SensorDeviceId)
+        .Any(s => string.Equals(s.Status, "active", StringComparison.OrdinalIgnoreCase));
+    await audioRegistry.NotifyStationStateAsync(outcome.Binding.AudioDeviceId, bound: true, activeOwner, examActive, context.RequestAborted);
+    var devices = telemetry.ListDevices().ToDictionary(d => d.DeviceId, StringComparer.Ordinal);
+    return Results.Ok(stations.ProjectSnapshot(outcome.Binding, actor, devices, audioRegistry.IsDeviceConnected, now));
+});
+
+operatorGroup.MapPost("/stations/{stationId}/unbind", (
+    HttpContext context,
+    string stationId,
+    StationUseCases stations,
+    DeviceAudioSocketRegistry audioRegistry) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = stations.UnbindStation(stationId, actor);
+    if (!outcome.Success)
+        return Results.Json(new { error = outcome.Error }, statusCode: outcome.StatusCode);
+    audioRegistry.DisconnectStation(stationId);
+    return Results.NoContent();
+});
+
+operatorGroup.MapPatch("/stations/{stationId}/audio-owner", async (
+    HttpContext context,
+    string stationId,
+    UpdateAudioOwnerRequest request,
+    StationUseCases stations,
+    TelemetryUseCases telemetry,
+    DeviceAudioSocketRegistry audioRegistry) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var outcome = stations.SetAudioOwnerPreference(stationId, actor, request.AudioOwnerPreference);
+    if (!outcome.Success || outcome.Binding is null)
+        return Results.Json(new { error = outcome.Error }, statusCode: outcome.StatusCode);
+
+    var now = DateTimeOffset.UtcNow;
+    var connected = audioRegistry.IsDeviceConnected(outcome.Binding.AudioDeviceId);
+    var activeOwner = StationRule.ResolveEffectiveAudioOwner(outcome.Binding, connected, now);
+    var examActive = telemetry.ListSessions(outcome.Binding.SensorDeviceId)
+        .Any(s => string.Equals(s.Status, "active", StringComparison.OrdinalIgnoreCase));
+    await audioRegistry.NotifyStationStateAsync(outcome.Binding.AudioDeviceId, bound: true, activeOwner, examActive, context.RequestAborted);
+    var devices = telemetry.ListDevices().ToDictionary(d => d.DeviceId, StringComparer.Ordinal);
+    return Results.Ok(stations.ProjectSnapshot(outcome.Binding, actor, devices, audioRegistry.IsDeviceConnected, now));
+});
 
 api.MapGet("/simulation/devices/{deviceId}/session", (HttpContext context, string deviceId, TelemetryUseCases telemetry) =>
 {
@@ -390,12 +484,23 @@ operatorGroup.MapGet("/simulation/readings/{deviceId}/history", (HttpContext con
     return history is null ? Results.NotFound() : Results.Ok(history);
 });
 
-operatorGroup.MapPost("/simulation/sessions", (HttpContext context, SessionStart input, TelemetryUseCases telemetry) =>
+operatorGroup.MapPost("/simulation/sessions", async (
+    HttpContext context,
+    SessionStart input,
+    TelemetryUseCases telemetry,
+    StationUseCases stations,
+    DeviceAudioSocketRegistry audioRegistry) =>
 {
     if (!DeviceIdRule.IsValid(input.DeviceId))
         return Results.ValidationProblem(new Dictionary<string, string[]> { ["deviceId"] = ["Invalid device ID."] });
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     var result = telemetry.StartSession(input.DeviceId!, actor.Username, input.Scope);
+    if (result.Status == SessionChange.Success && result.Session is not null)
+    {
+        var station = stations.FindStationForSensorDevice(result.Session.DeviceId);
+        if (station is not null)
+            await audioRegistry.NotifyMicSuspendedAsync(station.AudioDeviceId, suspended: true, "exam_measurement", context.RequestAborted);
+    }
     return result.Status switch
     {
         SessionChange.NotFound => Results.NotFound(),
@@ -439,16 +544,40 @@ operatorGroup.MapGet("/simulation/sessions", (HttpContext context, string? devic
     return Results.Ok(telemetry.ListSessions(deviceId, actor.Username, AllowLegacyUnownedAccess(actor)));
 });
 
-operatorGroup.MapPost("/simulation/sessions/{id:guid}/finish", (HttpContext context, Guid id, TelemetryUseCases telemetry) =>
+operatorGroup.MapPost("/simulation/sessions/{id:guid}/finish", async (
+    HttpContext context,
+    Guid id,
+    TelemetryUseCases telemetry,
+    StationUseCases stations,
+    DeviceAudioSocketRegistry audioRegistry) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
-    return SessionResponse(telemetry.EndSession(id, "completed", actor.Username, AllowLegacyUnownedAccess(actor)));
+    var ended = telemetry.EndSession(id, "completed", actor.Username, AllowLegacyUnownedAccess(actor));
+    if (ended.Status == SessionChange.Success && ended.Session is not null)
+    {
+        var station = stations.FindStationForSensorDevice(ended.Session.DeviceId);
+        if (station is not null)
+            await audioRegistry.NotifyMicSuspendedAsync(station.AudioDeviceId, suspended: false, "exam_completed", context.RequestAborted);
+    }
+    return SessionResponse(ended);
 });
 
-operatorGroup.MapPost("/simulation/sessions/{id:guid}/cancel", (HttpContext context, Guid id, TelemetryUseCases telemetry) =>
+operatorGroup.MapPost("/simulation/sessions/{id:guid}/cancel", async (
+    HttpContext context,
+    Guid id,
+    TelemetryUseCases telemetry,
+    StationUseCases stations,
+    DeviceAudioSocketRegistry audioRegistry) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
-    return SessionResponse(telemetry.EndSession(id, "cancelled", actor.Username, AllowLegacyUnownedAccess(actor)));
+    var ended = telemetry.EndSession(id, "cancelled", actor.Username, AllowLegacyUnownedAccess(actor));
+    if (ended.Status == SessionChange.Success && ended.Session is not null)
+    {
+        var station = stations.FindStationForSensorDevice(ended.Session.DeviceId);
+        if (station is not null)
+            await audioRegistry.NotifyMicSuspendedAsync(station.AudioDeviceId, suspended: false, "exam_cancelled", context.RequestAborted);
+    }
+    return SessionResponse(ended);
 });
 
 // P23 Track B, C, D, E: Strictly owner-isolated Personal Health Records, Analytics, Profile & Reports

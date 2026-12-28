@@ -1,11 +1,14 @@
 import { PRODUCT_IDENTITY } from './identity.js';
 import {
+  formatPositioningGuidanceAr,
   productAbout,
   productBrandMark,
   productHome,
   productLoginEmblem,
   productNav,
+  renderDualEsp32DiagnosticsSection,
   renderReminderPreferencesSection,
+  renderStationControlSection,
   robotStage,
   sensorIcon,
 } from './productExperience.js';
@@ -116,6 +119,10 @@ export function mountApp(root, deps = {}) {
     isSyncing: false,
 
     devices: [],
+    stations: [],
+    stationBusy: false,
+    stationError: null,
+    stationMessage: null,
     selectedDeviceId: null,
     newDeviceId: '',
     deviceValidationError: null,
@@ -3135,6 +3142,29 @@ export function mountApp(root, deps = {}) {
           void maybeAnnounceProactiveReminders(hubEpoch, [reminder.id]);
         }
       },
+      onStationAudioEvent: (evt) => {
+        if (destroyed || hubEpoch !== authEpoch || !evt) return;
+        if (state.stations.length > 0) {
+          state.stations = state.stations.map((s) =>
+            s.stationId === evt.stationId
+              ? {
+                  ...s,
+                  audioNodeSocketConnected: Boolean(evt.audioNodeSocketConnected),
+                  activeAudioOwner: evt.activeAudioOwner ?? s.activeAudioOwner,
+                  audioFallbackToBrowser: Boolean(evt.audioFallbackToBrowser),
+                }
+              : s,
+          );
+        }
+        if (productExperience && evt.activeAudioOwner === 'physical_device') {
+          if (evt.state === 'listening') state.voiceAssistantStatus = 'listening';
+          else if (evt.state === 'thinking') state.voiceAssistantStatus = 'thinking';
+          else if (evt.state === 'speaking') state.voiceAssistantStatus = 'speaking';
+          else if (evt.state === 'idle' || evt.state === 'connected') state.voiceAssistantStatus = 'ready';
+          if (evt.spokenCaption) state.voiceCaption = evt.spokenCaption;
+        }
+        render();
+      },
     });
   }
 
@@ -3903,8 +3933,12 @@ export function mountApp(root, deps = {}) {
 
       micSuspension.resume(MIC_SUSPEND_REASONS.LOGOUT);
 
-      const deviceList = await api.listDevices();
+      const [deviceList, stationList] = await Promise.all([
+        api.listDevices(),
+        api.listStations().catch(() => []),
+      ]);
       if (destroyed || opEpoch !== authEpoch) return;
+      state.stations = Array.isArray(stationList) ? stationList : [];
       state.devices = mergeDeviceLists(
         state.devices,
         deviceList,
@@ -6691,7 +6725,14 @@ export function mountApp(root, deps = {}) {
             : '';
         const trackDots = Array.from({ length: totalSteps }, (_, i) =>
           `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('');
-        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}</span><div class="product-guided-track" aria-hidden="true">${trackDots}</div>`);
+        const posCue =
+          syncedProgress.currentStepKey === 'presence' || syncedProgress.currentStepKey === 'temperature'
+            ? formatPositioningGuidanceAr(state.latestReading)
+            : null;
+        const posHtml = posCue
+          ? `<small class="product-positioning-cue">${escapeHtml(posCue.text)}</small>`
+          : '';
+        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}</span>${posHtml}<div class="product-guided-track" aria-hidden="true">${trackDots}</div>`);
       } else setHtmlIfChanged(guidance, '');
     }
     const result = root.querySelector('#product-result');
@@ -6768,17 +6809,16 @@ export function mountApp(root, deps = {}) {
     }
     const diagEl = root.querySelector('#product-speech-diagnostics');
     if (diagEl) {
-      const d = state.speechDiagnostics;
-      const m = d.lastMetrics;
-      const suspList = micSuspension.getReasons();
-      setHtmlIfChanged(diagEl, `
-        <strong>محرك الصوت الفعلي (تشخيص آمن)</strong>
-        <div>WSS: <code>${d.wssConnected ? 'connected' : 'inactive'}</code> • Mic: <code>${d.micActive ? (suspList.length ? `suspended(${suspList.join(',')})` : 'active') : 'off'}</code> • Device: <code>${escapeHtml(d.device)}</code></div>
-        <div>STT: <code>${escapeHtml(d.sttEngine)}</code></div>
-        <div>TTS: <code>${escapeHtml(d.ttsEngine)}</code></div>
-        ${m ? `<div>Latency: <code>TTFT=${m.llmTtftMs ?? '-'}ms | TTS1=${m.ttsFirstInferMs ?? '-'}ms | FirstAudio=${m.firstAudioMs ?? '-'}ms</code></div>` : ''}
-        ${d.lastFallbackReason ? `<div>Fallback: <code>${escapeHtml(d.lastFallbackReason)}</code></div>` : ''}
-      `);
+      setHtmlIfChanged(
+        diagEl,
+        renderDualEsp32DiagnosticsSection({
+          station: state.stations[0] ?? null,
+          devices: state.devices,
+          speechDiagnostics: state.speechDiagnostics,
+          suspendedReasons: micSuspension.getReasons(),
+          latestReading: state.latestReading,
+        }),
+      );
     }
     const consentSheet = root.querySelector('#product-consent-sheet');
     if (consentSheet) consentSheet.hidden = !state.voiceConsentModalOpen;
@@ -6846,6 +6886,10 @@ export function mountApp(root, deps = {}) {
                   <input type="checkbox" id="settings-captions-toggle" />
                   <span>إظهار النص المرافق لصوت ${PRODUCT_IDENTITY.publicNameAr} أثناء المحادثة.</span>
                 </label>
+              </div>
+              <div class="product-settings-section">
+                <h3>محطة يرعاني ومخرج الصوت (ESP32 #1 + #2)</h3>
+                <div id="slot-station-binding"></div>
               </div>
               <details class="settings-advanced-details">
                 <summary>خيارات متقدمة وإدارة الأجهزة والتشخيص التقني</summary>
@@ -6966,6 +7010,15 @@ export function mountApp(root, deps = {}) {
         );
         const capSettingsInput = root.querySelector('#settings-captions-toggle');
         if (capSettingsInput) capSettingsInput.checked = Boolean(state.showVoiceCaptions);
+        setHtmlIfChanged(
+          root.querySelector('#slot-station-binding'),
+          renderStationControlSection({
+            station: state.stations[0] ?? null,
+            busy: state.stationBusy,
+            error: state.stationError,
+            message: state.stationMessage,
+          }),
+        );
         // Preserve active focus inside health profile form inputs during live telemetry updates
         const activeInProfile =
           typeof document !== 'undefined' &&
@@ -7338,6 +7391,55 @@ export function mountApp(root, deps = {}) {
         state.confirmRevokeId = null;
         render();
         break;
+      case 'bind-station': {
+        const stationId = target.dataset.stationId || 'station-01';
+        state.stationBusy = true;
+        state.stationError = null;
+        state.stationMessage = null;
+        render();
+        void api
+          .bindStation(stationId, { leaseMode: 'timed_session', audioOwnerPreference: 'auto' })
+          .then((snap) => {
+            if (destroyed) return;
+            state.stations = [snap];
+            state.stationMessage = 'تم ربط محطة يرعاني بحسابك بنجاح.';
+          })
+          .catch((err) => {
+            if (!destroyed) state.stationError = err instanceof Error ? err.message : 'تعذر ربط المحطة.';
+          })
+          .finally(() => {
+            if (!destroyed) {
+              state.stationBusy = false;
+              render();
+            }
+          });
+        break;
+      }
+      case 'unbind-station': {
+        const stationId = target.dataset.stationId || 'station-01';
+        state.stationBusy = true;
+        state.stationError = null;
+        state.stationMessage = null;
+        render();
+        void api
+          .unbindStation(stationId)
+          .then(() => api.listStations().catch(() => []))
+          .then((list) => {
+            if (destroyed) return;
+            state.stations = Array.isArray(list) ? list : [];
+            state.stationMessage = 'تم فك ربط المحطة عن حسابك.';
+          })
+          .catch((err) => {
+            if (!destroyed) state.stationError = err instanceof Error ? err.message : 'تعذر فك ربط المحطة.';
+          })
+          .finally(() => {
+            if (!destroyed) {
+              state.stationBusy = false;
+              render();
+            }
+          });
+        break;
+      }
       case 'confirm-revoke':
         if (target.dataset.deviceId) void handleRevokeDevice(target.dataset.deviceId);
         break;
@@ -7542,6 +7644,29 @@ export function mountApp(root, deps = {}) {
     } else if (event.target.id === 'settings-captions-toggle') {
       state.showVoiceCaptions = Boolean(event.target.checked);
       updateProductRobot();
+    } else if (event.target.id === 'station-audio-owner-select') {
+      const stationId = event.target.dataset.stationId || 'station-01';
+      const pref = event.target.value;
+      state.stationBusy = true;
+      state.stationError = null;
+      state.stationMessage = null;
+      render();
+      void api
+        .setStationAudioOwner(stationId, pref)
+        .then((snap) => {
+          if (destroyed) return;
+          state.stations = [snap];
+          state.stationMessage = 'تم تحديث مخرج الصوت النشط بنجاح.';
+        })
+        .catch((err) => {
+          if (!destroyed) state.stationError = err instanceof Error ? err.message : 'تعذر تحديث مخرج الصوت.';
+        })
+        .finally(() => {
+          if (!destroyed) {
+            state.stationBusy = false;
+            render();
+          }
+        });
     } else if (event.target.id === 'exam-filter-type') {
       state.personalExamFilters = { ...state.personalExamFilters, examType: event.target.value };
       void loadPersonalExams(authEpoch, 1);

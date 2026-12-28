@@ -8,6 +8,51 @@ public static class DeviceIdRule
         id is not null && Regex.IsMatch(id, @"\A[A-Za-z0-9_-]{1,64}\z");
 }
 
+public static class StationRule
+{
+    public const string DefaultStationId = "station-01";
+    public const string DefaultSensorDeviceId = "yaraani-sensor-01";
+    public const string DefaultAudioDeviceId = "yaraani-audio-01";
+    public const string LeaseTimedSession = "timed_session";
+    public const string LeaseDedicatedHome = "dedicated_home_user";
+    public const string AudioOwnerAuto = "auto";
+    public const string AudioOwnerPhysical = "physical_device";
+    public const string AudioOwnerWeb = "web_client";
+
+    public static bool IsValidStationId(string? id) => DeviceIdRule.IsValid(id);
+
+    public static string NormalizeLeaseMode(string? mode) =>
+        string.Equals(mode?.Trim(), LeaseDedicatedHome, StringComparison.OrdinalIgnoreCase)
+            ? LeaseDedicatedHome
+            : LeaseTimedSession;
+
+    public static string NormalizeAudioOwnerPreference(string? pref)
+    {
+        if (string.Equals(pref?.Trim(), AudioOwnerPhysical, StringComparison.OrdinalIgnoreCase))
+            return AudioOwnerPhysical;
+        if (string.Equals(pref?.Trim(), AudioOwnerWeb, StringComparison.OrdinalIgnoreCase))
+            return AudioOwnerWeb;
+        return AudioOwnerAuto;
+    }
+
+    public static bool IsLeaseActive(PhysicalStationBinding? binding, DateTimeOffset nowUtc) =>
+        binding is not null &&
+        !string.IsNullOrWhiteSpace(binding.BoundUsername) &&
+        (binding.ExpiresAtUtc is null || binding.ExpiresAtUtc.Value > nowUtc);
+
+    public static string ResolveEffectiveAudioOwner(
+        PhysicalStationBinding? binding,
+        bool audioNodeSocketConnected,
+        DateTimeOffset nowUtc)
+    {
+        if (!IsLeaseActive(binding, nowUtc) || !audioNodeSocketConnected)
+            return AudioOwnerWeb;
+        return string.Equals(binding!.AudioOwnerPreference, AudioOwnerWeb, StringComparison.OrdinalIgnoreCase)
+            ? AudioOwnerWeb
+            : AudioOwnerPhysical;
+    }
+}
+
 public static class MeasurementIdRule
 {
     public static bool IsValid(string? id) =>
@@ -24,7 +69,9 @@ public static class MeasurementIdRule
         existing.WeightStable == incoming.WeightStable &&
         string.Equals(existing.WeightSource, incoming.WeightSource, StringComparison.Ordinal) &&
         string.Equals(existing.MeasurementCycleId, incoming.MeasurementCycleId, StringComparison.Ordinal) &&
-        Equals(existing.BodyComposition, incoming.BodyComposition);
+        Equals(existing.BodyComposition, incoming.BodyComposition) &&
+        existing.DistanceMm == incoming.DistanceMm &&
+        string.Equals(existing.PositioningStatus, incoming.PositioningStatus, StringComparison.Ordinal);
 }
 
 public static class DeviceConnectionRule
@@ -92,8 +139,14 @@ public static class ReadingValidation
         }
         if (input.MeasurementId is not null && !MeasurementIdRule.IsValid(input.MeasurementId))
             errors["measurementId"] = ["Use 1–128 ASCII letters, digits, '.', ':', '-' or '_'."];
+        if (input.DistanceMm is not null && (input.DistanceMm < 20 || input.DistanceMm > 2000))
+            errors["distanceMm"] = ["Expected 20–2000 mm or null (positioning assistance only)."];
+        if (input.PositioningStatus is not null &&
+            input.PositioningStatus is not ("too_close" or "in_range" or "too_far" or "unavailable"))
+            errors["positioningStatus"] = ["Expected too_close, in_range, too_far, or unavailable."];
         if (input.TemperatureC is null && input.HeartRateBpm is null && input.Spo2Percent is null &&
-            input.ObjectDetected is null && input.WeightKg is null && (input.BodyComposition is null || !input.BodyComposition.HasAnyMetric))
+            input.ObjectDetected is null && input.WeightKg is null && input.DistanceMm is null &&
+            (input.BodyComposition is null || !input.BodyComposition.HasAnyMetric))
             errors["measurements"] = ["Provide at least one measurement or objectDetected."];
         return errors;
     }

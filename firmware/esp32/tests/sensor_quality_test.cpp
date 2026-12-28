@@ -129,5 +129,51 @@ int main() {
   sf.observe(false, 25.0, 34.1);
   assert(!sf.estimate(1.5f, surfOut));
 
-  std::cout << "PASS P16 sensor stability, independent HR/SpO2, artifact rejection, surface filter, debounce, expiry and rollover\n";
+  // P27-B02: HC-SR04 DistanceFilter (positioning only, non-blocking echo validation, outlier rejection,
+  // No-Echo handling, and stale expiry).
+  int16_t rawMm = 0;
+  assert(!echoUsToDistanceMm(0, rawMm));
+  assert(!echoUsToDistanceMm(50, rawMm));       // < 20 mm rejected
+  assert(!echoUsToDistanceMm(25000, rawMm));    // > 2000 mm / No-Echo rejected
+  assert(echoUsToDistanceMm(1749, rawMm) && rawMm >= 299 && rawMm <= 301); // ~300 mm
+
+  DistanceFilter dist;
+  int16_t dMm = 0;
+  PositioningStatus pos = PositioningStatus::Unavailable;
+  // Build steady ~300 mm target (1749 us) -> in_range
+  dist.observeEchoUs(1000, 1749, true);
+  dist.observeEchoUs(1250, 1760, true);
+  assert(!dist.estimate(1300, dMm, pos)); // needs 3 consistent samples
+  dist.observeEchoUs(1500, 1740, true);
+  assert(dist.estimate(1600, dMm, pos));
+  assert(dMm >= 298 && dMm <= 303 && pos == PositioningStatus::InRange);
+
+  // Single multipath outlier (11000 us -> ~1886 mm) must NOT blank steady reading
+  dist.observeEchoUs(1750, 11000, true);
+  assert(dist.estimate(1800, dMm, pos) && pos == PositioningStatus::InRange);
+
+  // Single No-Echo glitch tolerated; 3 consecutive No-Echo misses clear cleanly
+  dist.observeEchoUs(2000, 0, false);
+  assert(dist.estimate(2050, dMm, pos));
+  dist.observeEchoUs(2250, 0, false);
+  dist.observeEchoUs(2500, 0, false);
+  assert(!dist.estimate(2550, dMm, pos) && pos == PositioningStatus::Unavailable);
+
+  // Too close (~100 mm -> 583 us)
+  dist.observeEchoUs(3000, 583, true);
+  dist.observeEchoUs(3250, 590, true);
+  dist.observeEchoUs(3500, 580, true);
+  assert(dist.estimate(3600, dMm, pos) && pos == PositioningStatus::TooClose);
+
+  // Too far (~700 mm -> 4082 us)
+  dist.clear();
+  dist.observeEchoUs(4000, 4082, true);
+  dist.observeEchoUs(4250, 4100, true);
+  dist.observeEchoUs(4500, 4070, true);
+  assert(dist.estimate(4600, dMm, pos) && pos == PositioningStatus::TooFar);
+
+  // Stale (> 3000 ms) clears and returns unavailable
+  assert(!dist.estimate(7600, dMm, pos) && pos == PositioningStatus::Unavailable);
+
+  std::cout << "PASS P16/P27-B02 sensor stability, HC-SR04 distance filter, independent HR/SpO2, artifact rejection, surface filter, debounce, expiry and rollover\n";
 }

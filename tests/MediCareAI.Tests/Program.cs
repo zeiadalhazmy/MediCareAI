@@ -32,7 +32,8 @@ internal static class Program
             TestP26ReminderCapacityConcurrencyAndReservation(Path.Combine(tempDir, "p26-rem.db"));
             TestP26ExamCapacityPolicyAndConcurrency(Path.Combine(tempDir, "p26-cap.db"));
             TestP27BleScaleAndWeightIntegration(Path.Combine(tempDir, "p27-scale.db"));
-            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, SQLite restart, and G0 backend fixture tests verified");
+            TestP27B02DualEsp32StationAndAudio(Path.Combine(tempDir, "p27-b02-station.db"));
+            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -576,5 +577,127 @@ internal static class Program
         telemetry.EndSession(sess3.Id, "completed", "alice");
 
         Console.WriteLine("[PASS] P27-B01 + R01 BLE scale weight, kg-only policy, BMI calculation, atomic cycle-bound body composition, dedup, and owner isolation verified");
+    }
+
+    private static void TestP27B02DualEsp32StationAndAudio(string dbPath)
+    {
+        var store = new SqliteSimulationStore(dbPath);
+        var telemetry = new TelemetryUseCases(store);
+        var stations = new StationUseCases(store, telemetry);
+
+        // 1. Register Sensor Node (#1) and Audio Node (#2) with independent credentials
+        var sensor = telemetry.RegisterDevice("yaraani-sensor-01");
+        var audio = telemetry.RegisterDevice("yaraani-audio-01");
+        Assert(sensor.Success && audio.Success && sensor.DeviceKey != audio.DeviceKey,
+            "Both ESP32 nodes must register with distinct keys");
+
+        // 2. Heartbeat metadata with hardware diagnostics (HC-SR04, LM386 bench_limited safety mode, Heap)
+        var hbSensor = telemetry.RecordHeartbeat("yaraani-sensor-01", sensor.DeviceKey, new DeviceHeartbeatMetadata(
+            ScaleConnected: true, ScaleProtocol: "ble_scale_if_fff0", ScaleSupportsWeight: true,
+            NodeRole: "sensor", StationId: "station-01", FirmwareVersion: "0.14.2-p27b02-sensor",
+            MlxReady: true, MaxReady: true, DistanceReady: true, FreeHeapBytes: 118400, MaxPulseGapMs: 42));
+        var hbAudio = telemetry.RecordHeartbeat("yaraani-audio-01", audio.DeviceKey, new DeviceHeartbeatMetadata(
+            NodeRole: "audio", StationId: "station-01", FirmwareVersion: "0.14.2-p27b02-audio",
+            MicReady: true, SpeakerReady: true, AudioOutputSafetyMode: "bench_limited", SampleRateHz: 8000, FreeHeapBytes: 142000));
+        Assert(hbSensor is not null && hbAudio is not null, "Both nodes must accept heartbeats");
+
+        // 3. HC-SR04 positioning validation (complementary to HW-511, bounds 20..2000 mm, never a clinical vital sign)
+        var invalidDist = ReadingValidation.Validate(new ReadingInput("yaraani-sensor-01", null, null, null, true, DistanceMm: 5, PositioningStatus: "too_close"));
+        Assert(invalidDist.ContainsKey("distanceMm"), "Out-of-range distanceMm (<20) must be rejected");
+        var validDist = ReadingValidation.Validate(new ReadingInput("yaraani-sensor-01", 34.1m, null, null, true, DistanceMm: 280, PositioningStatus: "in_range"));
+        Assert(validDist.Count == 0, "Valid HC-SR04 positioning reading must pass validation");
+
+        // 4. Dual-ESP32 station binding, strict cross-user isolation, and audioOwner arbitration + fallback
+        var alice = new AuthenticatedActor("alice", AppRole.User, "cookie", DateTimeOffset.UtcNow.AddHours(1));
+        var bob = new AuthenticatedActor("bob", AppRole.User, "cookie", DateTimeOffset.UtcNow.AddHours(1));
+        var admin = new AuthenticatedActor("admin", AppRole.Admin, "cookie", DateTimeOffset.UtcNow.AddHours(1));
+        var t0 = new DateTimeOffset(2026, 12, 28, 12, 0, 0, TimeSpan.Zero);
+
+        var bindAlice = stations.BindStation("station-01", alice, new BindStationRequest(
+            "yaraani-sensor-01", "yaraani-audio-01", StationRule.LeaseTimedSession, StationRule.AudioOwnerAuto, 60), t0);
+        Assert(bindAlice.Success && bindAlice.Binding?.BoundUsername == "alice", "Alice must bind station-01 cleanly");
+
+        // Bob must NOT steal Alice's active station binding or modify audioOwner
+        var stealBob = stations.BindStation("station-01", bob, new BindStationRequest(), t0.AddMinutes(5));
+        Assert(!stealBob.Success && stealBob.StatusCode == 409, "Bob must receive 409 Conflict on Alice's active station");
+        var hijackAudio = stations.SetAudioOwnerPreference("station-01", bob, StationRule.AudioOwnerWeb, t0.AddMinutes(5));
+        Assert(!hijackAudio.Success && hijackAudio.StatusCode == 403, "Bob must receive 403 on Alice's audioOwner");
+
+        // audioOwner arbitration: when Audio Node WS is connected -> physical_device; when disconnected -> web_client fallback!
+        var snapOnline = stations.ListStationsForActor(alice, id => id == "yaraani-audio-01", t0.AddMinutes(1)).Single();
+        Assert(snapOnline.ActiveAudioOwner == StationRule.AudioOwnerPhysical && !snapOnline.AudioFallbackToBrowser,
+            "Connected audio node under auto preference must own audio output");
+        var snapFallback = stations.ListStationsForActor(alice, _ => false, t0.AddMinutes(1)).Single();
+        Assert(snapFallback.ActiveAudioOwner == StationRule.AudioOwnerWeb && snapFallback.AudioFallbackToBrowser,
+            "Disconnected audio node must seamlessly fall back to web_client");
+
+        // Explicit web_client preference overrides physical device even when Audio Node is connected
+        var setWeb = stations.SetAudioOwnerPreference("station-01", alice, StationRule.AudioOwnerWeb, t0.AddMinutes(2));
+        Assert(setWeb.Success, "Alice can switch audioOwner to web_client");
+        var snapWebPref = stations.ListStationsForActor(alice, id => id == "yaraani-audio-01", t0.AddMinutes(2)).Single();
+        Assert(snapWebPref.ActiveAudioOwner == StationRule.AudioOwnerWeb && !snapWebPref.AudioFallbackToBrowser,
+            "Explicit web_client preference must route audio to browser without duplicate physical playback");
+
+        // Masking for Bob: Bob must NOT see Alice's username on the station status snapshot
+        var bobView = stations.ListStationsForActor(bob, id => id == "yaraani-audio-01", t0.AddMinutes(2)).Single();
+        Assert(bobView.IsBound && !bobView.IsBoundToCurrentUser && bobView.BoundUsername is null,
+            "Other non-admin users must not see bound owner's username");
+
+        // Timed lease expiry (after 60 min) automatically revokes active owner resolution
+        Assert(stations.ResolveActiveBoundUsername("yaraani-audio-01", "station-01", t0.AddMinutes(30)) == "alice",
+            "Active lease must resolve alice");
+        Assert(stations.ResolveActiveBoundUsername("yaraani-audio-01", "station-01", t0.AddMinutes(61)) is null,
+            "Expired lease must resolve null");
+
+        // SQLite restart persistence of station binding & hardware diagnostics
+        var restartedStore = new SqliteSimulationStore(dbPath);
+        var persistedStation = restartedStore.GetStation("station-01");
+        Assert(persistedStation is not null && persistedStation.AudioDeviceId == "yaraani-audio-01",
+            "Station binding must persist across SQLite restart");
+        var persistedAudioDev = restartedStore.Devices().Single(d => d.DeviceId == "yaraani-audio-01");
+        Assert(persistedAudioDev.NodeRole == "audio" &&
+               persistedAudioDev.Diagnostics?.AudioOutputSafetyMode == "bench_limited" &&
+               persistedAudioDev.Diagnostics?.SampleRateHz == 8000,
+            "Audio Node diagnostics must persist across SQLite restart");
+
+        // Admin unbind clears ownership
+        var unbindAdmin = stations.UnbindStation("station-01", admin, t0.AddMinutes(5));
+        Assert(unbindAdmin.Success && unbindAdmin.Binding?.BoundUsername is null, "Admin unbind must succeed");
+
+        // 5. PcmAudioProcessor: 8 kHz -> 16 kHz upsampling & 24 kHz WAV -> 8 kHz anti-aliased PCM16 conversion
+        var pcm8k = new byte[800 * 2]; // 100 ms @ 8 kHz
+        for (int i = 0; i < 800; i++)
+        {
+            var v = (short)Math.Round(12000 * Math.Sin(2 * Math.PI * 440.0 * i / 8000.0));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(pcm8k.AsSpan(i * 2, 2), v);
+        }
+        var pcm16k = PcmAudioProcessor.ResamplePcm16Mono(pcm8k, 8000, 16000);
+        Assert(pcm16k.Length == 1600 * 2, $"Expected 3200 bytes for 100ms @ 16kHz, got {pcm16k.Length}");
+
+        // Build synthetic 24 kHz mono WAV (100 ms = 2400 samples) -> convert to 8 kHz mono PCM16 (800 samples = 1600 B)
+        var dataLen = 2400 * 2;
+        var wav = new byte[44 + dataLen];
+        "RIFF"u8.CopyTo(wav.AsSpan(0, 4));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(4, 4), (uint)(36 + dataLen));
+        "WAVEfmt "u8.CopyTo(wav.AsSpan(8, 8));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(16, 4), 16);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(20, 2), 1); // PCM
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(22, 2), 1); // mono
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(24, 4), 24000);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(28, 4), 24000 * 2);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(32, 2), 2);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(wav.AsSpan(34, 2), 16);
+        "data"u8.CopyTo(wav.AsSpan(36, 4));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(wav.AsSpan(40, 4), (uint)dataLen);
+        for (int i = 0; i < 2400; i++)
+        {
+            var v = (short)Math.Round(10000 * Math.Sin(2 * Math.PI * 500.0 * i / 24000.0));
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(wav.AsSpan(44 + i * 2, 2), v);
+        }
+        Assert(PcmAudioProcessor.TryConvertWavToPcm16Mono(wav, 8000, out var down8k, out var srcRate) &&
+               srcRate == 24000 && down8k.Length == 800 * 2,
+            "24 kHz SILMA WAV must decimate cleanly to 8 kHz PCM16 mono");
+
+        Console.WriteLine("[PASS] P27-B02 Dual-ESP32 station binding, isolation, audioOwner arbitration/fallback, HC-SR04 validation, and PCM resampling verified");
     }
 }

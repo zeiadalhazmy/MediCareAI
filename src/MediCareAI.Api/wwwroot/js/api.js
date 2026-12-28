@@ -445,5 +445,20 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       request(`/api/v1/conversations/summaries/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       }),
+    listStations: () => request('/api/v1/stations'),
+    bindStation: (stationId = 'station-01', payload = {}) =>
+      request(`/api/v1/stations/${encodeURIComponent(stationId)}/bind`, {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }),
+    unbindStation: (stationId = 'station-01') =>
+      request(`/api/v1/stations/${encodeURIComponent(stationId)}/unbind`, {
+        method: 'POST',
+      }),
+    setStationAudioOwner: (stationId = 'station-01', audioOwnerPreference = 'auto') =>
+      request(`/api/v1/stations/${encodeURIComponent(stationId)}/audio-owner`, {
+        method: 'PATCH',
+        body: JSON.stringify({ audioOwnerPreference }),
+      }),
   };
 }

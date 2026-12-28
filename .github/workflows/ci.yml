@@ -25,7 +25,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if grep -En "setInsecure[[:space:]]*\(" firmware/esp32/MediCareAI/*; then
+          if grep -En "setInsecure[[:space:]]*\(" firmware/esp32/MediCareAI/* firmware/esp32/YaraaniAudioNode/*; then
             echo "ERROR: setInsecure() is forbidden in ESP32 firmware"
             exit 1
           fi
@@ -39,6 +39,8 @@ jobs:
           "$temp/indicators_test"
           g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/ble_scale_protocol_test.cpp -o "$temp/ble_scale_protocol_test"
           "$temp/ble_scale_protocol_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/audio_dsp_test.cpp -o "$temp/audio_dsp_test"
+          "$temp/audio_dsp_test"
           g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/tls_verify_test.cpp -o "$temp/tls_verify_test"
           openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=MediCareAI LAN Demo CA" \
             -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
@@ -149,6 +151,7 @@ jobs:
           /tmp/medicare-test-venv/bin/python scripts/p25_reminders_followup_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
           /tmp/medicare-test-venv/bin/python scripts/p26_reliability_capacity_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
           /tmp/medicare-test-venv/bin/python scripts/p27_ble_scale_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          /tmp/medicare-test-venv/bin/python scripts/p27_dual_esp32_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
       - name: Verify dotnet publish and standalone ASP.NET Core hosting of wwwroot
         shell: bash
         run: |

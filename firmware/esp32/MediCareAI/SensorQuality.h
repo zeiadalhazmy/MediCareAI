@@ -200,4 +200,98 @@ class PulseWindow {
   uint8_t bpmArtifacts_ = 0;
   uint8_t spo2Artifacts_ = 0;
 };
+
+// HC-SR04 ultrasonic positioning helper (complementary to HW-511 binary IR presence):
+// - Used strictly for positioning assistance ("too_close" / "in_range" / "too_far" / "unavailable").
+// - NEVER proves human presence, NEVER replaces HW-511, and NEVER auto-starts an examination.
+// - Rejects No-Echo, out-of-range (< 20 mm or > 2000 mm), single multipath spikes, and stale samples (> 3000 ms).
+enum class PositioningStatus : uint8_t {
+  Unavailable = 0,
+  TooClose = 1,
+  InRange = 2,
+  TooFar = 3
+};
+
+inline const char* positioningStatusName(PositioningStatus status) {
+  switch (status) {
+    case PositioningStatus::TooClose: return "too_close";
+    case PositioningStatus::InRange: return "in_range";
+    case PositioningStatus::TooFar: return "too_far";
+    default: return "unavailable";
+  }
+}
+
+inline bool echoUsToDistanceMm(uint32_t echoUs, int16_t& outMm) {
+  // Speed of sound ~343 m/s => 0.343 mm/us round-trip => mm = (echoUs * 343) / 2000.
+  // Valid HC-SR04 band: 20 mm (~117 us) .. 2000 mm (~11662 us).
+  if (echoUs < 115u || echoUs > 12000u) return false;
+  const uint32_t mm = (echoUs * 343u + 1000u) / 2000u;
+  if (mm < 20u || mm > 2000u) return false;
+  outMm = static_cast<int16_t>(mm);
+  return true;
+}
+
+class DistanceFilter {
+ public:
+  static constexpr int16_t DefaultMinInRangeMm = 150;
+  static constexpr int16_t DefaultMaxInRangeMm = 450;
+  static constexpr uint32_t DefaultStaleMs = 3000;
+  static constexpr float DefaultMaxSpreadMm = 45.0f;
+
+  void clear() {
+    window_.clear();
+    lastValidAtMs_ = 0;
+    hasValid_ = false;
+    consecutiveMisses_ = 0;
+  }
+
+  void observeEchoUs(uint32_t nowMs, uint32_t echoUs, bool gotEcho) {
+    int16_t mm = 0;
+    if (gotEcho && echoUsToDistanceMm(echoUs, mm)) {
+      consecutiveMisses_ = 0;
+      lastValidAtMs_ = nowMs;
+      hasValid_ = true;
+      window_.push(static_cast<float>(mm));
+      return;
+    }
+    ++consecutiveMisses_;
+    if (consecutiveMisses_ >= 3) {
+      clear();
+    }
+  }
+
+  bool estimate(uint32_t nowMs,
+                int16_t& outDistanceMm,
+                PositioningStatus& outStatus,
+                int16_t minInRangeMm = DefaultMinInRangeMm,
+                int16_t maxInRangeMm = DefaultMaxInRangeMm) {
+    outDistanceMm = 0;
+    outStatus = PositioningStatus::Unavailable;
+    if (!hasValid_ || elapsed(nowMs, lastValidAtMs_, DefaultStaleMs)) {
+      clear();
+      return false;
+    }
+    float filtered = 0.0f;
+    if (!window_.estimate(DefaultMaxSpreadMm, filtered)) {
+      return false;
+    }
+    const int16_t mm = static_cast<int16_t>(lroundf(filtered));
+    if (mm < 20 || mm > 2000) return false;
+    outDistanceMm = mm;
+    if (mm < minInRangeMm) outStatus = PositioningStatus::TooClose;
+    else if (mm > maxInRangeMm) outStatus = PositioningStatus::TooFar;
+    else outStatus = PositioningStatus::InRange;
+    return true;
+  }
+
+  bool hasRecentEcho(uint32_t nowMs) const {
+    return hasValid_ && !elapsed(nowMs, lastValidAtMs_, DefaultStaleMs);
+  }
+
+ private:
+  Window<5> window_;
+  uint32_t lastValidAtMs_ = 0;
+  bool hasValid_ = false;
+  uint8_t consecutiveMisses_ = 0;
+};
 } // namespace SensorQuality

@@ -3432,3 +3432,68 @@ test('P27-B01: Arabic weight voice intents, guided weight exam mic isolation, kg
     assert.equal(g.progress().results.bodyComposition, undefined);
   }
 });
+
+test('P27-B02: Dual-ESP32 station controls, separate technical diagnostics, audioOwner fallback, and complementary HC-SR04 positioning cues', async () => {
+  const {
+    formatPositioningGuidanceAr,
+    renderStationControlSection,
+    renderDualEsp32DiagnosticsSection,
+  } = await import('../../src/MediCareAI.Api/wwwroot/js/productExperience.js');
+
+  // 1. Complementary HC-SR04 positioning cues (never replaces HW-511 or claims human presence)
+  assert.equal(formatPositioningGuidanceAr(null), null);
+  assert.equal(formatPositioningGuidanceAr({ positioningStatus: 'unavailable', distanceMm: null }), null);
+  assert.match(formatPositioningGuidanceAr({ positioningStatus: 'too_close', distanceMm: 100 }).text, /تراجع قليلًا/);
+  assert.match(formatPositioningGuidanceAr({ positioningStatus: 'too_far', distanceMm: 650 }).text, /اقترب قليلًا/);
+  assert.match(formatPositioningGuidanceAr({ positioningStatus: 'in_range', distanceMm: 280 }).text, /المسافة مناسبة/);
+
+  // 2. Station control card reflects audioOwner and seamless browser fallback when ESP32 #2 is offline
+  const fallbackHtml = renderStationControlSection({
+    station: {
+      stationId: 'station-01',
+      sensorDeviceId: 'yaraani-sensor-01',
+      audioDeviceId: 'yaraani-audio-01',
+      isBound: true,
+      isBoundToCurrentUser: true,
+      audioOwnerPreference: 'auto',
+      activeAudioOwner: 'web_client',
+      audioNodeSocketConnected: false,
+      audioFallbackToBrowser: true,
+      sensorNode: { deviceId: 'yaraani-sensor-01', active: true, connectionStatus: 'online' },
+      audioNode: { deviceId: 'yaraani-audio-01', active: true, connectionStatus: 'offline' },
+    },
+  });
+  assert.match(fallbackHtml, /يعمل الصوت تلقائيًا عبر المتصفح/);
+  assert.match(fallbackHtml, /station-audio-owner-select/);
+
+  // 3. Separate technical diagnostics shows both ESP32 boards & honest LM386 bench_limited status
+  const diagHtml = renderDualEsp32DiagnosticsSection({
+    station: {
+      stationId: 'station-01',
+      audioNodeSocketConnected: true,
+      activeAudioOwner: 'physical_device',
+      sensorNode: {
+        deviceId: 'yaraani-sensor-01',
+        active: true,
+        connectionStatus: 'online',
+        scaleConnected: true,
+        scaleProtocol: 'ble_scale_if_fff0',
+        firmwareVersion: '0.14.2-p27b02-sensor',
+        diagnostics: { mlxReady: true, maxReady: true, distanceReady: true, freeHeapBytes: 118400, maxPulseGapMs: 42 },
+      },
+      audioNode: {
+        deviceId: 'yaraani-audio-01',
+        active: true,
+        connectionStatus: 'online',
+        firmwareVersion: '0.14.2-p27b02-audio',
+        diagnostics: { micReady: true, speakerReady: true, audioOutputSafetyMode: 'bench_limited', sampleRateHz: 8000, freeHeapBytes: 142000 },
+      },
+    },
+    latestReading: { distanceMm: 280, positioningStatus: 'in_range' },
+  });
+  assert.match(diagHtml, /yaraani-sensor-01/);
+  assert.match(diagHtml, /yaraani-audio-01/);
+  assert.match(diagHtml, /bench_limited/);
+  assert.match(diagHtml, /280 mm/);
+  assert.match(diagHtml, /42 ms/);
+});

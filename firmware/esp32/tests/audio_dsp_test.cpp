@@ -1,0 +1,160 @@
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "../YaraaniAudioNode/AudioDsp.h"
+
+namespace {
+
+void testDcOffsetRemovalAndAntiClipping() {
+  AudioDsp::MicSignalProcessor proc(8.0f, 26000.0f);
+  proc.reset();
+
+  // Pure DC bias at 2048 (MAX4466 VCC/2 silence) must settle near 0 with zero clipping.
+  uint16_t dcSilent[320];
+  int16_t pcm[320];
+  for (size_t i = 0; i < 320; ++i) dcSilent[i] = 2048;
+  float rms = proc.processFrame(dcSilent, pcm, 320);
+  assert(rms < 5.0f);
+
+  // Realistic human voice sine wave (~300 Hz at 8 kHz, amplitude 500 counts around 2048)
+  uint16_t voiceFrame[320];
+  for (size_t i = 0; i < 320; ++i) {
+    const float s = 2048.0f + 500.0f * sinf(2.0f * 3.1415926f * 300.0f * static_cast<float>(i) / 8000.0f);
+    voiceFrame[i] = static_cast<uint16_t>(s);
+  }
+  const float voiceRms = proc.processFrame(voiceFrame, pcm, 320);
+  assert(voiceRms > 1500.0f && voiceRms < 20000.0f); // voice preserved cleanly!
+
+  // Extreme full-rail ADC spike (0 / 4095) must be soft-limited without integer overflow/wraparound!
+  uint16_t loudFrame[320];
+  for (size_t i = 0; i < 320; ++i) loudFrame[i] = (i % 2 == 0) ? 4095 : 0;
+  proc.processFrame(loudFrame, pcm, 320);
+  for (size_t i = 0; i < 320; ++i) {
+    assert(pcm[i] >= -32767 && pcm[i] <= 32767);
+  }
+}
+
+void testAdaptiveVadOnsetHangoverAndCap() {
+  AudioDsp::AdaptiveVad vad;
+  vad.reset();
+
+  // Ambient quiet room noise (~180 RMS) stays idle
+  for (int i = 0; i < 10; ++i) {
+    assert(vad.observeFrame(180.0f) == AudioDsp::VadAction::Idle);
+  }
+  assert(!vad.inSpeech());
+
+  // Single 40 ms click spike must NOT trigger speech onset
+  assert(vad.observeFrame(2000.0f) == AudioDsp::VadAction::Idle);
+  assert(vad.observeFrame(180.0f) == AudioDsp::VadAction::Idle);
+  assert(!vad.inSpeech());
+
+  // 3 consecutive sustained speech frames (120 ms) trigger SpeechStarted
+  assert(vad.observeFrame(1800.0f) == AudioDsp::VadAction::Idle);
+  assert(vad.observeFrame(1900.0f) == AudioDsp::VadAction::Idle);
+  assert(vad.observeFrame(2100.0f) == AudioDsp::VadAction::SpeechStarted);
+  assert(vad.inSpeech());
+
+  // Brief pause inside sentence (< 18 frames) stays in speech
+  for (int i = 0; i < 5; ++i) {
+    assert(vad.observeFrame(170.0f) == AudioDsp::VadAction::SpeechContinue);
+  }
+  assert(vad.observeFrame(1800.0f) == AudioDsp::VadAction::SpeechContinue);
+
+  // 18 consecutive silent frames close utterance cleanly with SpeechEnded
+  for (int i = 0; i < 17; ++i) {
+    assert(vad.observeFrame(160.0f) == AudioDsp::VadAction::SpeechContinue);
+  }
+  assert(vad.observeFrame(160.0f) == AudioDsp::VadAction::SpeechEnded);
+  assert(!vad.inSpeech());
+}
+
+void testHalfDuplexGateAndExamSuspension() {
+  AudioDsp::HalfDuplexGate gate;
+  gate.reset();
+  assert(gate.canCaptureMic(1000));
+
+  // Playback blocks mic immediately and enforces 350 ms post-playback reverb tail guard
+  gate.setPlaying(true, 2000);
+  assert(!gate.canCaptureMic(2100));
+  gate.setPlaying(false, 3000);
+  assert(!gate.canCaptureMic(3200)); // within 350 ms tail guard
+  assert(!gate.canCaptureMic(3349));
+  assert(gate.canCaptureMic(3350));  // tail guard expired
+
+  // Server exam_measurement suspension blocks mic independently of playback
+  gate.setServerSuspended(true);
+  assert(!gate.canCaptureMic(4000));
+  gate.setServerSuspended(false);
+  assert(gate.canCaptureMic(4100));
+
+  // User mute persists even when server resumes mic
+  gate.setUserMuted(true);
+  assert(!gate.canCaptureMic(4200));
+  gate.setUserMuted(false);
+  assert(gate.canCaptureMic(4300));
+}
+
+void testSafeDacMapperElectricalSafetyAndRingBuffer() {
+  // Default Bench-Safe Mode: MUST NEVER exceed MAX_DAC = 16 (protects unconditioned LM386!)
+  AudioDsp::SafeDacMapper safe(false);
+  assert(!safe.isConditioningVerified());
+  assert(strcmp(safe.safetyModeName(), "bench_limited") == 0);
+  assert(safe.idleLevel() == 0);
+  assert(safe.maxLevel() == 16);
+  assert(safe.mapPcm16(-32768) == 0);
+  assert(safe.mapPcm16(0) == 8);
+  assert(safe.mapPcm16(32767) == 16);
+
+  // Conditioned Mode (only when external AC coupling + voltage divider verified): capped <= 200
+  AudioDsp::SafeDacMapper cond(true, 255);
+  assert(cond.isConditioningVerified());
+  assert(strcmp(cond.safetyModeName(), "conditioned") == 0);
+  assert(cond.maxLevel() == 200);
+  assert(cond.mapPcm16(32767) == 200);
+
+  // Ring buffer FIFO integrity
+  AudioDsp::ByteRingBuffer<256> ring;
+  uint8_t in[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+  assert(ring.write(in, 10) == 10 && ring.size() == 10);
+  for (uint8_t expected = 1; expected <= 10; ++expected) {
+    uint8_t v = 0;
+    assert(ring.pop(v) && v == expected);
+  }
+  assert(ring.empty());
+}
+
+void testWsFrameCodecRoundTrip() {
+  const char* msg = "{\"type\":\"speech_start\"}";
+  const uint8_t mask[4] = {0x37, 0xFA, 0x21, 0x3D};
+  uint8_t wire[128]{};
+  const size_t n = AudioDsp::WsCodec::encodeClientFrame(
+      AudioDsp::WsCodec::OpText,
+      reinterpret_cast<const uint8_t*>(msg),
+      strlen(msg),
+      mask,
+      wire,
+      sizeof(wire));
+  assert(n == 6 + strlen(msg));
+  const auto hdr = AudioDsp::WsCodec::parseServerFrameHeader(wire, n, 1024);
+  assert(hdr.valid && hdr.fin && hdr.masked && hdr.opcode == AudioDsp::WsCodec::OpText);
+  assert(hdr.payloadLen == strlen(msg));
+  for (size_t i = 0; i < hdr.payloadLen; ++i) {
+    const char decoded = static_cast<char>(wire[hdr.headerBytes + i] ^ hdr.maskKey[i & 3u]);
+    assert(decoded == msg[i]);
+  }
+}
+
+}  // namespace
+
+int main() {
+  testDcOffsetRemovalAndAntiClipping();
+  testAdaptiveVadOnsetHangoverAndCap();
+  testHalfDuplexGateAndExamSuspension();
+  testSafeDacMapperElectricalSafetyAndRingBuffer();
+  testWsFrameCodecRoundTrip();
+  printf("audio_dsp_test: ALL PASS (P27-B02 ESP32 #2 Audio Node)\n");
+  return 0;
+}

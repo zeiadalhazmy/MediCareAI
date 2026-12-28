@@ -16,9 +16,14 @@
 #include "Mqtt5Packet.h"
 #include "TlsVerify.h"
 #include "Indicators.h"
+#include "SensorQuality.h"
 #include "BleScaleProtocol.h"
 #include "BleScaleAdapter.h"
 #include "DeviceSecrets.h"
+
+#ifndef STATION_ID
+#define STATION_ID "station-01"
+#endif
 
 namespace Lan {
 static_assert(TlsVerify::BadCertCnMismatch == MBEDTLS_X509_BADCERT_CN_MISMATCH,
@@ -34,6 +39,9 @@ struct Sample {
   bool hasHeartRate;
   bool hasSpO2;
   bool objectDetected;
+  int16_t distanceMm;
+  bool hasDistance;
+  SensorQuality::PositioningStatus positioningStatus;
   float weightKg;
   bool hasWeight;
   bool weightStable;
@@ -50,6 +58,16 @@ static std::atomic<uint32_t> sampleGeneration{0};
 static std::atomic<uint8_t> linkState{static_cast<uint8_t>(Indicators::NetworkState::Starting)};
 static std::atomic<bool> examActiveState{false};
 static std::atomic<uint32_t> completedExamSeq{0};
+static std::atomic<bool> diagMlxReady{false};
+static std::atomic<bool> diagMaxReady{false};
+static std::atomic<bool> diagDistanceReady{false};
+static std::atomic<uint32_t> diagMaxPulseGapMs{0};
+inline void updateSensorDiagnostics(bool mlxReady, bool maxReady, bool distanceReady, uint32_t maxPulseGapMs) {
+  diagMlxReady.store(mlxReady);
+  diagMaxReady.store(maxReady);
+  diagDistanceReady.store(distanceReady);
+  diagMaxPulseGapMs.store(maxPulseGapMs);
+}
 inline uint32_t generation() { return sampleGeneration.load(); }
 inline Indicators::NetworkState networkState() {
   return static_cast<Indicators::NetworkState>(linkState.load());
@@ -267,11 +285,19 @@ inline bool heartbeat(HeartbeatResult& out) {
   http.addHeader("Content-Type", "application/json");
   const auto scaleSnap = BleScaleAdapter::snapshot();
   JsonDocument hbReq;
+  hbReq["nodeRole"] = "sensor";
+  hbReq["stationId"] = STATION_ID;
+  hbReq["firmwareVersion"] = "0.14.2-p27b02-sensor";
   hbReq["scaleConnected"] = scaleSnap.connected;
   hbReq["scaleProtocol"] = BleScale::protocolName(scaleSnap.protocol);
   hbReq["scaleSupportsWeight"] = scaleSnap.supportsWeight;
   hbReq["scaleSupportsBodyComp"] = scaleSnap.supportsBodyComp;
   hbReq["scaleSelectionRequired"] = scaleSnap.selectionRequired;
+  hbReq["mlxReady"] = diagMlxReady.load();
+  hbReq["maxReady"] = diagMaxReady.load();
+  hbReq["distanceReady"] = diagDistanceReady.load();
+  hbReq["freeHeapBytes"] = ESP.getFreeHeap();
+  hbReq["maxPulseGapMs"] = diagMaxPulseGapMs.load();
   String hbBody;
   serializeJson(hbReq, hbBody);
   const int status = http.POST(hbBody);
@@ -419,6 +445,11 @@ inline String makePayload(const Sample& s, const String& session, const String& 
   else doc["heartRateBpm"] = nullptr;
   if (s.hasSpO2) doc["spo2Percent"] = s.spo2;
   else doc["spo2Percent"] = nullptr;
+  // HC-SR04 positioning assistance only (complementary to HW-511; never a clinical vital sign).
+  if (s.hasDistance && s.distanceMm >= 20 && s.distanceMm <= 2000) {
+    doc["distanceMm"] = s.distanceMm;
+    doc["positioningStatus"] = SensorQuality::positioningStatusName(s.positioningStatus);
+  }
   // Kilograms ONLY across Yaraani; never transmit pounds.
   if (s.hasWeight && BleScale::plausibleWeight(s.weightKg)) {
     doc["weightKg"] = roundf(s.weightKg * 100.0f) / 100.0f;

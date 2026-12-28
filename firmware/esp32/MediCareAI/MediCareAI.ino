@@ -21,6 +21,17 @@ constexpr uint8_t Red = Indicators::DefaultRedPin;       // GPIO 18
 constexpr uint8_t Yellow = Indicators::DefaultYellowPin; // GPIO 19
 constexpr uint8_t Blue = Indicators::DefaultBluePin;     // GPIO 23
 constexpr uint8_t Buzzer = Indicators::DefaultBuzzerPin; // GPIO 25
+// HC-SR04 positioning sensor (complementary to HW-511 on GPIO 27):
+// - TRIG on GPIO 32 (safe push-pull output, non-strapping).
+// - ECHO on GPIO 35 (input-only, non-strapping) — MANDATORY 5V->3.3V voltage divider (e.g. 1k + 2k ohm)!
+#ifndef YARAANI_HCSR04_TRIG_PIN
+#define YARAANI_HCSR04_TRIG_PIN 32
+#endif
+#ifndef YARAANI_HCSR04_ECHO_PIN
+#define YARAANI_HCSR04_ECHO_PIN 35
+#endif
+constexpr uint8_t DistanceTrig = YARAANI_HCSR04_TRIG_PIN;
+constexpr uint8_t DistanceEcho = YARAANI_HCSR04_ECHO_PIN;
 }
 
 // Indicator hardware configuration:
@@ -34,6 +45,8 @@ constexpr bool BuzzerActiveHigh = true;
 constexpr uint32_t ReportMs = 1000;
 constexpr uint32_t DiagnosticMs = 2000;
 constexpr uint32_t MaxPulseServiceGapMs = 120;
+constexpr uint32_t DistanceTriggerMs = 250;
+constexpr uint32_t DistanceEchoTimeoutUs = 25000;
 
 Adafruit_MLX90614 mlx;
 PulseOximeter pox;
@@ -41,9 +54,11 @@ PulseOximeter pox;
 bool temperatureReady = false;
 bool pulseReady = false;
 bool objectDetected = false;
+bool distanceSensorSeen = false;
 uint32_t lastReportAt = 0;
 uint32_t lastDiagnosticAt = 0;
 uint32_t lastPulseServiceAt = 0;
+uint32_t lastDistanceTriggerAt = 0;
 uint32_t maxPulseGap = 0;
 uint32_t sensorGeneration = 0;
 char serialCmdBuf[64] = {};
@@ -53,6 +68,73 @@ bool beatPending = false;
 SensorQuality::DebouncedObject objectFilter;
 SensorQuality::SurfaceFilter surfaceFilter;
 SensorQuality::PulseWindow pulseWindow;
+SensorQuality::DistanceFilter distanceFilter;
+
+// Non-blocking ISR state for HC-SR04 ECHO pulse capture (never uses blocking pulseIn()).
+portMUX_TYPE gEchoMux = portMUX_INITIALIZER_UNLOCKED;
+volatile int64_t gEchoRiseUs = 0;
+volatile uint32_t gEchoDurationUs = 0;
+volatile bool gEchoMeasuring = false;
+volatile bool gEchoCompleted = false;
+bool distancePingInFlight = false;
+int64_t distancePingTriggeredUs = 0;
+
+void IRAM_ATTR onDistanceEchoChange() {
+  const int64_t nowUs = esp_timer_get_time();
+  const bool high = digitalRead(Pins::DistanceEcho) == HIGH;
+  portENTER_CRITICAL_ISR(&gEchoMux);
+  if (high) {
+    gEchoRiseUs = nowUs;
+    gEchoMeasuring = true;
+  } else if (gEchoMeasuring) {
+    const int64_t diff = nowUs - gEchoRiseUs;
+    gEchoMeasuring = false;
+    if (diff > 0 && diff <= 60000) {
+      gEchoDurationUs = static_cast<uint32_t>(diff);
+      gEchoCompleted = true;
+    }
+  }
+  portEXIT_CRITICAL_ISR(&gEchoMux);
+}
+
+void serviceDistance(uint32_t nowMs) {
+  bool completed = false;
+  uint32_t durationUs = 0;
+  portENTER_CRITICAL(&gEchoMux);
+  if (gEchoCompleted) {
+    completed = true;
+    durationUs = gEchoDurationUs;
+    gEchoCompleted = false;
+  }
+  portEXIT_CRITICAL(&gEchoMux);
+
+  if (completed) {
+    distancePingInFlight = false;
+    distanceSensorSeen = true;
+    distanceFilter.observeEchoUs(nowMs, durationUs, true);
+  } else if (distancePingInFlight && (esp_timer_get_time() - distancePingTriggeredUs) > DistanceEchoTimeoutUs) {
+    distancePingInFlight = false;
+    portENTER_CRITICAL(&gEchoMux);
+    gEchoMeasuring = false;
+    portEXIT_CRITICAL(&gEchoMux);
+    distanceFilter.observeEchoUs(nowMs, 0, false);
+  }
+
+  if (!distancePingInFlight && elapsed(nowMs, lastDistanceTriggerAt, DistanceTriggerMs)) {
+    lastDistanceTriggerAt = nowMs;
+    portENTER_CRITICAL(&gEchoMux);
+    gEchoCompleted = false;
+    gEchoMeasuring = false;
+    portEXIT_CRITICAL(&gEchoMux);
+    digitalWrite(Pins::DistanceTrig, LOW);
+    delayMicroseconds(2);
+    digitalWrite(Pins::DistanceTrig, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(Pins::DistanceTrig, LOW);
+    distancePingInFlight = true;
+    distancePingTriggeredUs = esp_timer_get_time();
+  }
+}
 
 Indicators::HardwareConfig makeIndicatorConfig() {
   Indicators::HardwareConfig cfg{};
@@ -149,6 +231,11 @@ void reportSensors(uint32_t now) {
   // Median from up to five reports, requiring three consistent recent values.
   const bool surfaceCandidate = surfaceFilter.estimate(1.5f, filteredSurface);
 
+  // Non-blocking HC-SR04 positioning estimate (complementary to HW-511; never replaces objectDetected).
+  int16_t filteredDistanceMm = 0;
+  SensorQuality::PositioningStatus positioningStatus = SensorQuality::PositioningStatus::Unavailable;
+  const bool hasDistance = distanceFilter.estimate(now, filteredDistanceMm, positioningStatus);
+
   // Read latest non-blocking BLE scale snapshot (kg only; never blocks Core 1 MAX30100 loop).
   // Confirmed stable weight delivery is owned durably by Lan::worker()'s StableDeliveryBuffer
   // until MQTT PUBACK == 0x00, so regular 1 Hz xQueueOverwrite(samples) NEVER drops or loses it!
@@ -167,8 +254,10 @@ void reportSensors(uint32_t now) {
       uint32_t(now - scaleSnap.liveCapturedAtMs) <= ScaleFreshMs;
 
 #ifdef MEDICARE_LAN_ENABLED
+  Lan::updateSensorDiagnostics(temperatureReady, pulseReady, distanceSensorSeen && distanceFilter.hasRecentEcho(now), maxPulseGap);
   Lan::submit({millis(), sensorGeneration, filteredSurface, bpm, spo2,
                surfaceCandidate, hasBpm, hasSpo2, objectDetected,
+               filteredDistanceMm, hasDistance, positioningStatus,
                scaleSnap.liveWeightKg, hasFreshLiveWeight, false,
                0u, 0u,
                scaleSnap.protocol,
@@ -205,6 +294,13 @@ void reportSensors(uint32_t now) {
   printNumberOrNull(spo2, hasSpo2, 0);
   Serial.print(",\"objectDetected\":");
   Serial.print(objectDetected ? "true" : "false");
+  Serial.print(",\"distanceReady\":");
+  Serial.print((distanceSensorSeen && distanceFilter.hasRecentEcho(now)) ? "true" : "false");
+  Serial.print(",\"distanceMm\":");
+  printNumberOrNull(filteredDistanceMm, hasDistance, 0);
+  Serial.print(",\"positioningStatus\":\"");
+  Serial.print(SensorQuality::positioningStatusName(positioningStatus));
+  Serial.print("\"");
   Serial.print(",\"hasHeartRate\":");
   Serial.print(hasBpm ? "true" : "false");
   Serial.print(",\"hasSpO2\":");
@@ -236,6 +332,10 @@ void setup() {
   indicatorDriver.begin(makeIndicatorConfig());
   indicatorController.reset(millis());
   pinMode(Pins::Object, INPUT);
+  pinMode(Pins::DistanceTrig, OUTPUT);
+  digitalWrite(Pins::DistanceTrig, LOW);
+  pinMode(Pins::DistanceEcho, INPUT);
+  attachInterrupt(digitalPinToInterrupt(Pins::DistanceEcho), onDistanceEchoChange, CHANGE);
 
   Wire.begin(Pins::I2cSda, Pins::I2cScl);
   Wire.setClock(100000);
@@ -303,11 +403,13 @@ void loop() {
     sensorGeneration = currentGeneration;
     surfaceFilter.clear();
     pulseWindow.clear();
+    distanceFilter.clear();
     objectFilter.reset(digitalRead(Pins::Object) == LOW, millis());
   }
 #endif
   servicePulse();
   const uint32_t now = millis();
+  serviceDistance(now);
   updateIndicators(now);
   updateObject(now);
   if (elapsed(now, lastReportAt, ReportMs)) {

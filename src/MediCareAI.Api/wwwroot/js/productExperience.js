@@ -602,3 +602,187 @@ export function robotStage() {
     <div class="product-subtitle" id="product-spoken-caption" aria-live="polite"></div>
   </div>`;
 }
+
+/**
+ * Pure complementary positioning guidance from HC-SR04 (never replaces HW-511 binary IR
+ * presence, never claims human detection, and never triggers an examination automatically).
+ */
+export function formatPositioningGuidanceAr(reading) {
+  if (!reading || !reading.positioningStatus || reading.positioningStatus === 'unavailable') {
+    return null;
+  }
+  const mm = Number.isFinite(Number(reading.distanceMm)) ? Math.round(Number(reading.distanceMm)) : null;
+  const cmSuffix = mm != null ? ` (${(mm / 10).toFixed(0)} سم تقريبًا)` : '';
+  if (reading.positioningStatus === 'too_close') {
+    return {
+      status: 'too_close',
+      text: `أنت قريب جدًا من الحساس${cmSuffix}؛ تراجع قليلًا للخلف.`,
+    };
+  }
+  if (reading.positioningStatus === 'too_far') {
+    return {
+      status: 'too_far',
+      text: `أنت بعيد قليلًا عن الحساس${cmSuffix}؛ اقترب قليلًا للتموضع المناسب.`,
+    };
+  }
+  if (reading.positioningStatus === 'in_range') {
+    return {
+      status: 'in_range',
+      text: `المسافة مناسبة للتموضع أمام الحساس${cmSuffix}.`,
+    };
+  }
+  return null;
+}
+
+/**
+ * Patient-safe station pairing and audioOwner selection card in Settings.
+ */
+export function renderStationControlSection({
+  station = null,
+  busy = false,
+  error = null,
+  message = null,
+} = {}) {
+  const s = station ?? {
+    stationId: 'station-01',
+    sensorDeviceId: 'yaraani-sensor-01',
+    audioDeviceId: 'yaraani-audio-01',
+    isBound: false,
+    isBoundToCurrentUser: false,
+    audioOwnerPreference: 'auto',
+    activeAudioOwner: 'web_client',
+    audioNodeSocketConnected: false,
+    audioFallbackToBrowser: false,
+  };
+
+  const sensorOnline = s.sensorNode?.active && s.sensorNode?.connectionStatus === 'online';
+  const audioOnline = Boolean(s.audioNodeSocketConnected || (s.audioNode?.active && s.audioNode?.connectionStatus === 'online'));
+  const activeOwnerLabel =
+    s.activeAudioOwner === 'physical_device'
+      ? 'سماعة وميكروفون الروبوت (ESP32 #2)'
+      : 'سماعة وميكروفون المتصفح';
+
+  const alerts = [];
+  if (s.isBoundToCurrentUser && !sensorOnline) {
+    alerts.push('تنبيه: لوحة الحساسات (ESP32 #1) غير متصلة حاليًا — تبقى المحادثة والسجل متاحين.');
+  }
+  if (s.isBoundToCurrentUser && s.audioFallbackToBrowser) {
+    alerts.push('لوحة الصوت (ESP32 #2) غير متصلة حاليًا — يعمل الصوت تلقائيًا عبر المتصفح كمسار بديل.');
+  }
+
+  return `<div class="station-control-box" data-station-id="${escapeHtml(s.stationId)}">
+    <div class="station-status-pills">
+      <span class="pill ${sensorOnline ? 'pill-ok' : 'pill-warn'}">لوحة الحساسات: ${sensorOnline ? 'متصلة' : 'غير متصلة'}</span>
+      <span class="pill ${audioOnline ? 'pill-ok' : 'pill-neutral'}">لوحة الصوت: ${audioOnline ? 'متصلة' : 'غير متصلة (بديل المتصفح)'}</span>
+      <span class="pill pill-info">مخرج الصوت النشط: ${escapeHtml(activeOwnerLabel)}</span>
+    </div>
+    ${error ? `<div class="alert alert-danger" role="alert">${escapeHtml(error)}</div>` : ''}
+    ${message ? `<div class="alert alert-info" role="status">${escapeHtml(message)}</div>` : ''}
+    ${alerts.map((a) => `<div class="alert alert-warn" role="status">${escapeHtml(a)}</div>`).join('')}
+    <div class="station-control-actions">
+      ${
+        s.isBoundToCurrentUser
+          ? `<label class="field-group">
+              <span>اختيار مخرج الصوت (لمنع تكرار النطق بين الهاتف والروبوت)</span>
+              <select id="station-audio-owner-select" data-action="set-station-audio-owner" data-station-id="${escapeHtml(s.stationId)}" ${busy ? 'disabled' : ''}>
+                <option value="auto" ${s.audioOwnerPreference === 'auto' ? 'selected' : ''}>تلقائي (الروبوت عند اتصاله ثم المتصفح)</option>
+                <option value="physical_device" ${s.audioOwnerPreference === 'physical_device' ? 'selected' : ''}>سماعة الروبوت (ESP32 #2)</option>
+                <option value="web_client" ${s.audioOwnerPreference === 'web_client' ? 'selected' : ''}>المتصفح / الهاتف فقط</option>
+              </select>
+            </label>
+            <button type="button" class="btn btn-outline-danger btn-sm" data-action="unbind-station" data-station-id="${escapeHtml(s.stationId)}" ${busy ? 'disabled' : ''}>فك ربط المحطة عن حسابي</button>`
+          : s.isBound
+            ? `<p class="muted-text">المحطة مرتبطة حاليًا بمستخدم آخر لحماية الخصوصية.</p>`
+            : `<p class="muted-text">اربط حسابك بمحطة يرعاني لتفعيل التحدث المباشر مع الروبوت وربط قياساتك بسجلك الشخصي فقط.</p>
+               <button type="button" class="btn btn-primary btn-sm" data-action="bind-station" data-station-id="${escapeHtml(s.stationId)}" ${busy ? 'disabled' : ''}>ربط محطة يرعاني بحسابي</button>`
+      }
+    </div>
+  </div>`;
+}
+
+/**
+ * Separate technical diagnostics panel (rendered inside collapsed Settings -> Advanced Diagnostics,
+ * NEVER cluttering the patient-facing Home or Robot conversation view).
+ */
+export function renderDualEsp32DiagnosticsSection({
+  station = null,
+  devices = [],
+  speechDiagnostics = {},
+  suspendedReasons = [],
+  latestReading = null,
+} = {}) {
+  const sensorNode =
+    station?.sensorNode ??
+    devices.find((d) => d.nodeRole === 'sensor' || d.deviceId === 'yaraani-sensor-01') ??
+    null;
+  const audioNode =
+    station?.audioNode ??
+    devices.find((d) => d.nodeRole === 'audio' || d.deviceId === 'yaraani-audio-01') ??
+    null;
+
+  const sDiag = sensorNode?.diagnostics ?? {};
+  const aDiag = audioNode?.diagnostics ?? {};
+  const m = speechDiagnostics?.lastMetrics;
+
+  const sensorOnline = Boolean(sensorNode?.active && sensorNode?.connectionStatus === 'online');
+  const audioOnline = Boolean(station?.audioNodeSocketConnected || (audioNode?.active && audioNode?.connectionStatus === 'online'));
+  const safetyMode = aDiag.audioOutputSafetyMode ?? 'unknown';
+  const safetyText =
+    safetyMode === 'conditioned'
+      ? 'conditioned (دائرة تهيئة LM386 مؤكدة)'
+      : safetyMode === 'bench_limited'
+        ? 'bench_limited (وضع اختبار آمن MAX_DAC=16 — بانتظار دائرة اقتران AC ومقسم الجهد)'
+        : 'غير مُبلَّغ بعد';
+
+  const distText =
+    latestReading?.distanceMm != null
+      ? `${latestReading.distanceMm} mm (${escapeHtml(latestReading.positioningStatus || 'unavailable')})`
+      : sDiag.distanceReady === true
+        ? 'جاهز (بانتظار قراءة)'
+        : sDiag.distanceReady === false
+          ? 'غير متاح / No Echo'
+          : 'غير مُبلَّغ';
+
+  return `
+    <strong>التشخيص التقني للوحين ESP32 ومحرك الصوت</strong>
+    <div class="diag-board-block">
+      <div><strong>ESP32 #1 — لوحة الحساسات (<code>${escapeHtml(sensorNode?.deviceId || 'yaraani-sensor-01')}</code>):</strong>
+        <code>${sensorOnline ? 'online' : (sensorNode?.connectionStatus || 'never_seen')}</code>
+        ${sensorNode?.firmwareVersion ? ` • FW: <code>${escapeHtml(sensorNode.firmwareVersion)}</code>` : ''}
+      </div>
+      <div>MLX90614: <code>${sDiag.mlxReady === true ? 'ready' : sDiag.mlxReady === false ? 'fault' : 'n/a'}</code> •
+        MAX30100: <code>${sDiag.maxReady === true ? 'ready' : sDiag.maxReady === false ? 'fault' : 'n/a'}</code> •
+        HC-SR04: <code>${distText}</code>
+      </div>
+      <div>BLE Scale: <code>${sensorNode?.scaleConnected === true ? `connected (${escapeHtml(sensorNode.scaleProtocol || 'verified')})` : sensorNode?.scaleConnected === false ? 'disconnected' : 'n/a'}</code> •
+        Heap: <code>${sDiag.freeHeapBytes != null ? `${sDiag.freeHeapBytes} B` : 'n/a'}</code> •
+        maxPulseGapMs: <code>${sDiag.maxPulseGapMs != null ? `${sDiag.maxPulseGapMs} ms` : 'n/a'}</code>
+      </div>
+    </div>
+    <div class="diag-board-block">
+      <div><strong>ESP32 #2 — لوحة الصوت (<code>${escapeHtml(audioNode?.deviceId || 'yaraani-audio-01')}</code>):</strong>
+        <code>${audioOnline ? 'online' : (audioNode?.connectionStatus || 'never_seen')}</code> •
+        WSS /ws/device-audio: <code>${station?.audioNodeSocketConnected ? 'connected' : 'disconnected'}</code>
+        ${audioNode?.firmwareVersion ? ` • FW: <code>${escapeHtml(audioNode.firmwareVersion)}</code>` : ''}
+      </div>
+      <div>MAX4466 (GPIO34): <code>${aDiag.micReady === true ? 'ready' : 'n/a'}</code> •
+        LM386 (GPIO26): <code>${aDiag.speakerReady === true ? 'ready' : 'n/a'}</code> •
+        Rate: <code>${aDiag.sampleRateHz ? `${aDiag.sampleRateHz} Hz` : 'n/a'}</code> •
+        Heap: <code>${aDiag.freeHeapBytes != null ? `${aDiag.freeHeapBytes} B` : 'n/a'}</code>
+      </div>
+      <div>LM386 Safety: <code>${escapeHtml(safetyText)}</code> •
+        audioOwner: <code>${escapeHtml(station?.activeAudioOwner || 'web_client')}</code>
+      </div>
+    </div>
+    <div class="diag-board-block">
+      <div><strong>محرك الصوت على الخادم:</strong>
+        WSS: <code>${speechDiagnostics?.wssConnected ? 'connected' : 'inactive'}</code> •
+        Mic: <code>${speechDiagnostics?.micActive ? (suspendedReasons.length ? `suspended(${escapeHtml(suspendedReasons.join(','))})` : 'active') : 'off'}</code> •
+        Device: <code>${escapeHtml(speechDiagnostics?.device || 'none')}</code>
+      </div>
+      <div>STT: <code>${escapeHtml(speechDiagnostics?.sttEngine || 'unknown')}</code> • TTS: <code>${escapeHtml(speechDiagnostics?.ttsEngine || 'unknown')}</code></div>
+      ${m ? `<div>Latency: <code>TTFT=${m.llmTtftMs ?? '-'}ms | TTS1=${m.ttsFirstInferMs ?? '-'}ms | FirstAudio=${m.firstAudioMs ?? '-'}ms</code></div>` : ''}
+      ${speechDiagnostics?.lastFallbackReason ? `<div>Fallback: <code>${escapeHtml(speechDiagnostics.lastFallbackReason)}</code></div>` : ''}
+    </div>
+  `;
+}
