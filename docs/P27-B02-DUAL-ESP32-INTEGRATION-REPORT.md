@@ -85,14 +85,20 @@
   - Adds Settings -> **محطة يرعاني ومخرج الصوت** card (`bind-station`, `unbind-station`, `audioOwner` selector, automatic browser fallback notice).
   - Adds separate collapsed **التشخيص التقني للوحين ESP32 ومحرك الصوت** diagnostics showing both boards, sensors, HC-SR04, BLE scale, MAX4466, LM386 `bench_limited` warning, Heap, and `maxPulseGapMs`.
   - Shows complementary HC-SR04 positioning cues during active presence/temperature steps without replacing HW-511 or auto-starting exams.
-- **Unified Double-Click Launcher:**
-  - **[Launch-Yaraani.bat](file:///D:/IoT%20Project/MediCareAI/Launch-Yaraani.bat)** invokes **[scripts/start_yaraani.ps1](file:///D:/IoT%20Project/MediCareAI/scripts/start_yaraani.ps1)** enforcing the mandatory 6-step order:
-    1. Environment, port, TLS cert, and read-only GPU check (never kills Ollama or external processes; never prints secrets; prevents duplicate services).
-    2. Start or reuse local Speech Worker (`http://127.0.0.1:5109`).
-    3. Strictly wait for `/health` confirming **BOTH** `faster-whisper:*` AND `silma-tts*` before proceeding.
-    4. Start ASP.NET Core Backend only after Speech Worker is verified ready.
-    5. Open Yaraani Web UI automatically once Backend `/health` responds.
-    6. Monitor wireless connection of both ESP32 boards (`yaraani-sensor-01` & `yaraani-audio-01`).
+- **Unified Double-Click Launcher (11-Step Automated Orchestrator):**
+  - **[Launch-Yaraani.bat](file:///D:/IoT%20Project/MediCareAI/Launch-Yaraani.bat)** invokes **[scripts/yaraani_dual_esp32_orchestrator.ps1](file:///D:/IoT%20Project/MediCareAI/scripts/yaraani_dual_esp32_orchestrator.ps1)** enforcing all 11 steps automatically without opening Arduino IDE or starting services manually:
+    1. Checks `arduino-cli` (or verified installed `arduino-builder.exe` + `esptool.exe 4.5.1` + ESP32 Core `2.0.17`), `.NET 10 SDK`, libraries, LAN IP/CIDR, existing TLS certs & SQLite DB, Speech venv, and read-only GPU VRAM (never kills Ollama).
+    2. Verifies `DeviceSecrets.h` / `AudioSecrets.h` gitignore isolation, preserves existing `DeviceSecrets.h`/`ca.pem`/`demo.db`, detects the active Sensor `DEVICE_ID`, and computes firmware source hashes.
+    3. Inspects `COM5` (Sensor Node) & `COM13` (Audio Node) USB serial ports and verifies ESP32 Classic chip identity & MAC via `esptool.exe chip_id` (blocking swapped cables or non-Classic chips).
+    4. Prints the complete wiring & electrical safety review table (HC-SR04 5V→3.3V divider on GPIO 35; LM386 `bench_limited MAX_DAC=16` on GPIO 26).
+    5. On first-time setup (or explicit `Launch-Yaraani.bat --reflash`), builds & flashes both boards automatically after **one explicit `[Y/N]` user confirmation** and records verified hashes/MACs in `%LOCALAPPDATA%\MediCareAI\lan-<IP>\esp32-flash-state.json`.
+    6. Skips compiling and flashing automatically on all subsequent double-click launches.
+    7. Starts or reuses Local Speech Worker (`Faster-Whisper` + `SILMA`) without duplicates.
+    8. Waits strictly for `/health` confirming **BOTH** `faster-whisper:*` AND `silma-tts*` before starting Backend.
+    9. Starts ASP.NET Core Backend + MQTT TLS `8883` using existing certs/DB and in-memory credentials (zero printed secrets, zero duplicate instances).
+    10. Waits for Backend `/health` (verified with `--cacert ca.pem`) and opens Yaraani Web UI automatically.
+    11. Provisions `yaraani-audio-01` & `AudioSecrets.h` on first setup if missing, then polls live wireless status of ESP32 #1 (`MLX90614`, `MAX30100`, `HC-SR04`, BLE scale, Heap, `maxPulseGapMs`) and ESP32 #2 (`WSS /ws/device-audio`, `MAX4466`, `LM386` safety mode, `audioOwner`, browser fallback).
+  - Supports flags: `Launch-Yaraani.bat --check-only` (read-only pre-flight), `--reflash` (force re-flash), `--skip-flash` (runtime only).
 
 ---
 
