@@ -374,26 +374,50 @@ class SafeDacMapper {
   uint8_t maxDac_ = BenchSafeMaxDac;
 };
 
+#if defined(__GNUC__) || defined(__clang__)
+#define YARAANI_ALWAYS_INLINE inline __attribute__((always_inline))
+#else
+#define YARAANI_ALWAYS_INLINE inline
+#endif
+
+// Symmetric rounding conversion from signed PCM16 [-32768..32767] to signed PCM8 [-128..127].
+// Uses +128 with arithmetic floor shift (>> 8) for BOTH positive and negative samples so zero-crossing
+// has zero asymmetric -1 LSB bias.
+YARAANI_ALWAYS_INLINE int8_t quantizePcm16ToInt8(int16_t sample) {
+  int32_t q = (static_cast<int32_t>(sample) + 128) >> 8;
+  if (q > 127) q = 127;
+  else if (q < -128) q = -128;
+  return static_cast<int8_t>(q);
+}
+
 // Pure-integer Q12 1st-order error-diffusion noise shaper for LM386-safe oversampled DAC output.
-// Strictly preserves MAX_DAC=16 (bench_limited) while pushing 4-bit quantization noise out of the
-// 300-3400 Hz speech band when driven at 32 kHz (4x oversampling from 8 kHz PCM), improving
-// in-band SQNR from ~12.7 dB to ~26.0 dB with zero floating-point ops and dead-silent midpoint=8.
+// Strictly preserves MAX_DAC=16 (bench_limited) while pushing 4-bit quantization noise above
+// human hearing (>16 kHz) when driven at 64 kHz (8x oversampling from 8 kHz PCM) with default
+// alpha=12/16 (0.75): empirically measured 28.87 dB in-band SQNR and -20.49 dB audible hiss
+// (-8.6 dB quieter than 32 kHz R03) with zero floating-point ops and dead-silent midpoint=8.
 class NoiseShapedDacMapper {
  public:
+  static constexpr int32_t DefaultAlphaNum = 12; // 12/16 = 0.75 (optimal @ 64 kHz for unfiltered LM386)
+
   explicit NoiseShapedDacMapper(bool hardwareConditioningVerified = false,
-                                uint8_t conditionedMaxDac = 160)
-      : base_(hardwareConditioningVerified, conditionedMaxDac), errQ12_(0) {}
+                                uint8_t conditionedMaxDac = 160,
+                                int32_t alphaNum = DefaultAlphaNum)
+      : base_(hardwareConditioningVerified, conditionedMaxDac),
+        alphaNum_(clampAlpha(alphaNum)),
+        errQ12_(0) {}
 
   void reset() { errQ12_ = 0; }
 
+  void setAlphaNum(int32_t alphaNum) { alphaNum_ = clampAlpha(alphaNum); }
+  int32_t alphaNum() const { return alphaNum_; }
+
   // Maps signed PCM16 [-32768..32767] into strictly clamped [0..maxLevel()] using Q12 error diffusion.
-  // Safe to invoke from IRAM hardware timer ISR (pure integer arithmetic, zero heap/float/flash).
-  inline uint8_t mapPcm16(int16_t sample) {
+  // Guaranteed IRAM-inlined when called from the 64 kHz hardware timer ISR (pure integer, zero float/flash).
+  YARAANI_ALWAYS_INLINE uint8_t mapPcm16(int16_t sample) {
     const int32_t maxDac = static_cast<int32_t>(base_.maxLevel());
-    // Map [-32768..32767] -> [0 .. maxDac * 4096] accurately centered at (maxDac/2)*4096 for sample=0.
-    // Using shifted = sample + 32768 (0..65535); (shifted * maxDac + 8) >> 4 maps 32768 -> maxDac * 2048!
     const int32_t shifted = static_cast<int32_t>(sample) + 32768;
-    const int32_t targetQ12 = ((shifted * maxDac) >> 4) + ((errQ12_ * 15) / 16);
+    const int32_t fb = alphaNum_ > 0 ? ((errQ12_ * alphaNum_) / 16) : 0;
+    const int32_t targetQ12 = ((shifted * maxDac) >> 4) + fb;
     int32_t q = (targetQ12 + 2048) >> 12;
     if (q < 0) q = 0;
     else if (q > maxDac) q = maxDac;
@@ -405,14 +429,19 @@ class NoiseShapedDacMapper {
     return static_cast<uint8_t>(q);
   }
 
-  uint8_t idleLevel() const { return base_.idleLevel(); }
-  uint8_t activeMidpoint() const { return base_.activeMidpoint(); }
-  uint8_t maxLevel() const { return base_.maxLevel(); }
+  YARAANI_ALWAYS_INLINE uint8_t idleLevel() const { return base_.idleLevel(); }
+  YARAANI_ALWAYS_INLINE uint8_t activeMidpoint() const { return base_.activeMidpoint(); }
+  YARAANI_ALWAYS_INLINE uint8_t maxLevel() const { return base_.maxLevel(); }
   bool isConditioningVerified() const { return base_.isConditioningVerified(); }
   const char* safetyModeName() const { return base_.safetyModeName(); }
 
  private:
+  static int32_t clampAlpha(int32_t a) {
+    return a < 0 ? 0 : (a > 15 ? 15 : a);
+  }
+
   SafeDacMapper base_;
+  int32_t alphaNum_ = DefaultAlphaNum;
   int32_t errQ12_ = 0;
 };
 

@@ -430,10 +430,10 @@ public static class DeviceAudioWebSocketEndpoint
                     return new StationSpeakResult(false, activeOwner, true, turnId, Reason: tts.DiagnosticCode ?? "tts_failed");
                 }
 
-                // Speech-active loudness normalization + smooth soft-knee DRC maximizes 0..16 DAC resolution
+                // Vocal bandpass (300-3400 Hz) + presence + dynamic AGC maximizes 0..16 LM386 clarity
                 // without ever exceeding MAX_DAC=16 on the ESP32 side.
                 var preStats = PcmAudioProcessor.ComputePcm16Stats(rawPcmBytes, playbackRateHz);
-                var pcmBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(rawPcmBytes);
+                var pcmBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(rawPcmBytes, playbackRateHz);
                 var postStats = PcmAudioProcessor.ComputePcm16Stats(pcmBytes, playbackRateHz);
                 TryWriteOptInDiagWav("latest_silma_tx.wav", pcmBytes, playbackRateHz, logger);
 

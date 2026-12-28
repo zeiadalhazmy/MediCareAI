@@ -193,3 +193,29 @@ Resumed from `16f9fc1c0e873e4833959d3d12b3dd8f88d72d97` after live physical hard
 1. **COM13 Firmware Flash Gate (NOT flashed yet; COM5 untouched):** Compile verified against ESP32 Core 2.0.17 + ArduinoJson 7.4.3. Ready for owner approval to flash `YaraaniAudioNode.ino` (`0.14.3-p27b02-r03-audio`) onto `COM13` only.
 2. **Temporary Local WAV Capture Gate (NOT enabled yet):** Ready to capture one temporary local PCM16→WAV sample from `ESP32 #2` (`MAX4466`) and verify live Faster-Whisper transcription after owner approval.
 3. **Final Physical Field Acceptance:** Remains pending live end-to-end spoken clarity verification through `LM386` + `MAX4466` after flashing `COM13` and restarting the Release Backend.
+
+---
+
+## 11. P27-B02-R04 — LM386 Speech Clarity Optimization (Zero Extra Hardware, `MAX_DAC=16` Preserved)
+
+Following R03 bench verification, quantitative spectral & LM386 intermodulation analysis on real Arabic SILMA speech revealed three remaining sources of audible fuzz/muddiness on an unconditioned LM386 speaker (`0..16` DAC levels):
+
+1. **Audible `4–16 kHz` Noise-Shaping Hiss at `32 kHz` (`-11.87 dB`):** Driving 1st-order noise shaping (`alpha = 15/16`) at `32 kHz` left strong quantization energy across `4–16 kHz` (fully audible as hiss/buzz through an unfiltered 300 kHz-bandwidth LM386 and causing nonlinear IMD fold-back).
+2. **Wasted `< 300 Hz` Bass & Uneven Syllable Dynamics:** SILMA's studio low-end rumble consumed `0..16` headroom and rattled the small speaker cone while global static gain left quiet Arabic consonants (`س، ش، ت، ك، ح، ه`) near `±1` DAC step.
+3. **Asymmetric Negative Zero-Crossing Quantization Bias in `AudioTransport.h`:** `(s + (s >= 0 ? 128 : -128)) >> 8` shifted negative samples by `-1 LSB` under arithmetic floor shift, injecting crossover grit.
+
+### Measured Improvements (`MAX_DAC = 16`, Zero Extra Components)
+
+| Pipeline (`MAX_DAC=16`) | Voice SQNR (`300–3400 Hz`) | Post-LM386 IMD SQNR | Audible Hiss (`3.6–16 kHz`) |
+|---|---:|---:|---:|
+| **R02** (`8 kHz` raw `0..16`) | `11.69 dB` | `11.30 dB` | `-20.23 dB` |
+| **R03** (`StaticDRC -> 32 kHz 4x NS 15/16`) | `25.67 dB` | `19.05 dB` | `-11.87 dB` |
+| **R04** (`21-tap FIR + 300 Hz HPF + +3.5 dB @ 2.1 kHz Presence + 4:1 Dynamic AGC -> 64 kHz 8x Ultrasonic NS 12/16`) | **`28.87 dB`** | **`20.05–20.83 dB`** | **`-20.49 dB` (`-8.62 dB` quieter than R03!)** |
+
+### Key Implementation Additions
+- **Backend (`PcmAudioProcessor.cs`):** Upgraded decimation to 21-tap Hann-windowed sinc FIR; added 300 Hz Butterworth HPF + `+3.5 dB @ 2100 Hz` consonant presence EQ + fast-attack (`4 ms`) / smooth-release (`65 ms`) 4:1 dynamic AGC + smooth silence gate + soft `tanh` ceiling.
+- **ESP32 #2 (`0.14.4-p27b02-r04-audio`):**
+  - Fixed symmetric `quantizePcm16ToInt8(s)` (`(s + 128) >> 8`).
+  - Upgraded hardware timer ISR to exact **`64,000.000 Hz` (`40 MHz / 625`, `8x` bit-shift interpolation `>> 3`)** with `NoiseShapedDacMapper` (`alpha = 12/16`, `YARAANI_ALWAYS_INLINE`, hard `MAX_DAC=16` clamp), measuring exact `actualDacHz`, `maxTickGapUs`, `underruns`, `minDac`, `maxDac` on every playback.
+  - Embedded a verified 2.14 s Arabic SILMA clip (`LocalSpeechClip.h` in `PROGMEM` Flash, 0 B DRAM; Faster-Whisper verified `"أنا يرعاني، نرعاك بين أهلك."`) with live Serial A/B/C/D Direct vs WSS benchmark commands (`1` = Local R03, `2` = Local R04, `3` = No-NS control, `4` = `-3 dB` gentle LM386 drive, `A` = back-to-back R03 → R04 A/B comparison).
+- **COM13 Flash Gate:** Compiled cleanly against ESP32 Core 2.0.17 (`COM5` untouched; awaiting owner approval before flashing `COM13` and running live Direct vs WSS + R03 vs R04 listening comparison).

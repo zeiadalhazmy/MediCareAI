@@ -731,21 +731,45 @@ internal static class Program
         var aliasStats = PcmAudioProcessor.ComputePcm16Stats(aliasDown, 8000);
         Assert(aliasStats.Rms < 600.0, $"Expected 15-tap anti-alias FIR to reject 9 kHz tone (<600 RMS), got {aliasStats.Rms:0.0}");
 
-        // Quiet SILMA-like speech (RMS ~4100) must be boosted smoothly into ~10500 active RMS without hard clipping
-        var quietSpeech = new byte[800 * 2];
-        for (int i = 0; i < 800; i++)
+        // Quiet SILMA-like speech (1000 Hz vocal tone + leading silence) must be boosted smoothly without hard clipping
+        var quietSpeech = new byte[1200 * 2];
+        for (int i = 0; i < 1200; i++)
         {
-            var v = i < 200 ? (short)0 : (short)Math.Round(5800 * Math.Sin(2 * Math.PI * 400.0 * i / 8000.0));
+            var v = i < 200 ? (short)0 : (short)Math.Round(4500 * Math.Sin(2 * Math.PI * 1000.0 * i / 8000.0));
             System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(quietSpeech.AsSpan(i * 2, 2), v);
         }
         var preDrc = PcmAudioProcessor.ComputePcm16Stats(quietSpeech, 8000);
-        var postDrcBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(quietSpeech);
+        var postDrcBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(quietSpeech, 8000);
         var postDrc = PcmAudioProcessor.ComputePcm16Stats(postDrcBytes, 8000);
-        Assert(postDrc.Rms > preDrc.Rms * 2.0 && postDrc.PeakAbs <= 31500 && postDrc.ClippedSamples == 0,
-            $"DRC normalization must raise speech loudness cleanly without clipping (preRms={preDrc.Rms:0}, postRms={postDrc.Rms:0}, peak={postDrc.PeakAbs})");
+        Assert(postDrc.Rms > preDrc.Rms * 2.0 && postDrc.PeakAbs <= 32000 && postDrc.ClippedSamples == 0,
+            $"VocalBP+AGC normalization must raise speech loudness cleanly without clipping (preRms={preDrc.Rms:0}, postRms={postDrc.Rms:0}, peak={postDrc.PeakAbs})");
         // Leading silence must remain pure zero
         Assert(System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(postDrcBytes.AsSpan(20, 2)) == 0,
-            "DRC normalization must preserve pure silence");
+            "VocalBP+AGC normalization must preserve pure silence");
+
+        // 300 Hz HPF must heavily attenuate sub-bass rumble (80 Hz) relative to 1500 Hz speech
+        var subBassMix = new byte[1600 * 2];
+        for (int i = 0; i < 1600; i++)
+        {
+            var rumble = 12000 * Math.Sin(2 * Math.PI * 80.0 * i / 8000.0);
+            var voice = 4000 * Math.Sin(2 * Math.PI * 1500.0 * i / 8000.0);
+            System.Buffers.Binary.BinaryPrimitives.WriteInt16LittleEndian(subBassMix.AsSpan(i * 2, 2), (short)Math.Round(rumble + voice));
+        }
+        var filteredMix = PcmAudioProcessor.NormalizeSpeechForDacPcm16(subBassMix, 8000);
+        // Check 80 Hz DFT magnitude vs 1500 Hz DFT magnitude in the second half (steady state)
+        double re80 = 0, im80 = 0, re1500 = 0, im1500 = 0;
+        for (int i = 800; i < 1600; i++)
+        {
+            double s = System.Buffers.Binary.BinaryPrimitives.ReadInt16LittleEndian(filteredMix.AsSpan(i * 2, 2));
+            re80 += s * Math.Cos(2 * Math.PI * 80.0 * i / 8000.0);
+            im80 += s * Math.Sin(2 * Math.PI * 80.0 * i / 8000.0);
+            re1500 += s * Math.Cos(2 * Math.PI * 1500.0 * i / 8000.0);
+            im1500 += s * Math.Sin(2 * Math.PI * 1500.0 * i / 8000.0);
+        }
+        var mag80 = Math.Sqrt(re80 * re80 + im80 * im80);
+        var mag1500 = Math.Sqrt(re1500 * re1500 + im1500 * im1500);
+        Assert(mag1500 > mag80 * 3.0,
+            $"300 Hz vocal HPF + presence EQ must suppress 80 Hz LM386 rumble relative to 1500 Hz speech (mag1500={mag1500:0}, mag80={mag80:0})");
 
         // WrapPcm16AsWav -> TryConvertWavToPcm16Mono round-trip
         var wrappedWav = PcmAudioProcessor.WrapPcm16AsWav(postDrcBytes, 8000);

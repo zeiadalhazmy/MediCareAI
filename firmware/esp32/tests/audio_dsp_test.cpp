@@ -138,14 +138,31 @@ void testSafeDacMapperElectricalSafetyAndRingBuffer() {
   }
   assert(ring.empty());
 
+  // Symmetric PCM16 -> int8 quantization must have ZERO negative zero-crossing bias!
+  assert(AudioDsp::quantizePcm16ToInt8(0) == 0);
+  assert(AudioDsp::quantizePcm16ToInt8(127) == 0);
+  assert(AudioDsp::quantizePcm16ToInt8(128) == 1);
+  assert(AudioDsp::quantizePcm16ToInt8(-128) == 0);
+  assert(AudioDsp::quantizePcm16ToInt8(-129) == -1);
+  assert(AudioDsp::quantizePcm16ToInt8(-256) == -1);
+  assert(AudioDsp::quantizePcm16ToInt8(32767) == 127);
+  assert(AudioDsp::quantizePcm16ToInt8(-32768) == -128);
+
   // NoiseShapedDacMapper MUST strictly clamp to MAX_DAC=16 in bench_limited and hold dead-silent midpoint=8 on 0
   AudioDsp::NoiseShapedDacMapper shaper(false);
   assert(shaper.maxLevel() == 16);
   assert(shaper.idleLevel() == 0);
   assert(shaper.activeMidpoint() == 8);
+  assert(shaper.alphaNum() == 12);
   for (int i = 0; i < 200; ++i) {
     assert(shaper.mapPcm16(0) == 8);
   }
+  // Runtime alpha switching (0 = control, 12 = R04 64kHz, 15 = R03 32kHz) stays bounded & safe
+  shaper.setAlphaNum(0);
+  assert(shaper.alphaNum() == 0);
+  shaper.setAlphaNum(99);
+  assert(shaper.alphaNum() == 15);
+  shaper.setAlphaNum(12);
   // Full-scale sweep must never exceed [0..16]
   for (int s = -32768; s <= 32767; s += 257) {
     const uint8_t d = shaper.mapPcm16(static_cast<int16_t>(s));

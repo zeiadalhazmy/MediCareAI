@@ -187,7 +187,7 @@ inline bool sendHeartbeat() {
   JsonDocument body;
   body["nodeRole"] = "audio";
   body["stationId"] = STATION_ID;
-  body["firmwareVersion"] = "0.14.3-p27b02-r03-audio";
+  body["firmwareVersion"] = "0.14.4-p27b02-r04-audio";
   body["micReady"] = true;
   body["speakerReady"] = true;
   body["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
@@ -296,7 +296,7 @@ inline bool connectDeviceAudioWs(AudioTlsClient& wsClient) {
   hello["playbackSampleRateHz"] = configuredSampleRate.load();
   hello["halfDuplex"] = true;
   hello["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
-  hello["firmwareVersion"] = "0.14.3-p27b02-r03-audio";
+  hello["firmwareVersion"] = "0.14.4-p27b02-r04-audio";
   String helloJson;
   serializeJson(hello, helloJson);
   if (!wsSendText(wsClient, helloJson)) {
@@ -480,10 +480,7 @@ inline void worker(void*) {
             const size_t bi = (offset + i) * 2;
             const int16_t s = static_cast<int16_t>(
                 static_cast<uint16_t>(rxBuf[bi]) | (static_cast<uint16_t>(rxBuf[bi + 1]) << 8));
-            int32_t q = (static_cast<int32_t>(s) + (s >= 0 ? 128 : -128)) >> 8;
-            if (q > 127) q = 127;
-            else if (q < -128) q = -128;
-            pcmChunk[i] = static_cast<int8_t>(q);
+            pcmChunk[i] = AudioDsp::quantizePcm16ToInt8(s);
           }
           size_t written = 0;
           const uint32_t waitStart = millis();

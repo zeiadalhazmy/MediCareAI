@@ -43,69 +43,165 @@ public static class PcmAudioProcessor
     }
 
     /// <summary>
-    /// Speech-active RMS normalization + smooth tanh soft-knee limiter for hardware DAC playback
-    /// (especially LM386 bench_limited MAX_DAC=16). Raises quiet speech syllables so all 17 DAC
-    /// levels [0..16] are utilized cleanly while preserving pure silence and preventing clipping.
+    /// LM386 vocal clarity conditioning pipeline for bench_limited MAX_DAC=16 playback:
+    /// 1. 300 Hz 2nd-order Butterworth high-pass filter (removes wasted sub-300 Hz rumble that rattles
+    ///    tiny LM386 speakers and consumes limited 0..16 DAC headroom).
+    /// 2. +3.5 dB consonant presence peaking EQ at 2100 Hz (Q=0.85) for crisp Arabic intelligibility.
+    /// 3. Pre-normalization + fast-attack (4 ms) / smooth-release (65 ms) 4:1 dynamic range compressor
+    ///    with smooth silence gate (pure zero in silence) and soft tanh ceiling (no hard clipping).
     /// </summary>
     public static byte[] NormalizeSpeechForDacPcm16(
         ReadOnlySpan<byte> inputPcm16,
-        double targetActiveRms = 10500.0,
-        double maxGain = 6.0,
-        double kneeThreshold = 22000.0,
-        double ceiling = 31000.0)
+        int sampleRateHz = 8000,
+        double targetPreRms = 10000.0,
+        double maxPreGain = 8.0,
+        double kneeThreshold = 24000.0,
+        double ceiling = 31600.0)
     {
         var count = inputPcm16.Length / 2;
         if (count <= 0) return [];
+        var fs = Math.Clamp(sampleRateHz, MinSupportedRateHz, MaxSupportedRateHz);
 
-        var peak = 0;
+        var buf = new double[count];
+        var rawPeak = 0.0;
         for (var i = 0; i < count; i++)
         {
             var s = BinaryPrimitives.ReadInt16LittleEndian(inputPcm16.Slice(i * 2, 2));
-            var abs = s == short.MinValue ? 32768 : Math.Abs((int)s);
-            if (abs > peak) peak = abs;
+            buf[i] = s;
+            var a = Math.Abs((double)s);
+            if (a > rawPeak) rawPeak = a;
         }
-        if (peak < 32)
+        if (rawPeak < 32.0)
         {
             return inputPcm16[..(count * 2)].ToArray();
         }
 
-        var activeFloor = Math.Max(64.0, peak * 0.04);
+        // 1. 300 Hz 2nd-order Butterworth High-Pass Filter (Direct Form II Transposed)
+        ApplyBiquadHighPass(buf, fs, cutoffHz: 300.0, q: 0.70710678);
+
+        // 2. +3.5 dB Arabic consonant presence peaking EQ at 2100 Hz (only when Nyquist allows)
+        if (fs >= 6000)
+        {
+            ApplyBiquadPeaking(buf, fs, centerHz: Math.Min(2100.0, fs * 0.35), gainDb: 3.5, q: 0.85);
+        }
+
+        // 3. Speech-active pre-normalization
+        var peak = 1.0;
+        for (var i = 0; i < count; i++)
+        {
+            var a = Math.Abs(buf[i]);
+            if (a > peak) peak = a;
+        }
+        var activeFloor = Math.Max(48.0, peak * 0.03);
         double activeSumSq = 0;
         var activeCount = 0;
         for (var i = 0; i < count; i++)
         {
-            var s = BinaryPrimitives.ReadInt16LittleEndian(inputPcm16.Slice(i * 2, 2));
-            if (Math.Abs((int)s) > activeFloor)
+            if (Math.Abs(buf[i]) > activeFloor)
             {
-                activeSumSq += (double)s * s;
+                activeSumSq += buf[i] * buf[i];
                 activeCount++;
             }
         }
-
         var activeRms = activeCount > 0 ? Math.Sqrt(activeSumSq / activeCount) : peak * 0.5;
-        var gain = Math.Clamp(targetActiveRms / Math.Max(activeRms, 1.0), 0.5, maxGain);
+        var preGain = Math.Clamp(targetPreRms / Math.Max(activeRms, 1.0), 0.5, maxPreGain);
+
+        // 4. Fast-attack / smooth-release 4:1 dynamic range compressor + smooth silence gate + soft limiter
+        var att = Math.Exp(-1.0 / (fs * 0.004)); // 4 ms attack
+        var rel = Math.Exp(-1.0 / (fs * 0.065)); // 65 ms release
+        const double compThreshold = 5500.0;
+        const double compRatio = 4.0;
+        const double makeupGain = 2.35;
+        const double maxDynamicGain = 5.0;
+        const double silenceGateFloor = 240.0;
         var headroom = Math.Max(1000.0, ceiling - kneeThreshold);
 
+        var env = 0.0;
         var output = new byte[count * 2];
         for (var i = 0; i < count; i++)
         {
-            var s = BinaryPrimitives.ReadInt16LittleEndian(inputPcm16.Slice(i * 2, 2));
-            var scaled = s * gain;
-            var abs = Math.Abs(scaled);
+            var x = buf[i] * preGain;
+            var a = Math.Abs(x);
+            env = a > env ? (att * env + (1.0 - att) * a) : (rel * env + (1.0 - rel) * a);
+
+            double g;
+            if (env < silenceGateFloor)
+            {
+                var r = env / silenceGateFloor;
+                g = r * r;
+            }
+            else
+            {
+                if (env > compThreshold)
+                {
+                    var compressedEnv = compThreshold * Math.Pow(env / compThreshold, 1.0 / compRatio);
+                    g = (compressedEnv / env) * makeupGain;
+                }
+                else
+                {
+                    g = makeupGain;
+                }
+                if (g > maxDynamicGain) g = maxDynamicGain;
+            }
+
+            var scaled = x * g;
+            var sa = Math.Abs(scaled);
             double limited;
-            if (abs <= kneeThreshold)
+            if (sa <= kneeThreshold)
             {
                 limited = scaled;
             }
             else
             {
-                var shaped = kneeThreshold + headroom * Math.Tanh((abs - kneeThreshold) / headroom);
+                var shaped = kneeThreshold + headroom * Math.Tanh((sa - kneeThreshold) / headroom);
                 limited = scaled < 0 ? -shaped : shaped;
             }
             var q = (short)Math.Clamp((int)Math.Round(limited), short.MinValue, short.MaxValue);
             BinaryPrimitives.WriteInt16LittleEndian(output.AsSpan(i * 2, 2), q);
         }
         return output;
+    }
+
+    private static void ApplyBiquadHighPass(double[] samples, double fs, double cutoffHz, double q)
+    {
+        var w0 = 2.0 * Math.PI * cutoffHz / fs;
+        var alpha = Math.Sin(w0) / (2.0 * q);
+        var c = Math.Cos(w0);
+        var a0 = 1.0 + alpha;
+        var b0 = (1.0 + c) * 0.5 / a0;
+        var b1 = -(1.0 + c) / a0;
+        var b2 = b0;
+        var a1 = -2.0 * c / a0;
+        var a2 = (1.0 - alpha) / a0;
+        ApplyBiquadInPlace(samples, b0, b1, b2, a1, a2);
+    }
+
+    private static void ApplyBiquadPeaking(double[] samples, double fs, double centerHz, double gainDb, double q)
+    {
+        var aAmp = Math.Pow(10.0, gainDb / 40.0);
+        var w0 = 2.0 * Math.PI * centerHz / fs;
+        var alpha = Math.Sin(w0) / (2.0 * q);
+        var c = Math.Cos(w0);
+        var a0 = 1.0 + alpha / aAmp;
+        var b0 = (1.0 + alpha * aAmp) / a0;
+        var b1 = (-2.0 * c) / a0;
+        var b2 = (1.0 - alpha * aAmp) / a0;
+        var a1 = (-2.0 * c) / a0;
+        var a2 = (1.0 - alpha / aAmp) / a0;
+        ApplyBiquadInPlace(samples, b0, b1, b2, a1, a2);
+    }
+
+    private static void ApplyBiquadInPlace(double[] samples, double b0, double b1, double b2, double a1, double a2)
+    {
+        double z1 = 0, z2 = 0;
+        for (var i = 0; i < samples.Length; i++)
+        {
+            var xi = samples[i];
+            var yi = b0 * xi + z1;
+            z1 = b1 * xi - a1 * yi + z2;
+            z2 = b2 * xi - a2 * yi;
+            samples[i] = yi;
+        }
     }
 
     public static byte[] ResamplePcm16Mono(ReadOnlySpan<byte> inputPcm16, int inputRateHz, int outputRateHz)
@@ -128,9 +224,9 @@ public static class PcmAudioProcessor
 
         if (ratio > 1.0)
         {
-            // Downsampling (e.g. 24 kHz SILMA -> 8 kHz ESP32): 15-tap Hann-windowed sinc anti-aliasing
+            // Downsampling (e.g. 24 kHz SILMA -> 8 kHz ESP32): 21-tap Hann-windowed sinc anti-aliasing
             // low-pass FIR filter (fc = 0.425 * outputRateHz) prevents high-frequency sibilant aliasing.
-            const int taps = 15;
+            const int taps = 21;
             const int half = taps / 2;
             var fcNorm = 0.425 * outputRateHz / inputRateHz; // cycles per input sample
             Span<double> kernel = stackalloc double[taps];
