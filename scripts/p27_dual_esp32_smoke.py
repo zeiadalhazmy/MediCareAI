@@ -101,6 +101,7 @@ def start_mock_speech_worker(port: int, state: MockSpeechState):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -120,6 +121,7 @@ def start_mock_speech_worker(port: int, state: MockSpeechState):
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(body)
                 return
@@ -130,6 +132,7 @@ def start_mock_speech_worker(port: int, state: MockSpeechState):
                 self.send_header("Content-Type", "audio/wav")
                 self.send_header("X-Speech-Provider", "silma-tts-mock")
                 self.send_header("Content-Length", str(len(wav_bytes)))
+                self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(wav_bytes)
                 return
@@ -176,7 +179,10 @@ async def recv_until(ws, target_types, timeout=6.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         rem = max(0.1, deadline - time.monotonic())
-        msg = await asyncio.wait_for(ws.recv(), timeout=rem)
+        try:
+            msg = await asyncio.wait_for(ws.recv(), timeout=rem)
+        except TimeoutError:
+            break
         if isinstance(msg, bytes):
             assert len(msg) <= 2048, f"ESP32 rxBuf guard violated: binary WS frame {len(msg)}B > 2048B"
             binary_bytes += len(msg)
@@ -507,6 +513,13 @@ def main():
 
             asyncio.run(run_ws_checks(base_url, ws_url, admin_key, speech_state))
             print("PASS: P27-B02 Dual-ESP32 station, /ws/device-audio PCM resampling, audioOwner fallback, exam mic suspension, HC-SR04, and revocation verified")
+        except Exception:
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                    print("--- API SERVER LOG (tail) ---\n" + lf.read()[-4000:], flush=True)
+            except Exception:
+                pass
+            raise
         finally:
             proc.terminate()
             try:
