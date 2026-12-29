@@ -75,6 +75,7 @@ inline Indicators::NetworkState networkState() {
 inline bool examActive() { return examActiveState.load(); }
 inline uint32_t completedExamCount() { return completedExamSeq.load(); }
 constexpr uint32_t HeartbeatMs = 5000;
+constexpr uint32_t ScaleStateEventMinHeartbeatMs = 1000; // Instant push on scale state change without HTTPS flood
 constexpr uint32_t PublishMs = 1000;
 constexpr uint32_t MqttIdleMs = 8000;
 constexpr uint32_t FreshSampleMs = 3000;
@@ -287,8 +288,9 @@ inline bool heartbeat(HeartbeatResult& out) {
   JsonDocument hbReq;
   hbReq["nodeRole"] = "sensor";
   hbReq["stationId"] = STATION_ID;
-  hbReq["firmwareVersion"] = "0.14.2-p27b02-sensor";
+  hbReq["firmwareVersion"] = "0.15.0-p27b05-sensor";
   hbReq["scaleConnected"] = scaleSnap.connected;
+  hbReq["scaleState"] = BleScale::lifecycleStateName(scaleSnap.lifecycleState);
   hbReq["scaleProtocol"] = BleScale::protocolName(scaleSnap.protocol);
   hbReq["scaleSupportsWeight"] = scaleSnap.supportsWeight;
   hbReq["scaleSupportsBodyComp"] = scaleSnap.supportsBodyComp;
@@ -534,7 +536,15 @@ inline void worker(void*) {
   uint32_t pendingStableEmitSeq = 0;
   bool timeStarted = false;
   bool tlsBannerPrinted = false;
+  bool lastReportedScaleConnected = false;
+  BleScale::ScaleLifecycleState lastReportedScaleState = BleScale::ScaleLifecycleState::Disconnected;
   String session, activeScope, pending, pendingId;
+  auto sleepWithBleService = [](uint32_t totalMs) {
+    for (uint32_t waited = 0; waited < totalMs; waited += 200) {
+      BleScaleAdapter::service(millis());
+      vTaskDelay(pdMS_TO_TICKS(200));
+    }
+  };
   for (;;) {
     BleScaleAdapter::service(millis());
     if (WiFi.status() != WL_CONNECTED) {
@@ -549,7 +559,7 @@ inline void worker(void*) {
       linkState.store(static_cast<uint8_t>(st));
       mqtt.close();
       Serial.println("LAN waiting for Wi-Fi");
-      vTaskDelay(pdMS_TO_TICKS(5000));
+      sleepWithBleService(5000);
       continue;
     }
     const uint32_t loopNow = millis();
@@ -574,7 +584,7 @@ inline void worker(void*) {
       formatUtcNow(utcBuf, sizeof(utcBuf), epochNow);
       Serial.printf("LAN waiting for UTC clock (NTP) currentUtc=%s epoch=%ld\n",
                     utcBuf, static_cast<long>(epochNow));
-      vTaskDelay(pdMS_TO_TICKS(5000));
+      sleepWithBleService(5000);
       continue;
     }
     if (!tlsBannerPrinted) {
@@ -591,11 +601,23 @@ inline void worker(void*) {
       tlsBannerPrinted = true;
     }
     mqtt.closeIfIdle(millis());
-    if (!heartbeatAttempted || due(millis(), heartbeatAt, HeartbeatMs)) {
+    const auto curScaleSnap = BleScaleAdapter::snapshot();
+    const bool scaleChanged =
+        (curScaleSnap.connected != lastReportedScaleConnected) ||
+        (curScaleSnap.lifecycleState != lastReportedScaleState);
+    const bool heartbeatDue =
+        !heartbeatAttempted ||
+        due(millis(), heartbeatAt, HeartbeatMs) ||
+        (scaleChanged && due(millis(), heartbeatAt, ScaleStateEventMinHeartbeatMs));
+    if (heartbeatDue) {
       heartbeatAttempted = true;
       heartbeatAt = millis();
       HeartbeatResult hb;
       sessionKnown = heartbeat(hb);
+      if (sessionKnown) {
+        lastReportedScaleConnected = curScaleSnap.connected;
+        lastReportedScaleState = curScaleSnap.lifecycleState;
+      }
       if (!sessionKnown) {
         // No publication while authorization/session is unconfirmed.
         examActiveState.store(false);
@@ -627,17 +649,19 @@ inline void worker(void*) {
           activeScope = hb.activeExamScope;
           ++sampleGeneration; // require acquisition window reset for the new exam
           stableDelivery.onExamChanged(sampleGeneration.load());
-          BleScaleAdapter::setExamContext(sampleGeneration.load(), session.length() > 0, activeScope == "weight");
+          BleScaleAdapter::setExamContext(sampleGeneration.load(), session.length() > 0, activeScope == "weight" || activeScope == "full");
           publishAttempted = false;
         } else {
           activeScope = hb.activeExamScope;
-          BleScaleAdapter::setExamContext(sampleGeneration.load(), session.length() > 0, activeScope == "weight");
+          BleScaleAdapter::setExamContext(sampleGeneration.load(), session.length() > 0, activeScope == "weight" || activeScope == "full");
         }
         examActiveState.store(session.length() > 0);
-        Serial.printf("LAN heartbeat OK; exam=%s scope=%s scale=%s freeHeap=%u\n",
+        const auto hbScale = BleScaleAdapter::snapshot();
+        Serial.printf("LAN heartbeat OK; exam=%s scope=%s scale=%s(%s) freeHeap=%u\n",
                       session.length() ? "active" : "none",
                       activeScope.length() ? activeScope.c_str() : "none",
-                      BleScaleAdapter::snapshot().connected ? "connected" : "disconnected",
+                      hbScale.connected ? "connected" : "disconnected",
+                      BleScale::lifecycleStateName(hbScale.lifecycleState),
                       ESP.getFreeHeap());
       }
     }

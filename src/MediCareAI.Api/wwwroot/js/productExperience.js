@@ -226,11 +226,43 @@ export function renderReminderPreferencesSection({
   </div>`;
 }
 
+export function formatUserScaleStatus({
+  deviceOnline = false,
+  scaleConnected = null,
+  scaleState = null,
+} = {}) {
+  if (!deviceOnline) {
+    return { label: 'الميزان غير متاح حاليًا', tone: 'neutral', connected: false, searching: false };
+  }
+  const normalized = typeof scaleState === 'string' ? scaleState.trim().toLowerCase() : '';
+  if (normalized === 'measuring') {
+    return { label: 'جاري قياس الوزن', tone: 'active', connected: true, searching: false };
+  }
+  if (normalized === 'stable') {
+    return { label: 'تم قياس الوزن', tone: 'ok', connected: true, searching: false };
+  }
+  if (scaleConnected === true || normalized === 'connected') {
+    return { label: 'الميزان متصل', tone: 'ok', connected: true, searching: false };
+  }
+  if (
+    normalized === 'searching' ||
+    normalized === 'discovered' ||
+    normalized === 'connecting' ||
+    normalized === 'discovering_services' ||
+    normalized === 'subscribing' ||
+    normalized === 'recovering'
+  ) {
+    return { label: 'جاري البحث عن الميزان', tone: 'searching', connected: false, searching: true };
+  }
+  return { label: 'الميزان غير متاح حاليًا', tone: 'neutral', connected: false, searching: false };
+}
+
 export function productHome({
   username = '',
   hasActiveDevice = true,
   deviceOnline = false,
   scaleConnected = null,
+  scaleState = null,
   activeExam = false,
   summariesCount = 0,
   latestConfirmed = null,
@@ -282,11 +314,10 @@ export function productHome({
       ? 'جهاز الفحص متصل'
       : 'جهاز الفحص غير متصل';
 
+  const userScaleStatus = formatUserScaleStatus({ deviceOnline, scaleConnected, scaleState });
   const scaleStatusBadge = !deviceOnline
     ? ''
-    : scaleConnected === true
-      ? '<em class="product-service-tag">الميزان متصل وجاهز</em>'
-      : '<em class="product-service-tag">قف على الميزان لإيقاظه عند البدء</em>';
+    : `<em class="product-service-tag">${escapeHtml(userScaleStatus.label)}</em>`;
 
   const offlineHintTag =
     !deviceOnline && !activeExam
@@ -462,7 +493,7 @@ export function productHome({
         <p class="product-home-lead">تحدث مباشرة مع ${PRODUCT_IDENTITY.publicNameAr} أو تابع فحوصاتك وتذكيراتك الشخصية بهدوء ووضوح.</p>
         <div class="product-home-stats" aria-label="ملخص الحالة الحالية">
           <span class="product-home-stat"><i class="product-home-stat-dot ${deviceOnline ? 'online' : ''}"></i>${deviceStatusLabel}</span>
-          ${deviceOnline ? `<span class="product-home-stat"><i class="product-home-stat-dot ${scaleConnected === true ? 'online' : ''}"></i>${scaleConnected === true ? 'الميزان متصل' : 'الميزان في وضع الاستعداد'}</span>` : ''}
+          ${deviceOnline ? `<span class="product-home-stat"><i class="product-home-stat-dot ${userScaleStatus.connected ? 'online' : ''}"></i>${escapeHtml(userScaleStatus.label)}</span>` : ''}
           <span class="product-home-stat">${activeExam ? 'توجد جلسة فحص نشطة' : deviceOnline ? 'جاهز لبدء فحص جديد' : 'الفحص متوقف حتى اتصال الجهاز'}</span>
           <span class="product-home-stat">التذكيرات النشطة: ${activeReminders.length}${dueReminders.length > 0 ? ` (${dueReminders.length} مستحق)` : ''}</span>
           <span class="product-home-stat">الملخصات: ${Number(summariesCount) || 0}</span>
@@ -758,6 +789,7 @@ export function renderDualEsp32DiagnosticsSection({
         HC-SR04: <code>${distText}</code>
       </div>
       <div>BLE Scale: <code>${sensorNode?.scaleConnected === true ? `connected (${escapeHtml(sensorNode.scaleProtocol || 'verified')})` : sensorNode?.scaleConnected === false ? 'disconnected' : 'n/a'}</code> •
+        state: <code>${escapeHtml(sensorNode?.scaleState || sDiag.scaleState || 'n/a')}</code> •
         Heap: <code>${sDiag.freeHeapBytes != null ? `${sDiag.freeHeapBytes} B` : 'n/a'}</code> •
         maxPulseGapMs: <code>${sDiag.maxPulseGapMs != null ? `${sDiag.maxPulseGapMs} ms` : 'n/a'}</code>
       </div>

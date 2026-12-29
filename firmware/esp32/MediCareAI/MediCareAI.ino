@@ -309,13 +309,22 @@ void reportSensors(uint32_t now) {
   Serial.print((hasBpm && hasSpo2) ? "true" : "false");
   Serial.print(",\"scaleConnected\":");
   Serial.print(scaleSnap.connected ? "true" : "false");
+  Serial.print(",\"scaleState\":\"");
+  Serial.print(BleScale::lifecycleStateName(scaleSnap.lifecycleState));
+  Serial.print("\"");
   Serial.print(",\"scaleSelectionRequired\":");
   Serial.print(scaleSnap.selectionRequired ? "true" : "false");
+  Serial.print(",\"scaleAdvToReadyMs\":");
+  Serial.print(scaleSnap.lastAdvToReadyMs);
   Serial.print(",\"weightKg\":");
-  printNumberOrNull(stableMatchesExam ? scaleSnap.stableWeightKg : scaleSnap.liveWeightKg,
-                    stableMatchesExam || hasFreshLiveWeight, 2);
+  const bool hasAnyDisplayWeight = stableMatchesExam || hasFreshLiveWeight || scaleSnap.hasPassiveStable || scaleSnap.hasPassiveLive;
+  const float displayWeight = stableMatchesExam
+      ? scaleSnap.stableWeightKg
+      : (hasFreshLiveWeight ? scaleSnap.liveWeightKg
+                            : (scaleSnap.hasPassiveStable ? scaleSnap.passiveStableWeightKg : scaleSnap.passiveLiveWeightKg));
+  printNumberOrNull(displayWeight, hasAnyDisplayWeight, 2);
   Serial.print(",\"weightStable\":");
-  Serial.print(stableMatchesExam ? "true" : "false");
+  Serial.print((stableMatchesExam || scaleSnap.hasPassiveStable) ? "true" : "false");
   Serial.print(",\"freeHeap\":");
   Serial.print(ESP.getFreeHeap());
   Serial.print(",\"maxPulseGapMs\":");
@@ -374,6 +383,9 @@ void pollScaleSerialCommands() {
       serialCmdBuf[serialCmdLen] = '\0';
       if (strcmp(serialCmdBuf, "scale status") == 0 || strcmp(serialCmdBuf, "scale list") == 0) {
         BleScaleAdapter::printDiagnostics();
+      } else if (strcmp(serialCmdBuf, "scale rescan") == 0) {
+        BleScaleAdapter::requestImmediateRescan();
+        Serial.println("BLE scale: immediate rescan requested");
       } else if (strcmp(serialCmdBuf, "scale forget") == 0) {
         BleScaleAdapter::forgetBoundScale();
       } else if (strncmp(serialCmdBuf, "scale select ", 13) == 0) {

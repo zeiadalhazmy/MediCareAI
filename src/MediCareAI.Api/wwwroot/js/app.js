@@ -1,6 +1,7 @@
 import { PRODUCT_IDENTITY } from './identity.js';
 import {
   formatPositioningGuidanceAr,
+  formatUserScaleStatus,
   productAbout,
   productBrandMark,
   productHome,
@@ -5218,13 +5219,16 @@ export function mountApp(root, deps = {}) {
                         <span class="pill ${connPillCls}">
                           ${escapeHtml(formatDeviceConnectionStatus(connStatus))}
                         </span>
-                        ${
-                          device.scaleConnected === true
-                            ? '<span class="pill pill-ok">الميزان متصل</span>'
-                            : device.scaleConnected === false
-                              ? '<span class="pill pill-neutral">الميزان في وضع الاستعداد</span>'
-                              : ''
-                        }
+                        ${(() => {
+                          if (device.scaleConnected === null && device.scaleConnected === undefined && !device.scaleState) return '';
+                          const sc = formatUserScaleStatus({
+                            deviceOnline: connStatus === 'online',
+                            scaleConnected: device.scaleConnected ?? null,
+                            scaleState: device.scaleState ?? device.diagnostics?.scaleState ?? null,
+                          });
+                          const pillCls = sc.connected ? 'pill-ok' : sc.searching ? 'pill-info' : 'pill-neutral';
+                          return `<span class="pill ${pillCls}">${escapeHtml(sc.label)}</span>`;
+                        })()}
                       </span>
                     </button>
                     ${
@@ -7295,6 +7299,7 @@ export function mountApp(root, deps = {}) {
               hasActiveDevice,
               deviceOnline,
               scaleConnected: dev?.scaleConnected ?? null,
+              scaleState: dev?.scaleState ?? dev?.diagnostics?.scaleState ?? null,
               activeExam: Boolean(activeSession()),
               summariesCount: state.conversationSummaries.length,
               latestConfirmed: authoritativeLatest,

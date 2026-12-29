@@ -68,10 +68,16 @@ export function mergeDevice(
   }
 
   return {
+    ...existing,
     ...incoming,
     active: effectiveActive,
     lastSeenUtc: effectiveLastSeenUtc,
     connectionStatus,
+    scaleConnected: incoming.scaleConnected !== undefined ? incoming.scaleConnected : (existing.scaleConnected ?? null),
+    scaleState: incoming.scaleState !== undefined ? incoming.scaleState : (incoming.diagnostics?.scaleState ?? existing.scaleState ?? existing.diagnostics?.scaleState ?? null),
+    scaleProtocol: incoming.scaleProtocol !== undefined ? incoming.scaleProtocol : (existing.scaleProtocol ?? null),
+    scaleCapabilities: incoming.scaleCapabilities !== undefined ? incoming.scaleCapabilities : (existing.scaleCapabilities ?? null),
+    diagnostics: incoming.diagnostics !== undefined ? incoming.diagnostics : (existing.diagnostics ?? null),
   };
 }
 

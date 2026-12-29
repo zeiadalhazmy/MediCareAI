@@ -3996,3 +3996,56 @@ test('P27-B04: hybrid mode syncs thinking/echo-guard states, sends continueSumma
     assert.ok(summaryListCalls > beforeRefresh, 'Opening summaries section must refresh conversation summaries');
   } finally { app.destroy(); }
 });
+
+test('P27-B05: simplified Arabic scale status labels cover all lifecycle states without BLE/MAC/GATT leakage and mergeDevice preserves scaleState', async () => {
+  const { formatUserScaleStatus, productHome } = await import('../../src/MediCareAI.Api/wwwroot/js/productExperience.js');
+  const { mergeDevice } = await import('../../src/MediCareAI.Api/wwwroot/js/state.js');
+
+  assert.equal(formatUserScaleStatus({ deviceOnline: false, scaleConnected: true, scaleState: 'connected' }).label, 'الميزان غير متاح حاليًا');
+  assert.equal(formatUserScaleStatus({ deviceOnline: true, scaleConnected: false, scaleState: 'disconnected' }).label, 'الميزان غير متاح حاليًا');
+  for (const s of ['searching', 'discovered', 'connecting', 'discovering_services', 'subscribing', 'recovering']) {
+    assert.equal(formatUserScaleStatus({ deviceOnline: true, scaleConnected: false, scaleState: s }).label, 'جاري البحث عن الميزان');
+  }
+  assert.equal(formatUserScaleStatus({ deviceOnline: true, scaleConnected: true, scaleState: 'connected' }).label, 'الميزان متصل');
+  assert.equal(formatUserScaleStatus({ deviceOnline: true, scaleConnected: true, scaleState: 'measuring' }).label, 'جاري قياس الوزن');
+  assert.equal(formatUserScaleStatus({ deviceOnline: true, scaleConnected: true, scaleState: 'stable' }).label, 'تم قياس الوزن');
+
+  // Home view shows simplified Arabic status and zero technical BLE/MAC/GATT terms
+  const homeHtml = productHome({
+    username: 'أحمد',
+    hasActiveDevice: true,
+    deviceOnline: true,
+    scaleConnected: false,
+    scaleState: 'searching',
+  });
+  assert.ok(homeHtml.includes('جاري البحث عن الميزان'));
+  assert.equal(/GATT|FFF0|MAC|BLE/i.test(homeHtml), false, 'Normal Home view must not expose BLE/MAC/GATT internals');
+
+  // Monotonic mergeDevice preserves scaleState/scaleConnected when partial DeviceStatusChanged arrives
+  const existing = {
+    deviceId: 'esp32-medical-demo',
+    active: true,
+    lastSeenUtc: '2026-12-29T10:00:00Z',
+    connectionStatus: 'online',
+    scaleConnected: true,
+    scaleState: 'connected',
+    scaleProtocol: 'ble_scale_if_fff0',
+  };
+  const merged = mergeDevice(existing, {
+    deviceId: 'esp32-medical-demo',
+    active: true,
+    lastSeenUtc: '2026-12-29T10:00:02Z',
+    connectionStatus: 'online',
+  });
+  assert.equal(merged.scaleConnected, true);
+  assert.equal(merged.scaleState, 'connected');
+  const updated = mergeDevice(merged, {
+    deviceId: 'esp32-medical-demo',
+    active: true,
+    lastSeenUtc: '2026-12-29T10:00:04Z',
+    connectionStatus: 'online',
+    scaleConnected: true,
+    scaleState: 'measuring',
+  });
+  assert.equal(updated.scaleState, 'measuring');
+});

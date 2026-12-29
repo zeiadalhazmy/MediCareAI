@@ -757,7 +757,7 @@ class BindingSelector {
   size_t negCursor_ = 0;
 };
 
-// ---------------- GATT Connection Phase Watchdog ----------------
+// ---------------- GATT Connection Phase & Lifecycle State Machine (P27-B05) ----------------
 
 enum class ConnectionPhase : uint8_t {
   Idle = 0,
@@ -769,21 +769,72 @@ enum class ConnectionPhase : uint8_t {
   Ready = 6
 };
 
+enum class ScaleLifecycleState : uint8_t {
+  Disconnected = 0,
+  Searching = 1,
+  Discovered = 2,
+  Connecting = 3,
+  DiscoveringServices = 4,
+  Subscribing = 5,
+  Connected = 6,
+  Measuring = 7,
+  StableMeasurement = 8,
+  Recovering = 9
+};
+
+inline const char* lifecycleStateName(ScaleLifecycleState state) {
+  switch (state) {
+    case ScaleLifecycleState::Searching: return "searching";
+    case ScaleLifecycleState::Discovered: return "discovered";
+    case ScaleLifecycleState::Connecting: return "connecting";
+    case ScaleLifecycleState::DiscoveringServices: return "discovering_services";
+    case ScaleLifecycleState::Subscribing: return "subscribing";
+    case ScaleLifecycleState::Connected: return "connected";
+    case ScaleLifecycleState::Measuring: return "measuring";
+    case ScaleLifecycleState::StableMeasurement: return "stable";
+    case ScaleLifecycleState::Recovering: return "recovering";
+    default: return "disconnected";
+  }
+}
+
+// Adaptive background BLE scan scheduler tuned for ESP32 Classic Wi-Fi + BLE coexistence.
+// Eliminates the old 11-second idle blind spot while leaving ~70% radio airtime free for Wi-Fi/MQTT TLS.
+struct AdaptiveScanPolicy {
+  static constexpr uint8_t ScanDurationSec = 3;
+  static constexpr uint32_t FastScanIntervalMs = 3500;       // 3s scan + 0.5s breather (boot/recovery/exam)
+  static constexpr uint32_t BackgroundScanIntervalMs = 4500; // 3s scan + 1.5s breather (normal background)
+  static constexpr uint32_t DeepIdleScanIntervalMs = 6500;   // 3s scan + 3.5s breather (>180s unseen while idle)
+  static constexpr uint32_t FastBoostWindowMs = 45000;       // Fast scan window after boot or disconnect
+  static constexpr uint32_t DeepIdleAfterMs = 180000;        // Relax duty slightly after 3 min unseen idle
+
+  static uint32_t selectScanIntervalMs(uint32_t nowMs,
+                                       uint32_t lastActivityOrBootMs,
+                                       bool examPriorityActive) {
+    if (examPriorityActive) return FastScanIntervalMs;
+    const uint32_t elapsedSinceActivity = static_cast<uint32_t>(nowMs - lastActivityOrBootMs);
+    if (elapsedSinceActivity < FastBoostWindowMs) return FastScanIntervalMs;
+    if (elapsedSinceActivity < DeepIdleAfterMs) return BackgroundScanIntervalMs;
+    return DeepIdleScanIntervalMs;
+  }
+};
+
 class ConnectionWatchdog {
  public:
-  static constexpr uint32_t ScanTimeoutMs = 7000;
-  static constexpr uint32_t StopScanTimeoutMs = 3000;
-  static constexpr uint32_t OpenGattTimeoutMs = 8000;
+  static constexpr uint32_t ScanTimeoutMs = 6000;
+  static constexpr uint32_t StopScanTimeoutMs = 2500;
+  static constexpr uint32_t OpenGattTimeoutMs = 7000;
   static constexpr uint32_t DiscoveryTimeoutMs = 6000;
   static constexpr uint32_t SubscribeTimeoutMs = 4000;
-  static constexpr uint32_t BaseBackoffMs = 4000;
-  static constexpr uint32_t MaxBackoffMs = 16000;
+  static constexpr uint32_t CleanDisconnectRetryMs = 800; // Fast recovery after normal scale sleep/disconnect
+  static constexpr uint32_t BaseBackoffMs = 1500;         // Adaptive failure backoff: 1.5s -> 3s -> 6s -> 12s
+  static constexpr uint32_t MaxBackoffMs = 12000;
 
   void enter(ConnectionPhase next, uint32_t nowMs) {
     phase_ = next;
     phaseEnteredAtMs_ = nowMs;
     if (next == ConnectionPhase::Ready) {
       consecutiveFailures_ = 0;
+      hadPreviousConnection_ = true;
     }
   }
 
@@ -793,13 +844,29 @@ class ConnectionWatchdog {
     lastDisconnectAtMs_ = nowMs;
     if (countAsFailure && consecutiveFailures_ < 6) {
       consecutiveFailures_++;
+    } else if (!countAsFailure) {
+      consecutiveFailures_ = 0;
     }
   }
 
+  void resetBackoff() {
+    lastDisconnectAtMs_ = 0;
+    consecutiveFailures_ = 0;
+  }
+
   uint32_t currentBackoffMs() const {
-    const uint8_t shift = consecutiveFailures_ > 2 ? 2 : consecutiveFailures_;
+    if (consecutiveFailures_ == 0) {
+      return CleanDisconnectRetryMs;
+    }
+    const uint8_t shift = (consecutiveFailures_ - 1) > 3 ? 3 : (consecutiveFailures_ - 1);
     const uint32_t b = BaseBackoffMs << shift;
     return b > MaxBackoffMs ? MaxBackoffMs : b;
+  }
+
+  bool isInBackoff(uint32_t nowMs) const {
+    return phase_ == ConnectionPhase::Idle &&
+           lastDisconnectAtMs_ != 0 &&
+           !elapsedMs(nowMs, lastDisconnectAtMs_, currentBackoffMs());
   }
 
   bool canStartScan(uint32_t nowMs, uint32_t lastScanStartMs, uint32_t scanIntervalMs) const {
@@ -832,13 +899,45 @@ class ConnectionWatchdog {
 
   ConnectionPhase phase() const { return phase_; }
   uint8_t consecutiveFailures() const { return consecutiveFailures_; }
+  bool hadPreviousConnection() const { return hadPreviousConnection_; }
 
  private:
   ConnectionPhase phase_ = ConnectionPhase::Idle;
   uint32_t phaseEnteredAtMs_ = 0;
   uint32_t lastDisconnectAtMs_ = 0;
   uint8_t consecutiveFailures_ = 0;
+  bool hadPreviousConnection_ = false;
 };
+
+inline ScaleLifecycleState resolveLifecycleState(ConnectionPhase phase,
+                                                 bool bleInitialized,
+                                                 bool selectionRequired,
+                                                 bool inBackoff,
+                                                 bool hasFreshLive,
+                                                 bool hasFreshStable) {
+  if (!bleInitialized) return ScaleLifecycleState::Disconnected;
+  switch (phase) {
+    case ConnectionPhase::Ready:
+      if (hasFreshStable) return ScaleLifecycleState::StableMeasurement;
+      if (hasFreshLive) return ScaleLifecycleState::Measuring;
+      return ScaleLifecycleState::Connected;
+    case ConnectionPhase::SubscribingCccd:
+      return ScaleLifecycleState::Subscribing;
+    case ConnectionPhase::DiscoveringServices:
+      return ScaleLifecycleState::DiscoveringServices;
+    case ConnectionPhase::OpeningGatt:
+      return ScaleLifecycleState::Connecting;
+    case ConnectionPhase::StoppingScan:
+      return ScaleLifecycleState::Discovered;
+    case ConnectionPhase::Scanning:
+      return ScaleLifecycleState::Searching;
+    case ConnectionPhase::Idle:
+    default:
+      if (selectionRequired) return ScaleLifecycleState::Disconnected;
+      if (inBackoff) return ScaleLifecycleState::Recovering;
+      return ScaleLifecycleState::Searching;
+  }
+}
 
 // ---------------- Cycle-Safe, Reconnect-Safe Atomic Measurement Tracker ----------------
 
@@ -863,6 +962,14 @@ struct ScaleMeasurementState {
   ProtocolKind bodyCompProtocol = ProtocolKind::Unknown;
   uint32_t bodyCompCapturedAtMs = 0;
   BodyCompositionReading bodyComp{};
+  // Passive (out-of-exam) live/stable observations for real-time scale status ONLY;
+  // NEVER staged for MQTT health-record persistence and NEVER reused inside a later exam.
+  bool hasPassiveLive = false;
+  float passiveLiveWeightKg = NAN;
+  uint32_t passiveLiveAtMs = 0;
+  bool hasPassiveStable = false;
+  float passiveStableWeightKg = NAN;
+  uint32_t passiveStableAtMs = 0;
 };
 
 class MeasurementTracker {
@@ -903,6 +1010,10 @@ class MeasurementTracker {
   void onDisconnected() {
     state_.hasLiveWeight = false;
     state_.liveWeightKg = NAN;
+    state_.hasPassiveLive = false;
+    state_.passiveLiveWeightKg = NAN;
+    state_.hasPassiveStable = false;
+    state_.passiveStableWeightKg = NAN;
     sawActivityInConn_ = false;
   }
 
@@ -921,6 +1032,10 @@ class MeasurementTracker {
     if (frame.isZeroUnload) {
       state_.hasLiveWeight = false;
       state_.liveWeightKg = NAN;
+      state_.hasPassiveLive = false;
+      state_.passiveLiveWeightKg = NAN;
+      state_.hasPassiveStable = false;
+      state_.passiveStableWeightKg = NAN;
       hasPriorStableFingerprint_ = false;
       priorStableSigTimestamp_ = SigTimestamp{};
       if (state_.examActive) {
@@ -932,13 +1047,27 @@ class MeasurementTracker {
 
     if (!frame.valid) return false;
 
-    // 2. Outside an active examination session: remember stable fingerprint & SIG timestamp to
-    //    reject cached replay once an exam starts, and NEVER publish or accept!
+    // 2. Outside an active examination session: allow passive reception for live scale state
+    //    ("measuring" / "stable") and diagnostics WITHOUT ever persisting to health records,
+    //    and remember stable fingerprint & SIG timestamp to reject cached replay once an exam starts!
     if (!state_.examActive) {
-      if (frame.hasWeight && frame.isStable) {
-        hasPriorStableFingerprint_ = true;
-        priorStableCentiKg_ = static_cast<int32_t>(lroundf(frame.weightKg * 100.0f));
-        priorStableSigTimestamp_ = frame.sigTimestamp;
+      if (frame.hasWeight) {
+        if (frame.isStable) {
+          state_.hasPassiveStable = true;
+          state_.passiveStableWeightKg = frame.weightKg;
+          state_.passiveStableAtMs = nowMs;
+          state_.hasPassiveLive = false;
+          state_.passiveLiveWeightKg = NAN;
+          hasPriorStableFingerprint_ = true;
+          priorStableCentiKg_ = static_cast<int32_t>(lroundf(frame.weightKg * 100.0f));
+          priorStableSigTimestamp_ = frame.sigTimestamp;
+        } else {
+          state_.hasPassiveLive = true;
+          state_.passiveLiveWeightKg = frame.weightKg;
+          state_.passiveLiveAtMs = nowMs;
+          state_.hasPassiveStable = false;
+          state_.passiveStableWeightKg = NAN;
+        }
       }
       return false;
     }

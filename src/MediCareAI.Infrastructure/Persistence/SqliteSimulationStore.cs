@@ -135,16 +135,29 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
         catch { return null; }
     }
 
+    private static string? NormalizeScaleState(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "searching" or "discovered" or "connecting" or "discovering_services" or
+            "subscribing" or "connected" or "measuring" or "stable" or
+            "disconnected" or "recovering" => raw.Trim().ToLowerInvariant(),
+            _ => null
+        };
+    }
+
     private static DeviceHardwareDiagnostics? MergeDiagnostics(
         DeviceHardwareDiagnostics? existing,
         DeviceHeartbeatMetadata? metadata)
     {
         if (metadata is null) return existing;
+        var scaleState = NormalizeScaleState(metadata.ScaleState);
         var hasAny = metadata.MlxReady.HasValue || metadata.MaxReady.HasValue || metadata.DistanceReady.HasValue ||
                      metadata.MicReady.HasValue || metadata.SpeakerReady.HasValue ||
                      !string.IsNullOrWhiteSpace(metadata.AudioOutputSafetyMode) ||
                      metadata.SampleRateHz.HasValue || metadata.FreeHeapBytes.HasValue ||
-                     metadata.MaxPulseGapMs.HasValue;
+                     metadata.MaxPulseGapMs.HasValue || scaleState is not null;
         if (!hasAny) return existing;
         var safety = !string.IsNullOrWhiteSpace(metadata.AudioOutputSafetyMode)
             ? metadata.AudioOutputSafetyMode.Trim()[..Math.Min(32, metadata.AudioOutputSafetyMode.Trim().Length)]
@@ -158,7 +171,8 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             safety,
             metadata.SampleRateHz ?? existing?.SampleRateHz,
             metadata.FreeHeapBytes ?? existing?.FreeHeapBytes,
-            metadata.MaxPulseGapMs ?? existing?.MaxPulseGapMs);
+            metadata.MaxPulseGapMs ?? existing?.MaxPulseGapMs,
+            scaleState ?? existing?.ScaleState);
     }
 
     private static IReadOnlyList<string>? ParseCapabilitiesCsv(string? csv)
@@ -236,7 +250,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             string? stationId = reader.IsDBNull(7) ? null : reader.GetString(7);
             string? firmwareVersion = reader.IsDBNull(8) ? null : reader.GetString(8);
             var diagnostics = reader.IsDBNull(9) ? null : DeserializeDiagnostics(reader.GetString(9));
-            result.Add(new DeviceInfo(deviceId, active, lastSeen, status, scaleConnected, scaleProtocol, scaleCaps, nodeRole, stationId, firmwareVersion, diagnostics));
+            result.Add(new DeviceInfo(deviceId, active, lastSeen, status, scaleConnected, scaleProtocol, scaleCaps, nodeRole, stationId, firmwareVersion, diagnostics, diagnostics?.ScaleState));
         }
         return result;
     }
@@ -410,7 +424,7 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             var nowForEval = effectiveLastSeen > seenAtUtc ? effectiveLastSeen : seenAtUtc;
             var status = DeviceConnectionRule.Evaluate(true, effectiveLastSeen, nowForEval, onlineWindow);
             var capsList = ParseCapabilitiesCsv(effectiveScaleCaps);
-            _events?.PublishDevice(new DeviceInfo(deviceId, true, effectiveLastSeen, status, effectiveScaleConn, effectiveScaleProto, capsList, effectiveNodeRole, effectiveStationId, effectiveFw, mergedDiag));
+            _events?.PublishDevice(new DeviceInfo(deviceId, true, effectiveLastSeen, status, effectiveScaleConn, effectiveScaleProto, capsList, effectiveNodeRole, effectiveStationId, effectiveFw, mergedDiag, mergedDiag?.ScaleState));
             return new DeviceActiveSessionSync(deviceId, true, effectiveLastSeen, status, seenAtUtc, activeSession, lastEndedSession, effectiveScaleConn, effectiveScaleProto, capsList);
         }
     }
@@ -532,9 +546,11 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             _events?.PublishReading(reading, sessionOwner);
             if (reading.SessionId is null && lastSeenAdvanced)
             {
-                // Preserve non-sensitive device connectivity visibility without broadcasting unattached physiological readings.
+                // Preserve non-sensitive device connectivity & scale metadata without broadcasting unattached physiological readings.
                 var status = DeviceConnectionRule.Evaluate(true, effectiveLastSeen, effectiveLastSeen, _deviceOnlineWindow);
-                _events?.PublishDevice(new DeviceInfo(reading.DeviceId, true, effectiveLastSeen, status));
+                var freshDevice = Devices().FirstOrDefault(d => d.DeviceId == reading.DeviceId)
+                                  ?? new DeviceInfo(reading.DeviceId, true, effectiveLastSeen, status);
+                _events?.PublishDevice(freshDevice);
             }
             return new IngestAttempt(IngestResult.Accepted, reading);
         }

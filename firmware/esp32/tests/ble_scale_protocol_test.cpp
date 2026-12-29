@@ -604,7 +604,7 @@ void testR01NvsBindingPreservationAndMultiScaleSelection() {
   assert(!selMulti.bound().valid && !selMulti.selectionRequired());
 }
 
-// P27-B01-R01 Regression #4: Bounded GATT discovery/CCCD timeouts and exponential reconnect backoff.
+// P27-B01-R01 + P27-B05 Regression #4: Bounded GATT discovery/CCCD timeouts and adaptive reconnect backoff.
 void testR01GattWatchdogTimeoutsAndBackoff() {
   BleScale::ConnectionWatchdog wd;
   assert(wd.phase() == BleScale::ConnectionPhase::Idle);
@@ -615,22 +615,141 @@ void testR01GattWatchdogTimeoutsAndBackoff() {
   assert(wd.isTimedOut(7000));
   wd.onFailureOrDisconnect(7000, /*countAsFailure=*/true);
   assert(wd.phase() == BleScale::ConnectionPhase::Idle);
-  assert(wd.currentBackoffMs() == 8000);  // 4000 << 1
+  assert(wd.consecutiveFailures() == 1);
+  assert(wd.currentBackoffMs() == 1500);  // adaptive failure #1: 1.5s
+  assert(wd.isInBackoff(8000));
+  assert(!wd.isInBackoff(8500));
 
-  // Stuck in SubscribingCccd -> times out after 4000 ms
-  wd.enter(BleScale::ConnectionPhase::SubscribingCccd, 20000);
-  assert(!wd.isTimedOut(23500));
-  assert(wd.isTimedOut(24000));
-  wd.onFailureOrDisconnect(24000, /*countAsFailure=*/true);
-  assert(wd.currentBackoffMs() == 16000);  // capped at 16s
+  // Stuck in SubscribingCccd -> times out after 4000 ms -> failure #2: 3s, #3: 6s, #4: 12s cap
+  wd.enter(BleScale::ConnectionPhase::SubscribingCccd, 10000);
+  assert(!wd.isTimedOut(13500));
+  assert(wd.isTimedOut(14000));
+  wd.onFailureOrDisconnect(14000, /*countAsFailure=*/true);
+  assert(wd.currentBackoffMs() == 3000);
+  wd.onFailureOrDisconnect(18000, /*countAsFailure=*/true);
+  assert(wd.currentBackoffMs() == 6000);
+  wd.onFailureOrDisconnect(25000, /*countAsFailure=*/true);
+  assert(wd.currentBackoffMs() == 12000);  // capped at 12s
+  wd.onFailureOrDisconnect(38000, /*countAsFailure=*/true);
+  assert(wd.currentBackoffMs() == 12000);
 
-  // Backoff blocks immediate re-scan until 16s passes
-  assert(!wd.canStartScan(30000, 0, 5000));
-  assert(wd.canStartScan(40000, 0, 5000));
+  // Backoff blocks immediate re-scan until 12s passes
+  assert(!wd.canStartScan(45000, 0, 3500));
+  assert(wd.canStartScan(50000, 0, 3500));
 
-  // Reaching Ready resets failure count & backoff to 4s
-  wd.enter(BleScale::ConnectionPhase::Ready, 41000);
-  assert(wd.consecutiveFailures() == 0 && wd.currentBackoffMs() == 4000);
+  // Reaching Ready resets failure count; clean disconnect uses fast 800 ms recovery!
+  wd.enter(BleScale::ConnectionPhase::Ready, 51000);
+  assert(wd.consecutiveFailures() == 0);
+  wd.onFailureOrDisconnect(55000, /*countAsFailure=*/false);
+  assert(wd.consecutiveFailures() == 0 && wd.currentBackoffMs() == 800);
+  assert(!wd.canStartScan(55500, 0, 3500));
+  assert(wd.canStartScan(55800, 0, 3500));
+}
+
+// P27-B05 Regression #5: Adaptive background discovery, all 10 lifecycle states, repeated
+// disconnect/reconnect cycles, boot-before-scale / scale-before-boot, and passive out-of-exam weight!
+void testP27B05AdaptiveBackgroundDiscoveryAndLifecycle() {
+  // 1. Adaptive scan intervals eliminate the old 11s blind spot while respecting Wi-Fi coexistence
+  assert(BleScale::AdaptiveScanPolicy::ScanDurationSec == 3);
+  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(10000, 0, false) == 3500);     // boot boost
+  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(60000, 0, false) == 4500);     // normal background
+  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(200000, 0, false) == 6500);    // deep idle (>3m)
+  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(200000, 0, true) == 3500);     // exam snaps to fast!
+
+  // 2. Full 10-state lifecycle resolution
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::Idle, false, false, false, false, false) ==
+         BleScale::ScaleLifecycleState::Disconnected);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::Idle, true, true, false, false, false) ==
+         BleScale::ScaleLifecycleState::Disconnected);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::Idle, true, false, true, false, false) ==
+         BleScale::ScaleLifecycleState::Recovering);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::Scanning, true, false, false, false, false) ==
+         BleScale::ScaleLifecycleState::Searching);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::StoppingScan, true, false, false, false, false) ==
+         BleScale::ScaleLifecycleState::Discovered);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::OpeningGatt, true, false, false, false, false) ==
+         BleScale::ScaleLifecycleState::Connecting);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::DiscoveringServices, true, false, false, false, false) ==
+         BleScale::ScaleLifecycleState::DiscoveringServices);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::SubscribingCccd, true, false, false, false, false) ==
+         BleScale::ScaleLifecycleState::Subscribing);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::Ready, true, false, false, false, false) ==
+         BleScale::ScaleLifecycleState::Connected);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::Ready, true, false, false, true, false) ==
+         BleScale::ScaleLifecycleState::Measuring);
+  assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::Ready, true, false, false, true, true) ==
+         BleScale::ScaleLifecycleState::StableMeasurement);
+
+  // 3. Repeated disconnect/reconnect cycles (5x) with NVS-bound scale + unrelated nearby BLE devices
+  const uint8_t boundMac[6] = {0xAA, 0xBB, 0xCC, 0x11, 0x22, 0x33};
+  const uint8_t noiseMac[6] = {0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01};
+  BleScale::AdvertisementInfo noiseInfo{};
+  strcpy(noiseInfo.name, "SmartTV");
+  BleScale::AdvertisementInfo boundInfo{};
+  boundInfo.hasIfServiceFFF0 = true;
+  strcpy(boundInfo.name, "IF_B2A");
+
+  BleScale::BindingSelector sel;
+  sel.loadBound(boundMac, 0);
+  BleScale::ConnectionWatchdog wd;
+  uint32_t now = 1000;
+  for (int cycle = 0; cycle < 5; ++cycle) {
+    assert(wd.canStartScan(now, 0, 3500));
+    wd.enter(BleScale::ConnectionPhase::Scanning, now);
+    // Unrelated BLE device ignored; does NOT stop scan
+    assert(!sel.onAdvertisement(noiseMac, 0, -45, noiseInfo));
+    // Known NVS-bound scale detected -> stops scan IMMEDIATELY to connect!
+    assert(sel.onAdvertisement(boundMac, 0, -62, boundInfo));
+    BleScale::PeerAddress target{};
+    assert(sel.finishScan(target) == BleScale::ScanDecision::ConnectBound);
+    assert(BleScale::macEqual6(target.mac, boundMac));
+    wd.enter(BleScale::ConnectionPhase::StoppingScan, now + 100);
+    wd.enter(BleScale::ConnectionPhase::OpeningGatt, now + 150);
+    wd.enter(BleScale::ConnectionPhase::DiscoveringServices, now + 350);
+    wd.enter(BleScale::ConnectionPhase::SubscribingCccd, now + 550);
+    wd.enter(BleScale::ConnectionPhase::Ready, now + 700);
+    // While connected (Ready), scanning MUST remain blocked!
+    assert(!wd.canStartScan(now + 20000, 0, 3500));
+    // Scale sleeps / disconnects cleanly -> enters Recovering (800 ms) then resumes automatically!
+    wd.onFailureOrDisconnect(now + 25000, /*countAsFailure=*/false);
+    assert(wd.isInBackoff(now + 25500));
+    now += 25900;
+  }
+
+  // 4. Out-of-exam passive measurement updates passive live/stable state WITHOUT persisting
+  //    or leaking into a subsequent examination!
+  BleScale::MeasurementTracker tracker;
+  tracker.onConnected(1000);
+  tracker.setExamContext(0, false, 1000);
+  uint8_t liveFrame[14], stableFrame[14], zeroFrame[14];
+  buildIfFrame(liveFrame, 5880, 1296, 0x12, 0xA0);
+  buildIfFrame(stableFrame, 5945, 1311, 0x12, 0xAA);
+  buildIfFrame(zeroFrame, 0, 0, 0x12, 0xA0);
+  const auto fLive = BleScale::decodeIfVendorWeightFrame(liveFrame, sizeof(liveFrame));
+  const auto fStable = BleScale::decodeIfVendorWeightFrame(stableFrame, sizeof(stableFrame));
+  const auto fZero = BleScale::decodeIfVendorWeightFrame(zeroFrame, sizeof(zeroFrame));
+
+  bool newlyStable = false;
+  assert(!tracker.observe(fLive, 2000, newlyStable));
+  assert(tracker.state().hasPassiveLive && approx(tracker.state().passiveLiveWeightKg, 58.80f));
+  assert(!tracker.state().hasStableWeight);
+
+  assert(!tracker.observe(fStable, 3000, newlyStable));
+  assert(!newlyStable);
+  assert(tracker.state().hasPassiveStable && approx(tracker.state().passiveStableWeightKg, 59.45f));
+  assert(!tracker.state().hasStableWeight);  // NEVER persisted outside an exam!
+
+  // Now an exam starts -> passive flags wipe and cached pre-exam stable 59.45 kg MUST be rejected!
+  tracker.setExamContext(1, true, 4000);
+  assert(!tracker.state().hasPassiveStable && !tracker.state().hasPassiveLive);
+  assert(!tracker.observe(fStable, 4500, newlyStable));  // stale pre-exam replay rejected!
+  assert(!tracker.state().hasStableWeight);
+
+  // Fresh cycle (unload + live + stable) inside the exam IS accepted cleanly!
+  tracker.observe(fZero, 5000, newlyStable);
+  tracker.observe(fLive, 6000, newlyStable);
+  assert(tracker.observe(fStable, 7000, newlyStable) && newlyStable);
+  assert(tracker.state().hasStableWeight && approx(tracker.state().stableWeightKg, 59.45f));
 }
 
 }  // namespace
@@ -646,6 +765,7 @@ int main() {
   testR02StableDeliveryBufferDurabilityAndIdempotency();
   testR01NvsBindingPreservationAndMultiScaleSelection();
   testR01GattWatchdogTimeoutsAndBackoff();
-  printf("ble_scale_protocol_test: ALL PASS (including P27-B01-R01 and P27-B01-R02)\n");
+  testP27B05AdaptiveBackgroundDiscoveryAndLifecycle();
+  printf("ble_scale_protocol_test: ALL PASS (including P27-B01-R01, P27-B01-R02, and P27-B05)\n");
   return 0;
 }

@@ -149,7 +149,24 @@ def main() -> int:
                     "POST",
                     "/api/v1/simulation/devices/esp32-scale-smoke/heartbeat",
                     {
+                        "scaleConnected": False,
+                        "scaleState": "searching",
+                        "scaleProtocol": "unknown",
+                    },
+                    headers={"X-Device-Key": dev_key},
+                )
+                assert st == 200 and hb_meta["scaleConnected"] is False
+                st_devs, devs_searching, _ = alice.request("GET", "/api/v1/devices")
+                assert st_devs == 200
+                sc_dev = next(d for d in devs_searching if d["deviceId"] == "esp32-scale-smoke")
+                assert sc_dev["scaleState"] == "searching", f"Expected searching scaleState, got {sc_dev}"
+
+                st, hb_meta, _ = raw.request(
+                    "POST",
+                    "/api/v1/simulation/devices/esp32-scale-smoke/heartbeat",
+                    {
                         "scaleConnected": True,
+                        "scaleState": "connected",
                         "scaleProtocol": "ble_scale_if_fff0",
                         "scaleSupportsWeight": True,
                         "scaleSupportsBodyComp": False,
@@ -159,6 +176,10 @@ def main() -> int:
                 assert st == 200 and hb_meta["scaleConnected"] is True, f"Scale metadata heartbeat failed: {hb_meta}"
                 assert hb_meta["scaleProtocol"] == "ble_scale_if_fff0"
                 assert hb_meta["scaleCapabilities"] == ["weight"]
+                st_devs2, devs_conn, _ = alice.request("GET", "/api/v1/devices")
+                assert st_devs2 == 200
+                sc_dev2 = next(d for d in devs_conn if d["deviceId"] == "esp32-scale-smoke")
+                assert sc_dev2["scaleState"] == "connected", f"Expected connected scaleState, got {sc_dev2}"
 
                 # 2. Start weight examination for Alice
                 st, sess1, _ = alice.request(

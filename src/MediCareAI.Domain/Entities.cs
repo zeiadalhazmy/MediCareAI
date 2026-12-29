@@ -70,7 +70,8 @@ public sealed record DeviceHardwareDiagnostics(
     string? AudioOutputSafetyMode = null,
     int? SampleRateHz = null,
     long? FreeHeapBytes = null,
-    int? MaxPulseGapMs = null);
+    int? MaxPulseGapMs = null,
+    string? ScaleState = null);
 
 public sealed record DeviceHeartbeatMetadata(
     bool? ScaleConnected = null,
@@ -89,7 +90,8 @@ public sealed record DeviceHeartbeatMetadata(
     string? AudioOutputSafetyMode = null,
     int? SampleRateHz = null,
     long? FreeHeapBytes = null,
-    int? MaxPulseGapMs = null);
+    int? MaxPulseGapMs = null,
+    string? ScaleState = null);
 
 public sealed record DeviceInfo(
     string DeviceId,
@@ -102,7 +104,8 @@ public sealed record DeviceInfo(
     string? NodeRole = null,
     string? StationId = null,
     string? FirmwareVersion = null,
-    DeviceHardwareDiagnostics? Diagnostics = null);
+    DeviceHardwareDiagnostics? Diagnostics = null,
+    string? ScaleState = null);
 
 public sealed record PhysicalStationBinding(
     string StationId,

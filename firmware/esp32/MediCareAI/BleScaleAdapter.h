@@ -35,6 +35,7 @@ struct Snapshot {
   bool selectionRequired = false;
   uint8_t candidateCount = 0;
   BleScale::ConnectionPhase phase = BleScale::ConnectionPhase::Idle;
+  BleScale::ScaleLifecycleState lifecycleState = BleScale::ScaleLifecycleState::Disconnected;
   BleScale::ProtocolKind protocol = BleScale::ProtocolKind::Unknown;
   bool supportsWeight = false;
   bool supportsBodyComp = false;
@@ -52,13 +53,21 @@ struct Snapshot {
   bool hasVerifiedBodyComp = false;
   BleScale::ProtocolKind bodyCompProtocol = BleScale::ProtocolKind::Unknown;
   BleScale::BodyCompositionReading bodyComp{};
+  bool hasPassiveLive = false;
+  float passiveLiveWeightKg = NAN;
+  bool hasPassiveStable = false;
+  float passiveStableWeightKg = NAN;
+  uint32_t lastScanStartToAdvMs = 0;
+  uint32_t lastAdvToReadyMs = 0;
+  uint32_t scanCount = 0;
+  uint32_t connectCount = 0;
+  uint32_t disconnectCount = 0;
 };
 
 namespace detail {
 
-constexpr uint32_t kIdleScanIntervalMs = 15000;
-constexpr uint32_t kActiveWeightScanIntervalMs = 5000;
-constexpr uint32_t kScanDurationSec = 4;
+constexpr uint32_t kPassiveLiveFreshMs = 4000;
+constexpr uint32_t kPassiveStableFreshMs = 6000;
 
 struct ServiceRange {
   bool found = false;
@@ -82,6 +91,14 @@ static uint16_t gConnId = 0xFFFF;
 static BleScale::PeerAddress gPendingConnect{};
 static BleScale::PeerAddress gActivePeer{};
 static uint32_t gLastScanStartMs = 0;
+static uint32_t gLastActivityOrBootMs = 0;
+static uint32_t gLastAdvDetectedAtMs = 0;
+static uint32_t gLastScanStartToAdvMs = 0;
+static uint32_t gLastAdvToReadyMs = 0;
+static uint32_t gScanCount = 0;
+static uint32_t gConnectCount = 0;
+static uint32_t gDisconnectCount = 0;
+static uint32_t gFailureCount = 0;
 
 static bool gPendingSaveBound = false;
 static BleScale::PeerAddress gSaveBoundCopy{};
@@ -314,6 +331,11 @@ inline void finalizeReadyIfAllSubscribed(esp_gatt_if_t gattcIf, uint16_t connId,
       proto = gProtocol;
       gWatchdog.enter(BleScale::ConnectionPhase::Ready, nowMs);
       gTracker.onConnected(nowMs);
+      gLastActivityOrBootMs = nowMs;
+      gConnectCount++;
+      if (gLastAdvDetectedAtMs != 0) {
+        gLastAdvToReadyMs = static_cast<uint32_t>(nowMs - gLastAdvDetectedAtMs);
+      }
       becameReady = true;
     }
   }
@@ -323,10 +345,19 @@ inline void finalizeReadyIfAllSubscribed(esp_gatt_if_t gattcIf, uint16_t connId,
     Serial.println("BLE scale: peer rejected to preserve existing NVS scale binding");
     esp_ble_gattc_close(gattcIf, connId);
   } else if (becameReady) {
-    Serial.printf("BLE scale: READY protocol=%s weight=%d bodyComp=%d freeHeap=%u\n",
+    uint32_t scanToAdv = 0, advToReady = 0, connects = 0;
+    portENTER_CRITICAL(&gMux);
+    scanToAdv = gLastScanStartToAdvMs;
+    advToReady = gLastAdvToReadyMs;
+    connects = gConnectCount;
+    portEXIT_CRITICAL(&gMux);
+    Serial.printf("BLE scale: READY protocol=%s weight=%d bodyComp=%d scanToAdvMs=%lu advToReadyMs=%lu connects=%lu freeHeap=%u\n",
                   BleScale::protocolName(proto),
                   wSup ? 1 : 0,
                   bcSup ? 1 : 0,
+                  static_cast<unsigned long>(scanToAdv),
+                  static_cast<unsigned long>(advToReady),
+                  static_cast<unsigned long>(connects),
                   ESP.getFreeHeap());
   }
 }
@@ -334,13 +365,15 @@ inline void finalizeReadyIfAllSubscribed(esp_gatt_if_t gattcIf, uint16_t connId,
 inline void startScanIfAllowed(uint32_t nowMs) {
   if (!gBleReady.load() || !gScanParamsReady.load()) return;
 
-  const uint32_t interval = gWeightExamActive.load() ? kActiveWeightScanIntervalMs : kIdleScanIntervalMs;
   bool shouldStart = false;
 
   portENTER_CRITICAL(&gMux);
+  const uint32_t interval = BleScale::AdaptiveScanPolicy::selectScanIntervalMs(
+      nowMs, gLastActivityOrBootMs, gWeightExamActive.load());
   if (!gSelector.selectionRequired() &&
       gWatchdog.canStartScan(nowMs, gLastScanStartMs, interval)) {
     gLastScanStartMs = nowMs;
+    gScanCount++;
     gSelector.beginScan();
     gPendingConnect = BleScale::PeerAddress{};
     gWatchdog.enter(BleScale::ConnectionPhase::Scanning, nowMs);
@@ -349,9 +382,10 @@ inline void startScanIfAllowed(uint32_t nowMs) {
   portEXIT_CRITICAL(&gMux);
 
   if (shouldStart) {
-    const esp_err_t err = esp_ble_gap_start_scanning(kScanDurationSec);
+    const esp_err_t err = esp_ble_gap_start_scanning(BleScale::AdaptiveScanPolicy::ScanDurationSec);
     if (err != ESP_OK) {
       portENTER_CRITICAL(&gMux);
+      gFailureCount++;
       gWatchdog.onFailureOrDisconnect(millis(), /*countAsFailure=*/true);
       portEXIT_CRITICAL(&gMux);
     }
@@ -390,6 +424,12 @@ inline void gapCallback(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* pa
             gWatchdog.enter(BleScale::ConnectionPhase::Idle, nowMs);
           } else if (decision == BleScale::ScanDecision::None) {
             gWatchdog.enter(BleScale::ConnectionPhase::Idle, nowMs);
+          } else {
+            gLastAdvDetectedAtMs = nowMs;
+            gLastActivityOrBootMs = nowMs;
+            if (gLastScanStartMs != 0) {
+              gLastScanStartToAdvMs = static_cast<uint32_t>(nowMs - gLastScanStartMs);
+            }
           }
         }
         portEXIT_CRITICAL(&gMux);
@@ -408,6 +448,7 @@ inline void gapCallback(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* pa
       const auto info = BleScale::parseAdvertisement(rst.ble_adv, advLen);
 
       bool stopNow = false;
+      uint32_t detectedScanToAdvMs = 0;
       portENTER_CRITICAL(&gMux);
       if (gWatchdog.phase() == BleScale::ConnectionPhase::Scanning) {
         if (gSelector.onAdvertisement(rst.bda, static_cast<uint8_t>(rst.ble_addr_type), rst.rssi, info)) {
@@ -415,6 +456,10 @@ inline void gapCallback(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* pa
           const auto dec = gSelector.finishScan(target);
           if (dec == BleScale::ScanDecision::ConnectBound || dec == BleScale::ScanDecision::ConnectSelected) {
             gPendingConnect = target;
+            gLastAdvDetectedAtMs = nowMs;
+            gLastActivityOrBootMs = nowMs;
+            gLastScanStartToAdvMs = gLastScanStartMs != 0 ? static_cast<uint32_t>(nowMs - gLastScanStartMs) : 0;
+            detectedScanToAdvMs = gLastScanStartToAdvMs;
             gWatchdog.enter(BleScale::ConnectionPhase::StoppingScan, nowMs);
             stopNow = true;
           }
@@ -423,6 +468,8 @@ inline void gapCallback(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* pa
       portEXIT_CRITICAL(&gMux);
 
       if (stopNow) {
+        Serial.printf("BLE scale: known peer adv detected in %lu ms (rssi=%d); stopping scan to connect immediately\n",
+                      static_cast<unsigned long>(detectedScanToAdvMs), rst.rssi);
         esp_ble_gap_stop_scanning();
       }
       break;
@@ -466,8 +513,8 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
             .scan_type = BLE_SCAN_TYPE_ACTIVE,
             .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
             .scan_filter_policy = BLE_SCAN_FILTER_ALLOW_ALL,
-            .scan_interval = 0xA0,  // 100 ms (light Wi-Fi coexistence duty cycle)
-            .scan_window = 0x30,    // 30 ms (30% duty so Wi-Fi/MQTT TLS stays responsive)
+            .scan_interval = 0x60,  // 60 ms (fast IF_B2A adv catch; 31.25% duty keeps Wi-Fi/MQTT TLS smooth)
+            .scan_window = 0x1E,    // 18.75 ms (~69% radio airtime free for Wi-Fi)
             .scan_duplicate = BLE_SCAN_DUPLICATE_DISABLE
         };
         esp_ble_gap_set_scan_params(&scanParams);
@@ -480,6 +527,8 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
         portENTER_CRITICAL(&gMux);
         gConnId = 0xFFFF;
         resetDiscoveryStateLocked();
+        gFailureCount++;
+        gLastActivityOrBootMs = nowMs;
         gWatchdog.onFailureOrDisconnect(nowMs, /*countAsFailure=*/true);
         backoff = gWatchdog.currentBackoffMs();
         portEXIT_CRITICAL(&gMux);
@@ -696,6 +745,7 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
       const uint16_t connId = param->disconnect.conn_id;
       bool matched = false;
       bool wasReady = false;
+      uint32_t retryMs = 0;
       portENTER_CRITICAL(&gMux);
       if (connId == gConnId || gConnId == 0xFFFF) {
         matched = true;
@@ -703,12 +753,17 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
         gConnId = 0xFFFF;
         resetDiscoveryStateLocked();
         gTracker.onDisconnected();
+        gDisconnectCount++;
+        if (!wasReady) gFailureCount++;
+        gLastActivityOrBootMs = nowMs;
+        gLastScanStartMs = 0; // Resume background discovery immediately after recovery delay!
         gWatchdog.onFailureOrDisconnect(nowMs, /*countAsFailure=*/!wasReady);
+        retryMs = gWatchdog.currentBackoffMs();
       }
       portEXIT_CRITICAL(&gMux);
       if (matched) {
-        Serial.printf("BLE scale: disconnected reason=0x%02X freeHeap=%u\n",
-                      param->disconnect.reason, ESP.getFreeHeap());
+        Serial.printf("BLE scale: disconnected reason=0x%02X wasReady=%d retryMs=%lu freeHeap=%u\n",
+                      param->disconnect.reason, wasReady ? 1 : 0, static_cast<unsigned long>(retryMs), ESP.getFreeHeap());
       }
       break;
     }
@@ -752,15 +807,33 @@ inline bool begin() {
   }
 
   gBleReady.store(true);
-  Serial.printf("BLE scale: adapter ready (freeHeap=%u)\n", ESP.getFreeHeap());
+  portENTER_CRITICAL(&gMux);
+  gLastActivityOrBootMs = millis();
+  gLastScanStartMs = 0;
+  portEXIT_CRITICAL(&gMux);
+  Serial.printf("BLE scale: adapter ready (adaptive background discovery enabled, freeHeap=%u)\n", ESP.getFreeHeap());
   return true;
+}
+
+inline void requestImmediateRescan() {
+  using namespace detail;
+  const uint32_t nowMs = millis();
+  portENTER_CRITICAL(&gMux);
+  gLastActivityOrBootMs = nowMs;
+  gLastScanStartMs = 0;
+  gWatchdog.resetBackoff();
+  portEXIT_CRITICAL(&gMux);
 }
 
 inline void setExamContext(uint32_t generation, bool examActive, bool weightExamActive) {
   using namespace detail;
-  gWeightExamActive.store(weightExamActive);
+  const bool wasPriority = gWeightExamActive.exchange(weightExamActive);
   const uint32_t nowMs = millis();
   portENTER_CRITICAL(&gMux);
+  if (weightExamActive && !wasPriority) {
+    gLastActivityOrBootMs = nowMs;
+    gLastScanStartMs = 0; // Immediate scan if scale is not yet connected when exam begins
+  }
   gTracker.setExamContext(generation, examActive, nowMs);
   portEXIT_CRITICAL(&gMux);
 }
@@ -836,6 +909,10 @@ inline void printDiagnostics() {
   BleScale::CandidatePeer cands[BleScale::BindingSelector::MaxCandidates]{};
   BleScale::ConnectionPhase phase = BleScale::ConnectionPhase::Idle;
   BleScale::ProtocolKind proto = BleScale::ProtocolKind::Unknown;
+  uint32_t scans = 0, connects = 0, disconnects = 0, failures = 0, scanToAdv = 0, advToReady = 0;
+  const uint32_t nowMs = millis();
+  bool inBackoff = false;
+  bool freshLive = false, freshStable = false;
 
   portENTER_CRITICAL(&gMux);
   bound = gSelector.bound();
@@ -843,14 +920,35 @@ inline void printDiagnostics() {
   candCount = gSelector.candidateCount();
   for (size_t i = 0; i < candCount; ++i) cands[i] = gSelector.candidate(i);
   phase = gWatchdog.phase();
+  inBackoff = gWatchdog.isInBackoff(nowMs);
   proto = gProtocol;
+  scans = gScanCount;
+  connects = gConnectCount;
+  disconnects = gDisconnectCount;
+  failures = gFailureCount;
+  scanToAdv = gLastScanStartToAdvMs;
+  advToReady = gLastAdvToReadyMs;
+  const auto& st = gTracker.state();
+  freshStable = (st.examActive && st.hasStableWeight && !BleScale::elapsedMs(nowMs, st.stableCapturedAtMs, kPassiveStableFreshMs)) ||
+                (!st.examActive && st.hasPassiveStable && !BleScale::elapsedMs(nowMs, st.passiveStableAtMs, kPassiveStableFreshMs));
+  freshLive = (st.examActive && st.hasLiveWeight && !BleScale::elapsedMs(nowMs, st.lastFrameAtMs, kPassiveLiveFreshMs)) ||
+              (!st.examActive && st.hasPassiveLive && !BleScale::elapsedMs(nowMs, st.passiveLiveAtMs, kPassiveLiveFreshMs));
   portEXIT_CRITICAL(&gMux);
 
+  const auto lc = BleScale::resolveLifecycleState(phase, gBleReady.load(), selReq, inBackoff, freshLive, freshStable);
   char macStr[18] = "none";
   if (bound.valid) formatMac(bound.mac, macStr);
-  Serial.printf("BLE scale status: phase=%u bound=%s protocol=%s selectionRequired=%d candidates=%u\n",
+  Serial.printf("BLE scale status: state=%s phase=%u bound=%s protocol=%s selectionRequired=%d candidates=%u scans=%lu connects=%lu disconnects=%lu failures=%lu scanToAdvMs=%lu advToReadyMs=%lu freeHeap=%u\n",
+                BleScale::lifecycleStateName(lc),
                 static_cast<unsigned>(phase), macStr, BleScale::protocolName(proto),
-                selReq ? 1 : 0, static_cast<unsigned>(candCount));
+                selReq ? 1 : 0, static_cast<unsigned>(candCount),
+                static_cast<unsigned long>(scans),
+                static_cast<unsigned long>(connects),
+                static_cast<unsigned long>(disconnects),
+                static_cast<unsigned long>(failures),
+                static_cast<unsigned long>(scanToAdv),
+                static_cast<unsigned long>(advToReady),
+                ESP.getFreeHeap());
   for (size_t i = 0; i < candCount; ++i) {
     char cMac[18];
     formatMac(cands[i].mac, cMac);
@@ -903,6 +1001,7 @@ inline Snapshot snapshot() {
   using namespace detail;
   Snapshot s{};
   s.bleInitialized = gBleReady.load();
+  const uint32_t nowMs = millis();
 
   portENTER_CRITICAL(&gMux);
   s.phase = gWatchdog.phase();
@@ -929,6 +1028,29 @@ inline Snapshot snapshot() {
   s.hasVerifiedBodyComp = st.hasVerifiedBodyComp;
   s.bodyCompProtocol = st.bodyCompProtocol;
   s.bodyComp = st.bodyComp;
+
+  const bool freshExamStable = st.examActive && st.hasStableWeight &&
+      !BleScale::elapsedMs(nowMs, st.stableCapturedAtMs, kPassiveStableFreshMs);
+  const bool freshExamLive = st.examActive && st.hasLiveWeight &&
+      !BleScale::elapsedMs(nowMs, st.lastFrameAtMs, kPassiveLiveFreshMs);
+  s.hasPassiveStable = !st.examActive && st.hasPassiveStable &&
+      !BleScale::elapsedMs(nowMs, st.passiveStableAtMs, kPassiveStableFreshMs);
+  s.passiveStableWeightKg = s.hasPassiveStable ? st.passiveStableWeightKg : NAN;
+  s.hasPassiveLive = !st.examActive && st.hasPassiveLive &&
+      !BleScale::elapsedMs(nowMs, st.passiveLiveAtMs, kPassiveLiveFreshMs);
+  s.passiveLiveWeightKg = s.hasPassiveLive ? st.passiveLiveWeightKg : NAN;
+  s.lifecycleState = BleScale::resolveLifecycleState(
+      s.phase,
+      s.bleInitialized,
+      s.selectionRequired,
+      gWatchdog.isInBackoff(nowMs),
+      freshExamLive || s.hasPassiveLive,
+      freshExamStable || s.hasPassiveStable);
+  s.lastScanStartToAdvMs = gLastScanStartToAdvMs;
+  s.lastAdvToReadyMs = gLastAdvToReadyMs;
+  s.scanCount = gScanCount;
+  s.connectCount = gConnectCount;
+  s.disconnectCount = gDisconnectCount;
   portEXIT_CRITICAL(&gMux);
   return s;
 }
