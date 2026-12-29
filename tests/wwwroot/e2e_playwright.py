@@ -1356,7 +1356,7 @@ def main() -> int:
                     }),
                 )
                 view.wait_for_timeout(150)
-            assert "الخطوة 1 من 3" in view.locator("#product-guided-progress").inner_text(), "Mid-speech readings must NOT skip presence step!"
+            assert "الخطوة 1 من 4" in view.locator("#product-guided-progress").inner_text(), "Mid-speech readings must NOT skip presence step!"
 
             # Complete ONLY presence TTS -> send 2 fresh presence readings -> advances to Step 2 (temperature)
             utts_before_temp = view.evaluate("window.__fakeUtterances.length")
@@ -1407,8 +1407,8 @@ def main() -> int:
                 "Expected pulse step instruction after temperature confirmed",
             )
 
-            # Complete ONLY pulse TTS -> send 2 consistent pulse/SpO2 readings -> AUTO-FINISH + AUTHORITATIVE NARRATION!
-            utts_before_narration = view.evaluate("window.__fakeUtterances.length")
+            # Complete ONLY pulse TTS -> send 2 consistent pulse/SpO2 readings -> advances to Step 4 (weight), NEVER completing prematurely!
+            utts_before_weight = view.evaluate("window.__fakeUtterances.length")
             assert finish_one_tts_chunk(), "Expected pulse utterance to complete"
             for idx, (hr, sp) in enumerate([(75, 98), (76, 98)]):
                 r = product.request.post(
@@ -1425,26 +1425,66 @@ def main() -> int:
                 )
                 assert r.status in (200, 201)
                 view.wait_for_timeout(200)
+            wait_until(
+                view,
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_weight}).some(u => (u.text || '').includes('الميزان'))"),
+                8.0,
+                "Expected weight step instruction after pulse/SpO2 confirmed",
+            )
+            assert "الخطوة 4 من 4" in view.locator("#product-guided-progress").inner_text(), "Full exam must enter Step 4 (weight) before finishing!"
 
-            # Session MUST auto-finish on server and narrate exact snapshot values while mic remains suspended!
+            # Complete ONLY weight TTS -> send unstable weight (must NOT finish) then confirmed stable weight -> AUTO-FINISH + AUTHORITATIVE NARRATION!
+            utts_before_narration = view.evaluate("window.__fakeUtterances.length")
+            assert finish_one_tts_chunk(), "Expected weight utterance to complete"
+            r_live_w = product.request.post(
+                f"{base_url}/api/v1/simulation/readings",
+                headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                data=json.dumps({
+                    "deviceId": args.device_id,
+                    "sessionId": p17_sid,
+                    "measurementId": "p17-weight-live",
+                    "weightKg": 60.05,
+                    "weightStable": False,
+                    "weightSource": "ble_scale_if_fff0",
+                }),
+            )
+            assert r_live_w.status in (200, 201)
+            view.wait_for_timeout(200)
+            assert view.locator("#product-exam-links [data-action='cancel-session']").count() == 1, "Unstable weight must NOT finish full exam!"
+            r_stable_w = product.request.post(
+                f"{base_url}/api/v1/simulation/readings",
+                headers={"X-Device-Key": device_key, "Content-Type": "application/json"},
+                data=json.dumps({
+                    "deviceId": args.device_id,
+                    "sessionId": p17_sid,
+                    "measurementId": "p17-weight-stable",
+                    "weightKg": 60.20,
+                    "weightStable": True,
+                    "weightSource": "ble_scale_if_fff0",
+                }),
+            )
+            assert r_stable_w.status in (200, 201)
+
+            # Session MUST auto-finish on server and narrate exact 4-metric snapshot values while mic remains suspended!
             wait_until(
                 view,
                 lambda: view.locator("#product-exam-links [data-action='start-session']").count() == 1,
                 10.0,
-                "Expected P17 automatic session finish after all measurements stabilized",
+                "Expected automatic session finish after all 4 measurements stabilized",
             )
             wait_until(
                 view,
-                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_narration}).some(u => (u.text || '').includes('36 فاصلة 7') && (u.text || '').includes('76') && (u.text || '').includes('98'))"),
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_narration}).some(u => (u.text || '').includes('36 فاصلة 7') && (u.text || '').includes('76') && (u.text || '').includes('98') && (u.text || '').includes('60 فاصلة 2'))"),
                 10.0,
-                "Expected authoritative snapshot narration matching 36.7 C, 76 bpm, 98%",
+                "Expected authoritative snapshot narration matching 36.7 C, 76 bpm, 98%, 60.2 kg",
             )
             assert "الاستماع متوقف مؤقتًا أثناء القياس" in view.locator("#product-voice-state").inner_text(), (
                 "Mic must remain suspended until final result narration finishes!"
             )
             assert view.locator("#product-result").is_visible()
             result_text = view.locator("#product-result").inner_text()
-            assert "36.7" in result_text
+            assert "36.7" in result_text and "60.20" in result_text
+            assert "عرض التقرير الكامل" in result_text
             assert "نتائج الفحص" in result_text and "نتائج فحص سابق" not in result_text, (
                 f"Just-completed exam must display current results label, got: {result_text}"
             )

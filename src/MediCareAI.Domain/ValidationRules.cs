@@ -481,12 +481,12 @@ public static class ExamScopeRule
     public const string Pulse = "pulse";
     public const string Weight = "weight";
 
-    private static readonly string[] FullRequired = ["temperatureC", "heartRateBpm", "spo2Percent"];
+    private static readonly string[] FullRequired = ["temperatureC", "heartRateBpm", "spo2Percent", "weightKg"];
     private static readonly string[] TempRequired = ["temperatureC"];
     private static readonly string[] PulseRequired = ["heartRateBpm", "spo2Percent"];
     private static readonly string[] WeightRequired = ["weightKg"];
-    private static readonly string[] TempUnrequested = ["heartRateBpm", "spo2Percent"];
-    private static readonly string[] PulseUnrequested = ["temperatureC"];
+    private static readonly string[] TempUnrequested = ["heartRateBpm", "spo2Percent", "weightKg"];
+    private static readonly string[] PulseUnrequested = ["temperatureC", "weightKg"];
     private static readonly string[] WeightUnrequested = ["temperatureC", "heartRateBpm", "spo2Percent"];
     private static readonly string[] NoneUnrequested = [];
 
@@ -526,7 +526,8 @@ public static class ExamScopeRule
         Weight => string.Equals(field, "weightKg", StringComparison.Ordinal),
         _ => string.Equals(field, "temperatureC", StringComparison.Ordinal) ||
              string.Equals(field, "heartRateBpm", StringComparison.Ordinal) ||
-             string.Equals(field, "spo2Percent", StringComparison.Ordinal)
+             string.Equals(field, "spo2Percent", StringComparison.Ordinal) ||
+             string.Equals(field, "weightKg", StringComparison.Ordinal)
     };
 
     public static bool IsValidFilter(string? scope)

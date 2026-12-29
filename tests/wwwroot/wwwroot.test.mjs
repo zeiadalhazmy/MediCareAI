@@ -796,10 +796,14 @@ test('product guided exam: ordered fresh observations, no skipping, isolated res
   assert.deepEqual(g.progress().results, {temperatureC:40.1});
   assert.equal(run(8,{heartRateBpm:null}), null);
   assert.equal(run(9), null);
-  assert.equal(run(10).key, 'complete');
-  assert.match(g.progress().instruction, /إنهاء الفحص/);
+  assert.equal(run(10).key, 'weight');
+  assert.match(g.progress().instruction, /الميزان/);
   assert.deepEqual(g.progress().results, {temperatureC:40.1,heartRateBpm:75,spo2Percent:98});
-  assert.equal(run(11,{}, {...session,status:'completed'}), null);
+  assert.equal(run(11,{weightKg:60.1,weightStable:false}), null);
+  assert.equal(run(12,{weightKg:60.2,weightStable:true}).key, 'complete');
+  assert.match(g.progress().instruction, /إنهاء الفحص/);
+  assert.deepEqual(g.progress().results, {temperatureC:40.1,heartRateBpm:75,spo2Percent:98,weightKg:60.2});
+  assert.equal(run(13,{}, {...session,status:'completed'}), null);
   assert.deepEqual(g.progress().results, {});
 });
 test('Arabic voice prefers a known female voice when available, without requiring it', () => {
@@ -1034,12 +1038,12 @@ test('P13-08C: guidedExam Step 3 accepts valid MAX30100 pulse/SpO2 independently
   t += 1000;
   assert.equal(exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r4', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: true, temperatureC: 26.23001, heartRateBpm: null, spo2Percent: null }, nowMs: t })?.key, 'pulse');
 
-  // Step 3: finger on MAX30100 with separate HW-511 IR sensor unblocked (objectDetected: false)
+  // Step 3: finger on MAX30100 with separate HW-511 IR sensor unblocked (objectDetected: false) -> advances to weight step
   t += 1000;
   exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r5', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: false, temperatureC: null, heartRateBpm: 76, spo2Percent: 98 }, nowMs: t });
   t += 1000;
-  const doneCue = exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r6', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: false, temperatureC: null, heartRateBpm: 76, spo2Percent: 98 }, nowMs: t });
-  assert.equal(doneCue?.key, 'complete');
+  const weightCue = exam.evaluate({ device: dev, session: sess, latestReading: { id: 'r6', deviceId: 'esp32-01', sessionId: 's-1', receivedAtUtc: iso(t), objectDetected: false, temperatureC: null, heartRateBpm: 76, spo2Percent: 98 }, nowMs: t });
+  assert.equal(weightCue?.key, 'weight');
   assert.equal(exam.progress().results.heartRateBpm, 76);
   assert.equal(exam.progress().results.spo2Percent, 98);
   assert.equal(formatMetricValue(exam.progress().results.temperatureC, '°C', 1), '26.2 °C');
@@ -1609,7 +1613,7 @@ test('P16: guidedExam supports independent HR/SpO2, timeout without auto-advance
   assert.equal(g.progress().results.heartRateBpm, 75, 'Valid HR must lock independently even when SpO2 is still acquiring');
   assert.equal(g.progress().partialResultsAvailable, true);
   assert.equal(g.progress().completionStatus, 'partial');
-  assert.deepEqual(g.progress().missingFields, ['spo2Percent']);
+  assert.deepEqual(g.progress().missingFields, ['spo2Percent', 'weightKg']);
 
   // Finger removal (all null) MUST NOT erase accepted temperatureC or heartRateBpm!
   assert.equal(
@@ -1634,12 +1638,14 @@ test('P16: guidedExam supports independent HR/SpO2, timeout without auto-advance
   assert.equal(g.progress().results.temperatureC, 36.7);
   assert.equal(g.progress().results.heartRateBpm, 75);
 
-  // Two valid SpO2 readings now complete the examination cleanly!
+  // Two valid SpO2 readings advance to weight step, then stable weight completes the full examination cleanly!
   assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(44, { objectDetected: false, spo2Percent: 98 }), nowMs: 44000 }), null);
-  const doneCue = g.evaluate({ device: devOn, session: sess, latestReading: mk(45, { objectDetected: false, spo2Percent: 98 }), nowMs: 45000 });
+  const weightCue = g.evaluate({ device: devOn, session: sess, latestReading: mk(45, { objectDetected: false, spo2Percent: 98 }), nowMs: 45000 });
+  assert.equal(weightCue?.key, 'weight');
+  const doneCue = g.evaluate({ device: devOn, session: sess, latestReading: mk(46, { objectDetected: false, weightKg: 60.2, weightStable: true }), nowMs: 46000 });
   assert.equal(doneCue?.key, 'complete');
   assert.equal(g.progress().completionStatus, 'complete');
-  assert.deepEqual(g.progress().results, { temperatureC: 36.7, heartRateBpm: 75, spo2Percent: 98 });
+  assert.deepEqual(g.progress().results, { temperatureC: 36.7, heartRateBpm: 75, spo2Percent: 98, weightKg: 60.2 });
   assert.equal(g.progress().isAcquiringMeasurement, false, 'Completed exam must exit measurement suspension');
 });
 
@@ -2203,7 +2209,10 @@ test('P17-R01: targeted scope narration & card projection strictly respect reque
   const tempProj = extractAuthoritativeScopedMetrics(fullSnap, 'temperature');
   assert.equal(tempProj.allRequiredConfirmed, true);
   assert.equal(tempProj.isPartial, false);
-  assert.deepEqual(tempProj.values, { temperatureC: 36.7, heartRateBpm: null, spo2Percent: null });
+  assert.equal(tempProj.values.temperatureC, 36.7);
+  assert.equal(tempProj.values.heartRateBpm, null);
+  assert.equal(tempProj.values.spo2Percent, null);
+  assert.equal(tempProj.values.weightKg, null);
   const tempNar = buildAuthoritativeResultNarration(fullSnap, { scope: 'temperature' });
   assert.equal(tempNar.allRequiredConfirmed, true);
   assert.match(tempNar.spokenText, /36 فاصلة 7 درجة مئوية/);
@@ -2824,7 +2833,7 @@ test('P23-R01: validateConfirmedCompletedSnapshot enforces exam scope and reject
   assert.equal(tempOnlyWithOutOfScope.record.values.heartRateBpm, null, 'Out-of-scope HR must be excluded');
   assert.equal(tempOnlyWithOutOfScope.record.values.spo2Percent, null, 'Out-of-scope SpO2 must be excluded');
   assert.deepEqual(tempOnlyWithOutOfScope.record.missingFields, []);
-  assert.deepEqual(tempOnlyWithOutOfScope.record.unrequestedFields, ['heartRateBpm', 'spo2Percent']);
+  assert.deepEqual(tempOnlyWithOutOfScope.record.unrequestedFields, ['heartRateBpm', 'spo2Percent', 'weightKg']);
 
   const pulseOnlyWithOnlyOutOfScopeTemp = validateConfirmedCompletedSnapshot(
     {
@@ -3091,15 +3100,20 @@ test('P26 (G0 & G3): authoritative conversation busy state (thinking + processin
   assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(9, { temperatureC: 36.6 }), nowMs: 9000 })?.key, 'pulse');
   assert.equal(g.progress().results.temperatureC, 36.6);
 
-  // Phase 2 (pulse): disconnect mid-step -> reconnect -> accepted temperature preserved & pulse/SpO2 completes!
+  // Phase 2 (pulse): disconnect mid-step -> reconnect -> accepted temperature preserved & advances to weight!
   assert.equal(g.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 10000 })?.key, 'offline');
   assert.equal(g.progress().results.temperatureC, 36.6, 'Disconnect during pulse must preserve accepted temperature');
   assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 11000 })?.key, 'pulse');
   assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(12, { heartRateBpm: 74, spo2Percent: 98 }), nowMs: 12000 }), null);
-  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(13, { heartRateBpm: 75, spo2Percent: 98 }), nowMs: 13000 })?.key, 'complete');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(13, { heartRateBpm: 75, spo2Percent: 98 }), nowMs: 13000 })?.key, 'weight');
+  // Phase 3 (weight): disconnect mid-step -> reconnect -> accepted temp/HR/SpO2 preserved & stable weight completes!
+  assert.equal(g.evaluate({ device: devOff, session: sess, latestReading: null, nowMs: 14000 })?.key, 'offline');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: null, nowMs: 15000 })?.key, 'weight');
+  assert.equal(g.evaluate({ device: devOn, session: sess, latestReading: mk(16, { weightKg: 60.45, weightStable: true }), nowMs: 16000 })?.key, 'complete');
   assert.equal(g.progress().results.temperatureC, 36.6);
   assert.equal(g.progress().results.heartRateBpm, 75);
   assert.equal(g.progress().results.spo2Percent, 98);
+  assert.equal(g.progress().results.weightKg, 60.45);
 });
 
 test('P26-R01 (FIX-02): reminder delivery acknowledges ONLY after actual audio playback starts and releases on decode/suspend/cancel/disconnect/stale callbacks', async () => {
@@ -4048,4 +4062,127 @@ test('P27-B05: simplified Arabic scale status labels cover all lifecycle states 
     scaleState: 'measuring',
   });
   assert.equal(updated.scaleState, 'measuring');
+});
+
+test('P27-B06: unified full examination integrates weight, skip/retry, refresh hydration, voice intents, narration, and printable report', async () => {
+  const { createGuidedExamController } = await import('../../src/MediCareAI.Api/wwwroot/js/guidedExam.js');
+  const { parseVoiceCommand, hasEmergencySymptoms } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js');
+  const { buildAuthoritativeResultNarration, extractAuthoritativeScopedMetrics } = await import('../../src/MediCareAI.Api/wwwroot/js/examNarration.js');
+  const { renderHealthReportDocument } = await import('../../src/MediCareAI.Api/wwwroot/js/healthReport.js');
+
+  // 1. Natural Arabic full-exam intents + retry/skip voice commands + emergency precedence preserved
+  assert.deepEqual(parseVoiceCommand('افحصني'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.deepEqual(parseVoiceCommand('اعمل لي فحص شامل'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.deepEqual(parseVoiceCommand('أشتي أقيس الحرارة والنبض والأكسجين والوزن'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.deepEqual(parseVoiceCommand('شيك على صحتي'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.deepEqual(parseVoiceCommand('أعد القياس'), { type: 'retry_step' });
+  assert.deepEqual(parseVoiceCommand('تخطى الخطوة'), { type: 'skip_step' });
+  assert.equal(hasEmergencySymptoms('شيك على صحتي وعندي ألم شديد في الصدر'), true);
+  assert.equal(parseVoiceCommand('شيك على صحتي وعندي ألم شديد في الصدر'), null);
+
+  // 2. Full exam 4-step lifecycle with skipStep() for unavailable BLE scale -> partial (never falsely complete!)
+  const g = createGuidedExamController({ cooldownMs: 15000, stepTimeoutMs: 20000 });
+  const devScaleOff = { deviceId: 'esp32-1', active: true, connectionStatus: 'online', scaleConnected: false };
+  const sess = { id: 'sess-full-1', deviceId: 'esp32-1', status: 'active', examScope: 'full' };
+  const mk = (sec, extra = {}) => ({
+    id: `r-${sec}`,
+    deviceId: 'esp32-1',
+    sessionId: 'sess-full-1',
+    receivedAtUtc: new Date(sec * 1000).toISOString(),
+    objectDetected: true,
+    temperatureC: null,
+    heartRateBpm: null,
+    spo2Percent: null,
+    weightKg: null,
+    weightStable: null,
+    ...extra,
+  });
+
+  assert.equal(g.evaluate({ device: devScaleOff, session: sess, latestReading: null, nowMs: 1000 })?.key, 'presence');
+  assert.equal(g.progress().totalSteps, 4);
+  assert.equal(g.evaluate({ device: devScaleOff, session: sess, latestReading: mk(2), nowMs: 2000 }), null);
+  assert.equal(g.evaluate({ device: devScaleOff, session: sess, latestReading: mk(3), nowMs: 3000 })?.key, 'temperature');
+  assert.equal(g.evaluate({ device: devScaleOff, session: sess, latestReading: mk(4, { temperatureC: 36.5 }), nowMs: 4000 }), null);
+  assert.equal(g.progress().metricStates.temperatureC, 'stabilizing');
+  assert.equal(g.evaluate({ device: devScaleOff, session: sess, latestReading: mk(5, { temperatureC: 36.6 }), nowMs: 5000 })?.key, 'pulse');
+  assert.equal(g.evaluate({ device: devScaleOff, session: sess, latestReading: mk(6, { objectDetected: false, heartRateBpm: 74, spo2Percent: 98 }), nowMs: 6000 }), null);
+  const wCue = g.evaluate({ device: devScaleOff, session: sess, latestReading: mk(7, { objectDetected: false, heartRateBpm: 75, spo2Percent: 98 }), nowMs: 7000 });
+  assert.equal(wCue?.key, 'weight');
+  assert.match(wCue.text, /الميزان بانتظار الإيقاظ/);
+  assert.equal(g.progress().metricStates.weightKg, 'temporarily_unavailable');
+  // Unstable weight (weightStable=false) must NOT complete full exam
+  assert.equal(g.evaluate({ device: devScaleOff, session: sess, latestReading: mk(8, { weightKg: 60.1, weightStable: false }), nowMs: 8000 }), null);
+  assert.equal(g.progress().metricStates.weightKg, 'stabilizing');
+  // Explicit skipStep() moves to complete handoff while preserving partial status and marking weight skipped
+  const skipDone = g.skipStep(9000);
+  assert.equal(skipDone?.key, 'complete');
+  assert.equal(g.progress().completionStatus, 'partial');
+  assert.equal(g.progress().metricStates.weightKg, 'skipped');
+  assert.deepEqual(g.progress().missingFields, ['weightKg']);
+
+  // 3. Page-refresh hydration restores confirmed temperature & pulse and resumes directly on weight step!
+  const gReload = createGuidedExamController();
+  gReload.hydrateFromSnapshot(
+    sess,
+    {
+      sessionId: 'sess-full-1',
+      surfaceTemperatureC: { value: 36.6, provenance: 'confirmed_stable' },
+      heartRateBpm: { value: 75, provenance: 'confirmed_stable' },
+      spo2Percent: { value: 98, provenance: 'confirmed_stable' },
+      weightKg: null,
+    },
+    10000,
+  );
+  assert.equal(gReload.progress().currentStepKey, 'weight');
+  assert.equal(gReload.progress().results.temperatureC, 36.6);
+  assert.equal(gReload.progress().results.heartRateBpm, 75);
+  assert.equal(gReload.progress().results.spo2Percent, 98);
+
+  // 4. Authoritative narration & printable report include all 4 full-exam metrics (kg-only, honest BMI)
+  const fullSnap = {
+    sessionId: 'sess-full-1',
+    examScope: 'full',
+    surfaceTemperatureC: { value: 36.6, provenance: 'confirmed_stable', capturedAtUtc: '2026-12-29T15:00:00Z' },
+    heartRateBpm: { value: 75, provenance: 'confirmed_stable', capturedAtUtc: '2026-12-29T15:00:20Z' },
+    spo2Percent: { value: 98, provenance: 'confirmed_stable', capturedAtUtc: '2026-12-29T15:00:20Z' },
+    weightKg: { value: 60.2, provenance: 'confirmed_stable', capturedAtUtc: '2026-12-29T15:00:40Z' },
+    bmi: null,
+  };
+  const proj = extractAuthoritativeScopedMetrics(fullSnap, 'full');
+  assert.equal(proj.allRequiredConfirmed, true);
+  assert.equal(proj.values.weightKg, 60.2);
+  assert.equal(proj.values.bmi, null);
+  const nar = buildAuthoritativeResultNarration(fullSnap, { scope: 'full' });
+  assert.equal(nar.allRequiredConfirmed, true);
+  assert.match(nar.spokenText, /حرارة السطح/);
+  assert.match(nar.spokenText, /معدل النبض/);
+  assert.match(nar.spokenText, /نسبة الأكسجين/);
+  assert.match(nar.spokenText, /60 فاصلة 2 كيلوغرام/);
+  assert.equal(/باوند|رطل|lb/i.test(nar.spokenText), false);
+
+  const reportHtml = renderHealthReportDocument({
+    productNameAr: 'يرعاني',
+    productSloganAr: 'نرعاك بين أهلك',
+    generatedAtUtc: '2026-12-29T15:01:00Z',
+    exam: {
+      examScope: 'full',
+      completionStatus: 'complete',
+      startedAtUtc: '2026-12-29T14:59:00Z',
+      endedAtUtc: '2026-12-29T15:00:50Z',
+      surfaceTemperatureC: fullSnap.surfaceTemperatureC,
+      heartRateBpm: fullSnap.heartRateBpm,
+      spo2Percent: fullSnap.spo2Percent,
+      weightKg: fullSnap.weightKg,
+      bmi: null,
+    },
+    missingMetrics: [],
+    unrequestedMetrics: [],
+    educationalDisclaimerAr: 'نموذج تعليمي تجريبي غير تشخيصي.',
+  });
+  assert.ok(reportHtml.includes('حرارة السطح (MLX90614)'));
+  assert.ok(reportHtml.includes('معدل نبض القلب (MAX30100)'));
+  assert.ok(reportHtml.includes('تشبع الأكسجين (MAX30100)'));
+  assert.ok(reportHtml.includes('الوزن (ميزان بلوتوث — قياس مباشر)'));
+  assert.ok(reportHtml.includes('60.20 kg'));
+  assert.equal(reportHtml.includes('مؤشر كتلة الجسم'), false, 'BMI must not appear when height is absent');
 });

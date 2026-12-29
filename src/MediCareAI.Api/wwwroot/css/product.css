@@ -917,7 +917,7 @@
 }
 .product-exam-stepper {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
   gap: 10px;
   margin: 6px 0;
 }
@@ -963,6 +963,10 @@
 .product-exam-step.is-done .product-exam-step-num {
   background: var(--yr-ok);
   color: #ffffff;
+}
+.product-exam-step.is-skipped {
+  border-style: dashed;
+  opacity: 0.78;
 }
 .metric-title-wrap {
   display: inline-flex;

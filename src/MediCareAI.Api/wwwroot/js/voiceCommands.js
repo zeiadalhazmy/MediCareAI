@@ -87,6 +87,17 @@ const CANCEL_EXAM_PATTERNS = [
   /(?:^|\s)(?:cancel|abort|stop)\s+(?:the\s+)?(?:exam|examination|session)(?=\s|$)/,
 ];
 
+const RETRY_STEP_PATTERNS = [
+  /^(?:اعد|عيد|اعاده)\s+(?:القياس|المحاوله|الفحص|هذه\s+الخطوه|الخطوه)$/,
+  /^(?:جرب|حاول|قيس)\s+(?:مره\s+(?:ثانيه|اخري)|مجددا|من\s+جديد)$/,
+  /^(?:retry|try\s+again|remeasure|measure\s+again)$/,
+];
+
+const SKIP_STEP_PATTERNS = [
+  /^(?:تخطي|تخط|تجاوز|عديها|عدي|اترك)\s*(?:هذه\s+الخطوه|الخطوه|هذا\s+القياس|القياس|الوزن|النبض|الحراره|الاكسجين|الميزان)?$/,
+  /^(?:skip|skip\s+(?:this\s+)?(?:step|measurement|weight|pulse|temperature))$/,
+];
+
 const STOP_SPEAKING_PATTERNS = [
   /^(?:توقف|اسكت|اوقف\s+الصوت|هدوء|stop\s+speaking|quiet)$/,
 ];
@@ -100,9 +111,10 @@ const FULL_EXAM_PATTERNS = [
   /^(?:فحص|الفحص|افحصني|فحصني|افحص|فحص\s+صحي|فحص\s+كامل|فحص\s+شامل|جلسه\s+فحص|exam|examination|checkup)$/,
   /(?:^|\s)(?:ابدا|ابدء|بدء|شغل|افتح|نبد[اأ]|لنبدا)\s+(?:لي\s+)?(?:الفحص|جلسه\s*فحص|فحص(?:\s+(?:صحي|كامل|شامل|جديد))?|جلسه)(?=\s|$)/,
   /(?:^|\s)(?:اشتي|ابغي|ابي|بدي|عايز|اريد|ارغب\s+في|ودي|حابب|حابه|محتاج|محتاجه)\s+(?:ان\s+)?(?:افحص|فحص(?:\s+(?:صحي|كامل|شامل))?|اجراء\s+فحص|اجري\s+فحص|عمل\s+فحص|اعمل\s+فحص|ابدا\s+(?:الفحص|فحص|جلسه\s*فحص))(?=\s|$)/,
-  /(?:^|\s)(?:اعمل|سوي|سو|اجري|جري|قم\s+ب)\s*(?:لي\s+)?(?:فحص|الفحص|فحص\s+صحي|فحص\s+كامل|جلسه\s+فحص)(?=\s|$)/,
+  /(?:^|\s)(?:اعمل|سوي|سو|اجري|جري|قم\s+ب)\s*(?:لي\s+)?(?:فحص|الفحص|فحص\s+صحي|فحص\s+كامل|فحص\s+شامل|جلسه\s+فحص)(?=\s|$)/,
+  /(?:^|\s)(?:شيك|شييك|اطمئن|طمني)\s+(?:لي\s+)?(?:علي\s+)?(?:صحتي|حالتي|مؤشراتي)(?=\s|$)/,
   /(?:^|\s)(?:خلينا|يلا|يللا|هيا|تعال)\s+(?:نفحص|نبدا\s+الفحص|نعمل\s+فحص|نسوي\s+فحص)(?=\s|$)/,
-  /(?:^|\s)(?:start|begin|open|run|do)\s+(?:an?\s+|the\s+|my\s+)?(?:health\s+)?(?:exam|examination|session|checkup)(?=\s|$)/,
+  /(?:^|\s)(?:start|begin|open|run|do)\s+(?:an?\s+|the\s+|my\s+)?(?:health\s+|full\s+)?(?:exam|examination|session|checkup)(?=\s|$)/,
 ];
 
 // Targeted single-metric measurement requests REQUIRE an explicit measurement action verb
@@ -110,11 +122,11 @@ const FULL_EXAM_PATTERNS = [
 const EXPLICIT_MEASURE_VERB =
   /(?:^|\s)(?:قيس|اقيس|نقيس|قس|قياس|افحص|فحص|اوزن|وزن\s+نفسي|اخذ\s+قياس|عمل\s+قياس|اعمل\s+قياس|سوي\s+قياس|ابدا\s+قياس|measure|weigh|check\s+(?:my|the)|test\s+(?:my|the))(?=\s|$)/;
 const TEMP_METRIC_NOUN =
-  /(?:^|\s)(?:الحراره|حراره|حرارتي|حراره\s+السطح|درجه\s+الحراره|السخونه|سخونتي|temperature|temp)(?=\s|$)/;
+  /(?:^|\s)(?:و|ب)?(?:الحراره|حراره|حرارتي|حراره\s+السطح|درجه\s+الحراره|السخونه|سخونتي|temperature|temp)(?=\s|$)/;
 const PULSE_METRIC_NOUN =
-  /(?:^|\s)(?:النبض|نبض|نبضي|نبض\s+القلب|دقات\s+القلب|ضربات\s+القلب|الاكسجين|اكسجين|تشبع\s+الاكسجين|النبض\s+والاكسجين|pulse|heart\s*rate|spo2|oxygen)(?=\s|$)/;
+  /(?:^|\s)(?:و|ب)?(?:النبض|نبض|نبضي|نبض\s+القلب|دقات\s+القلب|ضربات\s+القلب|الاكسجين|اكسجين|تشبع\s+الاكسجين|النبض\s+والاكسجين|pulse|heart\s*rate|spo2|oxygen)(?=\s|$)/;
 const WEIGHT_METRIC_NOUN =
-  /(?:^|\s)(?:الوزن|وزن|وزني|كتله\s+الجسم|تركيب\s+الجسم|الميزان|weight|body\s+composition|bmi|scale)(?=\s|$)/;
+  /(?:^|\s)(?:و|ب)?(?:الوزن|وزن|وزني|كتله\s+الجسم|تركيب\s+الجسم|الميزان|weight|body\s+composition|bmi|scale)(?=\s|$)/;
 
 // Robot self-utterance phrases that must NEVER be re-parsed as user commands if echoed
 const ROBOT_SELF_PHRASES = [
@@ -253,21 +265,27 @@ export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
   if (/[?؟]\s*$/.test(raw)) return null;
 
   // Keep command detection scoped to concise utterances so long symptom stories aren't hijacked.
-  if (wordCount <= 8) {
+  if (wordCount <= 6) {
+    if (RETRY_STEP_PATTERNS.some((re) => re.test(norm))) return { type: 'retry_step' };
+    if (SKIP_STEP_PATTERNS.some((re) => re.test(norm))) return { type: 'skip_step' };
+  }
+
+  if (wordCount <= 10) {
     if (CANCEL_EXAM_PATTERNS.some((re) => re.test(norm))) return { type: 'cancel_exam' };
     if (FINISH_EXAM_PATTERNS.some((re) => re.test(norm))) return { type: 'finish_exam' };
 
-    // Targeted single-metric requests require an explicit measurement verb + metric noun
+    // Targeted single-metric or multi-metric measurement requests require an explicit measurement verb + metric noun
     const hasMeasureVerb = EXPLICIT_MEASURE_VERB.test(norm);
     const asksTemp = TEMP_METRIC_NOUN.test(norm);
     const asksPulse = PULSE_METRIC_NOUN.test(norm);
     const asksWeight = WEIGHT_METRIC_NOUN.test(norm);
-    if (hasMeasureVerb && (asksTemp || asksPulse || asksWeight)) {
-      if (asksWeight && !asksTemp && !asksPulse) {
-        return { type: 'start_exam', scope: 'weight', direct: true };
-      }
-      if (asksTemp && asksPulse) {
+    const requestedMetricGroups = (asksTemp ? 1 : 0) + (asksPulse ? 1 : 0) + (asksWeight ? 1 : 0);
+    if (hasMeasureVerb && requestedMetricGroups >= 1) {
+      if (requestedMetricGroups >= 2) {
         return { type: 'start_exam', scope: 'full', direct: true };
+      }
+      if (asksWeight) {
+        return { type: 'start_exam', scope: 'weight', direct: true };
       }
       if (asksTemp) {
         return { type: 'start_exam', scope: 'temperature', direct: true };
@@ -277,7 +295,7 @@ export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
       }
     }
 
-    if (FULL_EXAM_PATTERNS.some((re) => re.test(norm))) {
+    if (wordCount <= 8 && FULL_EXAM_PATTERNS.some((re) => re.test(norm))) {
       return { type: 'start_exam', scope: 'full', direct: true };
     }
   }

@@ -25,10 +25,13 @@ const STEP_DEFS = {
   },
   weight: {
     key: 'weight',
-    text: 'تفضل بالوقوف على الميزان وانتظر حتى تستقر القراءة.',
-    waitingScaleText: 'الميزان بانتظار الإيقاظ. قف عليه لحظة لإيقاظه وانتظر حتى تستقر القراءة.',
-    reminder: 'لم تثبت قراءة الوزن بعد. قف ثابتًا على الميزان وانتظر حتى تستقر القراءة.',
-    timeout: 'لم تثبت قراءة الوزن خلال المهلة المحددة. تأكد من إيقاظ الميزان ثم أعد المحاولة أو ألغِ الفحص.',
+    text: 'تم تثبيت النبض والأكسجين بنجاح. الآن قف بثبات على الميزان وانتظر حتى تستقر القراءة.',
+    standaloneText: 'تفضل بالوقوف على الميزان وانتظر حتى تستقر القراءة.',
+    waitingScaleText:
+      'الآن خطوة الوزن، والميزان بانتظار الإيقاظ. قف عليه لحظة لإيقاظه وابقَ ثابتًا حتى تستقر القراءة، أو يمكنك تخطي الخطوة إذا لم يكن متاحًا.',
+    reminder: 'لم تثبت قراءة الوزن بعد. قف ثابتًا على الميزان وانتظر حتى تستقر القراءة، أو يمكنك تخطي هذه الخطوة.',
+    timeout:
+      'لم تثبت قراءة الوزن خلال المهلة المحددة. تأكد من إيقاظ الميزان ثم أعد المحاولة أو تخطّ الخطوة لإكمال الفحص بالنتائج المتاحة.',
     fields: ['weightKg'],
   },
 };
@@ -41,16 +44,16 @@ function buildStepList(scope) {
     return [{ ...STEP_DEFS.pulse, text: STEP_DEFS.pulse.standaloneText }];
   }
   if (scope === 'weight') {
-    return [STEP_DEFS.weight];
+    return [{ ...STEP_DEFS.weight, text: STEP_DEFS.weight.standaloneText }];
   }
-  return [STEP_DEFS.presence, STEP_DEFS.temperature, STEP_DEFS.pulse];
+  return [STEP_DEFS.presence, STEP_DEFS.temperature, STEP_DEFS.pulse, STEP_DEFS.weight];
 }
 
 function requiredFieldsForScope(scope) {
   if (scope === 'temperature') return ['temperatureC'];
   if (scope === 'pulse') return ['heartRateBpm', 'spo2Percent'];
   if (scope === 'weight') return ['weightKg'];
-  return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
+  return ['temperatureC', 'heartRateBpm', 'spo2Percent', 'weightKg'];
 }
 
 export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs = 45000 } = {}) {
@@ -78,9 +81,12 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
 
   let results = {};
   let disconnected = false;
+  let lastScaleConnected = null;
   let timedOut = false;
   let timeoutAnnounced = false;
   let lastObservedUnstable = new Set();
+  let skippedSteps = new Set();
+  let skippedFields = new Set();
 
   function clearStepWindows() {
     presenceConsecutive = 0;
@@ -117,8 +123,11 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     clearStepWindows();
     results = {};
     disconnected = false;
+    lastScaleConnected = null;
     timedOut = false;
     timeoutAnnounced = false;
+    skippedSteps = new Set();
+    skippedFields = new Set();
   }
 
   function setScope(nextScope = 'full') {
@@ -135,8 +144,72 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     acquisitionFloorTsMs = -Infinity;
     clearStepWindows();
     results = {};
+    skippedSteps = new Set();
+    skippedFields = new Set();
     timedOut = false;
     timeoutAnnounced = false;
+  }
+
+  function hydrateFromSnapshot(session, snapshot, nowMs = Date.now()) {
+    if (!session || session.status !== 'active' || !session.id) return false;
+    const normalizedScope =
+      session.examScope === 'temperature' || session.examScope === 'pulse' || session.examScope === 'weight'
+        ? session.examScope
+        : 'full';
+    if (sessionId !== session.id) {
+      reset();
+      scope = normalizedScope;
+      activeSteps = buildStepList(normalizedScope);
+      sessionId = session.id;
+    } else if (scope !== normalizedScope) {
+      scope = normalizedScope;
+      activeSteps = buildStepList(normalizedScope);
+    }
+
+    if (snapshot && snapshot.sessionId === session.id) {
+      if (snapshot.surfaceTemperatureC?.provenance === 'confirmed_stable' && Number.isFinite(Number(snapshot.surfaceTemperatureC.value))) {
+        results.temperatureC = Number(snapshot.surfaceTemperatureC.value);
+      }
+      if (snapshot.heartRateBpm?.provenance === 'confirmed_stable' && Number.isFinite(Number(snapshot.heartRateBpm.value))) {
+        results.heartRateBpm = Number(snapshot.heartRateBpm.value);
+      }
+      if (snapshot.spo2Percent?.provenance === 'confirmed_stable' && Number.isFinite(Number(snapshot.spo2Percent.value))) {
+        results.spo2Percent = Number(snapshot.spo2Percent.value);
+      }
+      if (snapshot.weightKg?.provenance === 'confirmed_stable' && Number.isFinite(Number(snapshot.weightKg.value))) {
+        results.weightKg = Number(snapshot.weightKg.value);
+      }
+    }
+
+    // Advance cleanly past steps whose required fields are already confirmed on the server.
+    let nextStep = step;
+    while (nextStep < activeSteps.length) {
+      const def = activeSteps[nextStep];
+      if (def.key === 'presence') {
+        if (results.temperatureC != null || snapshot?.latestObjectDetected === true) {
+          nextStep += 1;
+          continue;
+        }
+        break;
+      }
+      const allConfirmed = def.fields.every((f) => results[f] != null);
+      if (allConfirmed) {
+        nextStep += 1;
+        continue;
+      }
+      break;
+    }
+    if (nextStep !== step) {
+      step = nextStep;
+      instructed = false;
+      instructionSpeaking = false;
+      timedOut = false;
+      timeoutAnnounced = false;
+      clearStepWindows();
+      stepStartedAt = nowMs;
+      acquisitionFloorTsMs = Math.max(acquisitionFloorTsMs, nowMs);
+    }
+    return true;
   }
 
   function setInstructionSpeaking(speaking, nowMs = Date.now()) {
@@ -176,7 +249,46 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     acquisitionFloorTsMs = nowMs;
     instructed = true;
     const current = activeSteps[step];
-    return cue(current.key, `حسنًا، لنُعد المحاولة: ${current.text}`, nowMs);
+    skippedSteps.delete(current.key);
+    for (const f of current.fields) skippedFields.delete(f);
+    const promptText =
+      current.key === 'weight' && lastScaleConnected === false && current.waitingScaleText
+        ? current.waitingScaleText
+        : current.text;
+    return cue(current.key, `حسنًا، لنُعد المحاولة: ${promptText}`, nowMs);
+  }
+
+  function skipStep(nowMs = Date.now()) {
+    if (!sessionId || step >= activeSteps.length) return null;
+    const skipped = activeSteps[step];
+    skippedSteps.add(skipped.key);
+    for (const f of skipped.fields) {
+      if (results[f] == null) skippedFields.add(f);
+    }
+    // If skipping presence in a full/temp exam, also skip dependent surface temperature cleanly
+    // (or let temperature run if user wants; skipping presence only skips presence -> temperature).
+    step += 1;
+    clearStepWindows();
+    timedOut = false;
+    timeoutAnnounced = false;
+    instructionSpeaking = false;
+    stepStartedAt = nowMs;
+    acquisitionFloorTsMs = nowMs;
+    if (step >= activeSteps.length) {
+      instructed = true;
+      return cue(
+        'complete',
+        'تم تخطي الخطوة المتبقية. جارٍ إنهاء الفحص وعرض النتائج المتاحة.',
+        nowMs,
+      );
+    }
+    instructed = true;
+    const nextDef = activeSteps[step];
+    const nextPrompt =
+      nextDef.key === 'weight' && lastScaleConnected === false && nextDef.waitingScaleText
+        ? nextDef.waitingScaleText
+        : nextDef.text;
+    return cue(nextDef.key, `تم تخطي الخطوة السابقة. ${nextPrompt}`, nowMs);
   }
 
   function evaluate({ device, session, latestReading, nowMs = Date.now() }) {
@@ -185,9 +297,18 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       return null;
     }
     if (session.id !== sessionId) {
+      const normalizedScope =
+        session.examScope === 'temperature' || session.examScope === 'pulse' || session.examScope === 'weight'
+          ? session.examScope
+          : scope;
       reset({ keepScope: true });
+      if (normalizedScope !== scope) {
+        scope = normalizedScope;
+        activeSteps = buildStepList(normalizedScope);
+      }
       sessionId = session.id;
     }
+    lastScaleConnected = device?.scaleConnected ?? null;
     if (!device || !device.active || device.connectionStatus !== 'online' || session.deviceId !== device.deviceId) {
       // Preserve previously accepted measurements across temporary disconnections; only clear in-flight windows.
       clearStepWindows();
@@ -368,7 +489,12 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
             nowMs,
           );
         }
-        return cue(activeSteps[step].key, activeSteps[step].text, nowMs);
+        const nextStepDef = activeSteps[step];
+        const nextText =
+          nextStepDef.key === 'weight' && device?.scaleConnected === false && nextStepDef.waitingScaleText
+            ? nextStepDef.waitingScaleText
+            : nextStepDef.text;
+        return cue(nextStepDef.key, nextText, nowMs);
       }
     }
 
@@ -414,10 +540,22 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
 
     const metricState = (field, stepKey) => {
       if (results[field] != null) return 'accepted';
-      if (disconnected) return 'unavailable';
+      if (skippedFields.has(field)) return 'skipped';
+      if (disconnected) return 'temporarily_unavailable';
       if (timedOut && currentStepDef?.key === stepKey) return 'timed_out';
+      if (
+        (field === 'temperatureC' && tempSamples.length > 0) ||
+        (field === 'heartRateBpm' && hrSamples.length > 0) ||
+        (field === 'spo2Percent' && spo2Samples.length > 0) ||
+        (field === 'weightKg' && lastObservedUnstable.has('weightKg'))
+      ) {
+        return 'stabilizing';
+      }
       if (lastObservedUnstable.has(field)) return 'unstable';
-      if (currentStepDef?.key === stepKey) return 'acquiring';
+      if (currentStepDef?.key === stepKey) {
+        if (stepKey === 'weight' && lastScaleConnected === false) return 'temporarily_unavailable';
+        return 'acquiring';
+      }
       return 'unavailable';
     };
 
@@ -429,7 +567,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       (currentStepDef.key === 'temperature' || currentStepDef.key === 'pulse' || currentStepDef.key === 'weight'),
     );
 
-    // Full exam cycle active across presence -> temperature -> pulse -> completion handoff
+    // Full exam cycle active across presence -> temperature -> pulse -> weight -> completion handoff
     const isExamCycleActive = Boolean(
       sessionId &&
       !disconnected &&
@@ -441,15 +579,41 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       scope,
       step,
       totalSteps: activeSteps.length,
+      steps: activeSteps.map((s, idx) => ({
+        key: s.key,
+        status:
+          skippedSteps.has(s.key)
+            ? 'skipped'
+            : idx < step
+              ? 'accepted'
+              : idx === step
+                ? disconnected
+                  ? 'temporarily_unavailable'
+                  : timedOut
+                    ? 'timed_out'
+                    : s.key === 'presence'
+                      ? 'waiting_positioning'
+                      : s.key === 'weight' && lastScaleConnected === false
+                        ? 'temporarily_unavailable'
+                        : 'measuring'
+                : 'pending',
+      })),
       currentStepKey: currentStepDef?.key ?? (step >= activeSteps.length ? 'complete' : null),
       status,
       instructionSpeaking,
       acquisitionFloorTsMs,
       isAcquiringMeasurement,
       isExamCycleActive,
-      acquiringBanner: isAcquiringMeasurement ? 'جارٍ القياس، يرجى الثبات.' : null,
+      acquiringBanner: isAcquiringMeasurement
+        ? currentStepDef?.key === 'weight' && lastScaleConnected === false
+          ? 'بانتظار إيقاظ الميزان (أو يمكنك التخطي).'
+          : 'جارٍ القياس، يرجى الثبات.'
+        : null,
       results: { ...results },
+      skippedSteps: Array.from(skippedSteps),
+      skippedFields: Array.from(skippedFields),
       offline: disconnected,
+      scaleConnected: lastScaleConnected,
       timedOut,
       partialResultsAvailable: acceptedCount > 0 && acceptedCount < reqFields.length,
       completionStatus:
@@ -472,17 +636,21 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
           : timedOut
             ? currentStepDef.timeout
             : currentStepDef.key === 'pulse' && results.heartRateBpm != null && results.spo2Percent == null
-              ? 'تم تثبيت النبض وبانتظار استقرار الأكسجين؛ ابقَ ثابتًا قليلًا أو أعد المحاولة أو أنهِ بالنتائج الجزئية.'
-              : currentStepDef.text,
+              ? 'تم تثبيت النبض وبانتظار استقرار الأكسجين؛ ابقَ ثابتًا قليلًا أو أعد المحاولة أو تخطّ الخطوة لإكمال الفحص.'
+              : currentStepDef.key === 'weight' && lastScaleConnected === false && currentStepDef.waitingScaleText
+                ? currentStepDef.waitingScaleText
+                : currentStepDef.text,
     };
   }
 
   return {
     reset,
     setScope,
+    hydrateFromSnapshot,
     getScope: () => scope,
     setInstructionSpeaking,
     retryStep,
+    skipStep,
     evaluate,
     progress,
   };

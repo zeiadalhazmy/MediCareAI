@@ -635,7 +635,7 @@ def main() -> int:
             assert pulse_snap["completionStatus"] == "complete" and pulse_snap["stabilityStatus"] == "confirmed_stable"
             assert pulse_snap["surfaceTemperatureC"] is None, f"Out-of-scope temperature accepted in pulse snapshot: {pulse_snap}"
             assert pulse_snap["heartRateBpm"]["value"] == 80 and pulse_snap["spo2Percent"]["value"] == 99
-            assert pulse_snap["missingFields"] == [] and pulse_snap["unrequestedFields"] == ["temperatureC"]
+            assert pulse_snap["missingFields"] == [] and set(pulse_snap["unrequestedFields"]) == {"temperatureC", "weightKg"}
 
             # Partial pulse-only exam (HR only, missing SpO2)
             st, partial_pulse_sess, _ = http_json(
@@ -661,7 +661,7 @@ def main() -> int:
             assert st == 200
             assert pp_det["record"]["completionStatus"] == "partial"
             assert pp_det["record"]["missingFields"] == ["spo2Percent"]
-            assert pp_det["record"]["unrequestedFields"] == ["temperatureC"]
+            assert set(pp_det["record"]["unrequestedFields"]) == {"temperatureC", "weightKg"}
             # Compares against pulse_sid on HR ONLY (spo2Percent delta MUST be null, never artificial!)
             assert pp_det["previousComparison"]["previousSessionId"] == pulse_sid
             assert pp_det["previousComparison"]["heartRateBpm"]["delta"] == -4
@@ -705,7 +705,7 @@ def main() -> int:
             assert temp_snap["completionStatus"] == "complete" and temp_snap["stabilityStatus"] == "confirmed_stable"
             assert temp_snap["surfaceTemperatureC"]["value"] == 37.1
             assert temp_snap["heartRateBpm"] is None and temp_snap["spo2Percent"] is None
-            assert temp_snap["missingFields"] == [] and set(temp_snap["unrequestedFields"]) == {"heartRateBpm", "spo2Percent"}
+            assert temp_snap["missingFields"] == [] and set(temp_snap["unrequestedFields"]) == {"heartRateBpm", "spo2Percent", "weightKg"}
 
             st, _, _ = http_json(
                 "POST",
@@ -756,7 +756,7 @@ def main() -> int:
             assert latest_p1["record"]["surfaceTemperatureC"]["value"] == 37.1
             assert latest_p1["record"]["heartRateBpm"] is None and latest_p1["record"]["spo2Percent"] is None
             assert latest_p1["record"]["missingFields"] == []
-            assert set(latest_p1["record"]["unrequestedFields"]) == {"heartRateBpm", "spo2Percent"}
+            assert set(latest_p1["record"]["unrequestedFields"]) == {"heartRateBpm", "spo2Percent", "weightKg"}
 
             # Verify Personal Exam History filtering & pagination & scope-accurate completionStatus!
             st, page1, _ = http_json("GET", f"{base_url}/api/v1/health-records/exams?page=1&pageSize=3", cookie=p1_cookie)
@@ -798,7 +798,7 @@ def main() -> int:
             assert rep_min["previousComparison"]["heartRateBpm"] is None
             assert rep_min["previousComparison"]["spo2Percent"] is None
             assert rep_min["missingMetrics"] == []
-            assert set(rep_min["unrequestedMetrics"]) == {"heartRateBpm", "spo2Percent"}
+            assert set(rep_min["unrequestedMetrics"]) == {"heartRateBpm", "spo2Percent", "weightKg"}
             assert "يرعاني" in rep_min["productNameAr"] and "لا يُعد هذا التقرير تشخيصًا طبيًا" in rep_min["educationalDisclaimerAr"]
 
             # Also verify a brand-new user (patient2) with a single temperature-only exam gets previousComparison=None (no artificial delta!)

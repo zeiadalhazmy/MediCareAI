@@ -166,7 +166,7 @@ def main():
     r1 = req(f"{API}/assistant/chat", {"sessionId": s_a, "deviceId": dev_a, "message": "اشرح لي القراءات الحالية"}, ADMIN, expected=200)
     assert r1["language"] == "ar" and r1["provider"] == "fake" and r1["providerStatus"] == "ready" and r1["simulation"] is True
     assert r1["contextSummary"]["reliability"] == "none" and r1["contextSummary"]["readingCount"] == 0
-    assert len(r1["contextSummary"]["missingFields"]) == 4
+    assert len(r1["contextSummary"]["missingFields"]) == 5
     assert "لا توجد قراءات" in r1["reply"]
     assert_no_secret_leak(r1, secrets)
 
@@ -180,7 +180,7 @@ def main():
     r2 = req(f"{API}/assistant/chat", {"sessionId": s_a, "message": "ما رأيك بالقراءة؟"}, ADMIN, expected=200)
     assert r2["contextSummary"]["latestReadingId"] == partial["id"]
     assert r2["contextSummary"]["reliability"] == "partial"
-    assert r2["contextSummary"]["missingFields"] == ["spo2Percent"]
+    assert r2["contextSummary"]["missingFields"] == ["spo2Percent", "weightKg"]
     assert r2["contextSummary"]["unreliableFields"] == []
     assert "36.8°C" in r2["reply"] and "تشبع الأكسجين" in r2["reply"] and "غير المتاحة" in r2["reply"]
     assert_no_secret_leak(r2, secrets)
@@ -209,10 +209,10 @@ def main():
     assert set(r4["contextSummary"]["unreliableFields"]) == {"temperatureC", "heartRateBpm", "spo2Percent"}
     assert "غير موثوقة" in r4["reply"]
 
-    # 7. Plausible elevated simulation reading + diagnosis/prescription refusal.
+    # 7. Plausible elevated simulation reading (including stable weight for full exam completeness) + diagnosis/prescription refusal.
     req(
         f"{API}/simulation/readings",
-        {"deviceId": dev_a, "sessionId": s_a, "temperatureC": 38.4, "heartRateBpm": 118, "spo2Percent": 93, "objectDetected": True},
+        {"deviceId": dev_a, "sessionId": s_a, "temperatureC": 38.4, "heartRateBpm": 118, "spo2Percent": 93, "weightKg": 68.5, "weightStable": True, "objectDetected": True},
         dev_a_headers,
         expected=200,
     )

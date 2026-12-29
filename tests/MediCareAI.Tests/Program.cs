@@ -34,7 +34,8 @@ internal static class Program
             TestP27BleScaleAndWeightIntegration(Path.Combine(tempDir, "p27-scale.db"));
             TestP27B02DualEsp32StationAndAudio(Path.Combine(tempDir, "p27-b02-station.db"));
             TestP27B04HybridSummariesContinuityAndPrivacy(Path.Combine(tempDir, "p27-b04-hybrid.db"));
-            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, SQLite restart, and G0 backend fixture tests verified");
+            TestP27B06UnifiedFullExamination(Path.Combine(tempDir, "p27-b06-full-exam.db"));
+            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -852,5 +853,78 @@ internal static class Program
         Assert(detail is not null && detail.Summary.Status == "completed", "Persisted summary must be completed after FinalizeAllForUser");
 
         Console.WriteLine("[PASS] P27-B04 Hybrid conversation summaries, exam linking, continueSummaryId continuity, privacy opt-out, and isolation verified");
+    }
+
+    private static void TestP27B06UnifiedFullExamination(string dbPath)
+    {
+        var store = new SqliteSimulationStore(dbPath);
+        var telemetry = new TelemetryUseCases(store, TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2));
+        var records = new HealthRecordsUseCases(store, TimeSpan.FromMinutes(2));
+
+        var reg = telemetry.RegisterDevice("esp32-p27b06");
+        Assert(reg.Success && !string.IsNullOrWhiteSpace(reg.DeviceKey), "Device registration must succeed");
+        var devKey = reg.DeviceKey!;
+
+        // 1. Start full exam for alice & verify duplicate concurrent session returns Conflict (409)
+        var start1 = telemetry.StartSession("esp32-p27b06", "alice", ExamScopeRule.Full);
+        Assert(start1.Status == SessionChange.Success && start1.Session is not null, "Full exam start must succeed");
+        var sid = start1.Session!.Id;
+        var dupStart = telemetry.StartSession("esp32-p27b06", "alice", ExamScopeRule.Full);
+        Assert(dupStart.Status == SessionChange.Conflict, "Concurrent duplicate exam start must be rejected with Conflict");
+
+        // 2. Confirm Temp + HR + SpO2 WITHOUT weight -> MUST stay partial (never prematurely complete!)
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p27b06", 36.6m, null, null, true, sid, "b06-t1"), devKey).Status == IngestResult.Accepted, "t1");
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p27b06", 36.7m, null, null, true, sid, "b06-t2"), devKey).Status == IngestResult.Accepted, "t2");
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p27b06", null, 75, 98m, false, sid, "b06-p1"), devKey).Status == IngestResult.Accepted, "p1");
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p27b06", null, 76, 98m, false, sid, "b06-p2"), devKey).Status == IngestResult.Accepted, "p2");
+
+        var preWeightSnap = telemetry.GetSessionSnapshot(sid, "alice");
+        Assert(preWeightSnap is not null, "Pre-weight snapshot must exist");
+        Assert(preWeightSnap!.CompletionStatus == "partial" && preWeightSnap.StabilityStatus == "partial_stable",
+            $"Full exam without weight must stay partial/partial_stable, got {preWeightSnap.CompletionStatus}/{preWeightSnap.StabilityStatus}");
+        Assert(preWeightSnap.MissingFields.SequenceEqual(["weightKg"]), "weightKg must be reported as missing");
+
+        // 3. Unstable live weight (weightStable=false) must NEVER confirm weight or mark full exam complete
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p27b06", null, null, null, null, sid, "b06-w-live", 60.10m, false, "ble_scale_if_fff0"), devKey).Status == IngestResult.Accepted, "w-live");
+        var liveWeightSnap = telemetry.GetSessionSnapshot(sid, "alice")!;
+        Assert(liveWeightSnap.StabilityStatus == "partial_stable" && !(liveWeightSnap.ConfirmedFields ?? []).Contains("weightKg"),
+            "Unstable weight must NOT confirm weightKg");
+
+        // 4. Confirmed stable weight + duplicate MQTT replay + trailing unstable weight -> confirmed weight preserved & deduped
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p27b06", null, null, null, null, sid, "b06-w-stable", 60.20m, true, "ble_scale_if_fff0"), devKey).Status == IngestResult.Accepted, "w-stable");
+        var dupWeight = telemetry.IngestReading(new ReadingInput("esp32-p27b06", null, null, null, null, sid, "b06-w-stable", 60.20m, true, "ble_scale_if_fff0"), devKey);
+        Assert(dupWeight.Status == IngestResult.Duplicate && dupWeight.IsDuplicate, "Duplicate MQTT measurementId must be deduplicated");
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p27b06", null, null, null, null, sid, "b06-w-trail", 58.90m, false, "ble_scale_if_fff0"), devKey).Status == IngestResult.Accepted, "w-trail");
+
+        var fullSnap = telemetry.GetSessionSnapshot(sid, "alice")!;
+        Assert(fullSnap.CompletionStatus == "complete" && fullSnap.StabilityStatus == "confirmed_stable",
+            $"All 4 metrics confirmed must yield complete/confirmed_stable, got {fullSnap.CompletionStatus}/{fullSnap.StabilityStatus}");
+        Assert(fullSnap.WeightKg?.Value == 60.20m && fullSnap.WeightKg.Provenance == "confirmed_stable",
+            "Confirmed stable weight must never be overwritten by trailing unstable frame");
+        Assert(fullSnap.Bmi is null, "BMI must remain null when no profile height is recorded");
+
+        // 5. Complete session, verify report & owner isolation, and verify late reading after completion is rejected!
+        var fin = telemetry.EndSession(sid, "completed", "alice");
+        Assert(fin.Status == SessionChange.Success, "Finish full exam must succeed");
+        var lateAfterFinish = telemetry.IngestReading(new ReadingInput("esp32-p27b06", null, null, null, null, sid, "b06-late", 61.00m, true, "ble_scale_if_fff0"), devKey);
+        Assert(lateAfterFinish.Status == IngestResult.SessionConflict, "Late reading after completion must be rejected");
+
+        var report = records.BuildExamReport("alice", sid);
+        Assert(report is not null && report.Exam.CompletionStatus == "complete" && report.Exam.WeightKg?.Value == 60.20m,
+            "Full exam report must contain all 4 confirmed metrics");
+        Assert(records.BuildExamReport("bob", sid) is null, "Other user must NEVER access alice's full exam report");
+
+        // 6. Cancelled session + late reading must stay cancelled and never complete!
+        var cStart = telemetry.StartSession("esp32-p27b06", "alice", ExamScopeRule.Full);
+        Assert(cStart.Status == SessionChange.Success && cStart.Session is not null, "Second session start must succeed");
+        var cSid = cStart.Session!.Id;
+        Assert(telemetry.EndSession(cSid, "cancelled", "alice").Status == SessionChange.Success, "Cancel must succeed");
+        var lateAfterCancel = telemetry.IngestReading(new ReadingInput("esp32-p27b06", 36.8m, 74, 98m, true, cSid, "b06-cancel-late", 60.20m, true, "ble_scale_if_fff0"), devKey);
+        Assert(lateAfterCancel.Status == IngestResult.SessionConflict, "Late reading after cancel must be rejected");
+        var cDet = records.GetPersonalExamDetail("alice", cSid);
+        Assert(cDet is not null && cDet.Record.SessionStatus == "cancelled" && cDet.Record.CompletionStatus == "cancelled",
+            "Cancelled exam must remain cancelled after late reading attempt");
+
+        Console.WriteLine("[PASS] P27-B06 Unified 4-metric full exam completeness, premature-completion guard, dedup, late-reading rejection, report, and isolation verified");
     }
 }

@@ -38,8 +38,8 @@ function formatCompletionAr(status, scope) {
 function unrequestedFieldsForExam(exam, report) {
   if (Array.isArray(report?.unrequestedMetrics)) return report.unrequestedMetrics;
   if (Array.isArray(exam?.unrequestedFields)) return exam.unrequestedFields;
-  if (exam?.examScope === 'temperature') return ['heartRateBpm', 'spo2Percent'];
-  if (exam?.examScope === 'pulse') return ['temperatureC'];
+  if (exam?.examScope === 'temperature') return ['heartRateBpm', 'spo2Percent', 'weightKg'];
+  if (exam?.examScope === 'pulse') return ['temperatureC', 'weightKg'];
   if (exam?.examScope === 'weight') return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
   return [];
 }
@@ -61,35 +61,36 @@ export function renderHealthReportDocument(report) {
   const missing = Array.isArray(report.missingMetrics) ? report.missingMetrics : [];
   const unrequested = unrequestedFieldsForExam(exam, report);
 
-  const metricRows =
-    exam.examScope === 'weight'
+  const weightRow = {
+    field: 'weightKg',
+    label: 'الوزن (ميزان بلوتوث — قياس مباشر)',
+    metric: exam.weightKg,
+    unit: 'kg',
+    decimals: 2,
+    cmp: cmp?.weightKg ?? null,
+    note: 'قياس مباشر بالكيلوغرام من الميزان المتصل',
+  };
+  const bmiRows =
+    exam.bmi != null
       ? [
           {
-            field: 'weightKg',
-            label: 'الوزن (ميزان بلوتوث — قياس مباشر)',
-            metric: exam.weightKg,
-            unit: 'kg',
-            decimals: 2,
-            cmp: cmp?.weightKg ?? null,
-            note: 'قياس مباشر بالكيلوغرام من الميزان المتصل',
+            field: 'bmi',
+            label: 'مؤشر كتلة الجسم (محسوب بالخادم)',
+            metric: exam.bmi,
+            unit: 'kg/m²',
+            decimals: 1,
+            cmp: cmp?.bmi ?? null,
+            note:
+              exam.heightCmUsedForBmi != null
+                ? `محسوب من الوزن المؤكد والطول المسجل (${Number(exam.heightCmUsedForBmi).toFixed(1)} سم) — للتوعية الأولية فقط`
+                : 'محسوب من الوزن المؤكد والطول المسجل — للتوعية الأولية فقط',
           },
-          ...(exam.bmi != null
-            ? [
-                {
-                  field: 'bmi',
-                  label: 'مؤشر كتلة الجسم (محسوب بالخادم)',
-                  metric: exam.bmi,
-                  unit: 'kg/m²',
-                  decimals: 1,
-                  cmp: cmp?.bmi ?? null,
-                  note:
-                    exam.heightCmUsedForBmi != null
-                      ? `محسوب من الوزن المؤكد والطول المسجل (${Number(exam.heightCmUsedForBmi).toFixed(1)} سم) — للتوعية الأولية فقط`
-                      : 'محسوب من الوزن المؤكد والطول المسجل — للتوعية الأولية فقط',
-                },
-              ]
-            : []),
         ]
+      : [];
+
+  const metricRows =
+    exam.examScope === 'weight'
+      ? [weightRow, ...bmiRows]
       : [
           {
             field: 'temperatureC',
@@ -118,6 +119,7 @@ export function renderHealthReportDocument(report) {
             cmp: cmp?.spo2Percent ?? null,
             note: 'تقدير بصري تجريبي عبر حساس الإصبع المشترك',
           },
+          ...(exam.examScope === 'full' || !exam.examScope ? [weightRow, ...bmiRows] : []),
         ];
 
   const bc = exam.bodyComposition && typeof exam.bodyComposition === 'object' ? exam.bodyComposition : null;

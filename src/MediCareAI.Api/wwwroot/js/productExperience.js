@@ -521,7 +521,7 @@ export function productHome({
       <button type="button" class="product-service" data-action="mobile-tab" data-tab="exam">
         <span>${icon('exam')}</span>
         <strong>فحص شامل</strong>
-        <small>قياس حرارة السطح والنبض وتشبع الأكسجين خطوة بخطوة مع توجيه مباشر</small>
+        <small>قياس حرارة السطح والنبض وتشبع الأكسجين والوزن خطوة بخطوة مع توجيه مباشر</small>
         ${offlineHintTag}
       </button>
       <button type="button" class="product-service ${!deviceOnline && !activeExam ? 'is-device-offline' : ''}" data-action="start-scoped-exam" data-exam-scope="temperature">

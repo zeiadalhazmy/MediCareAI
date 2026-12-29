@@ -1468,6 +1468,60 @@ export function mountApp(root, deps = {}) {
     return launchScopedProductExam(scope, { fromUserGesture: false, opEpoch });
   }
 
+  function executeRetryExamStep() {
+    const retryCue = examGuidance.retryStep?.(serverNowMs());
+    if (!retryCue) return false;
+    state.voiceLastGuidance = retryCue.text;
+    state.voiceExamStep = retryCue.key;
+    if (productExperience && !state.voiceEmergencyActive) {
+      state.examVoiceCyclePhase = 'guiding';
+      syncExamMicSuspension(true);
+    }
+    if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped && !state.voiceEmergencyActive) {
+      examGuidance.setInstructionSpeaking?.(true, serverNowMs());
+      speakVoiceAssistant(retryCue.text, {
+        resumeAfter: false,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.EXAM_STAGE,
+        examRole: 'step_instruction',
+      });
+    } else {
+      state.voiceCaption = retryCue.text;
+    }
+    render();
+    return true;
+  }
+
+  function executeSkipExamStep() {
+    const act = activeSession();
+    if (!act) return false;
+    const skipCue = examGuidance.skipStep?.(serverNowMs());
+    if (!skipCue) return false;
+    state.voiceLastGuidance = skipCue.text;
+    state.voiceExamStep = skipCue.key;
+    if (skipCue.key === 'complete') {
+      void completeExamAndNarrateResults(act.id, authEpoch);
+      return true;
+    }
+    if (productExperience && !state.voiceEmergencyActive) {
+      state.examVoiceCyclePhase = 'guiding';
+      syncExamMicSuspension(true);
+    }
+    if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped && !state.voiceEmergencyActive) {
+      examGuidance.setInstructionSpeaking?.(true, serverNowMs());
+      speakVoiceAssistant(skipCue.text, {
+        resumeAfter: false,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.EXAM_STAGE,
+        examRole: 'step_instruction',
+      });
+    } else {
+      state.voiceCaption = skipCue.text;
+    }
+    render();
+    return true;
+  }
+
   function processExamOrchestration() {
     if (!productExperience || destroyed || !state.auth) return;
 
@@ -2387,9 +2441,24 @@ export function mountApp(root, deps = {}) {
       });
       return;
     }
+    if (cmd?.type === 'retry_step') {
+      if (activeSession() && executeRetryExamStep()) return;
+    }
+    if (cmd?.type === 'skip_step') {
+      if (activeSession() && executeSkipExamStep()) return;
+    }
     if (cmd?.type === 'start_exam') {
       clearExamOffer();
       if (productExperience) {
+        if (activeSession()) {
+          speakVoiceAssistant('توجد جلسة فحص نشطة بالفعل، سنكمل من الخطوة الحالية.', {
+            resumeAfter: false,
+            allowCloud: true,
+            priority: SPEECH_PRIORITY.COMMAND,
+            examRole: 'exam_intro',
+          });
+          return;
+        }
         // Explicit user request ("فحص" / "اشتي أفحص" / "أريد أقيس الحرارة") starts directly without redundant confirmation.
         await startProductExamFlow(cmd.scope ?? 'full', opEpoch);
         return;
@@ -3197,6 +3266,9 @@ export function mountApp(root, deps = {}) {
             details.readings, existing, [...state.deviceReadingsHistory].reverse(),
           ),
         };
+        if (productExperience && details.session.status === 'active') {
+          examGuidance.hydrateFromSnapshot?.(details.session, details.snapshot, serverNowMs());
+        }
       }
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch) return;
@@ -5304,17 +5376,29 @@ export function mountApp(root, deps = {}) {
     const acceptedTemp = examSnap?.surfaceTemperatureC?.value ?? guidedProg?.results?.temperatureC ?? null;
     const acceptedHr = examSnap?.heartRateBpm?.value ?? guidedProg?.results?.heartRateBpm ?? null;
     const acceptedSpo2 = examSnap?.spo2Percent?.value ?? guidedProg?.results?.spo2Percent ?? null;
+    const acceptedWeight = examSnap?.weightKg?.value ?? guidedProg?.results?.weightKg ?? null;
 
     const shownTemp = acceptedTemp ?? displayedReading?.temperatureC ?? null;
     const shownHr = acceptedHr ?? displayedReading?.heartRateBpm ?? null;
     const shownSpo2 = acceptedSpo2 ?? displayedReading?.spo2Percent ?? null;
+    const shownWeight = acceptedWeight ?? displayedReading?.weightKg ?? null;
 
     const resolveMetricTag = (field, acceptedVal, livePresent) => {
       if (acceptedVal !== null && acceptedVal !== undefined) {
         return { text: 'مقبولة ومستقرة', cls: 'pill-ok' };
       }
-      if (guidedProg?.metricStates?.[field] === 'timed_out') {
+      const mState = guidedProg?.metricStates?.[field];
+      if (mState === 'skipped') {
+        return { text: 'تم تخطيه', cls: 'pill-neutral' };
+      }
+      if (mState === 'timed_out') {
         return { text: 'تعذّر التثبيت — أعد المحاولة', cls: 'pill-warn' };
+      }
+      if (mState === 'stabilizing') {
+        return { text: 'جارٍ التثبيت...', cls: 'pill-info' };
+      }
+      if (mState === 'temporarily_unavailable') {
+        return { text: 'غير متاح مؤقتًا', cls: 'pill-warn' };
       }
       return metricTag(field, livePresent);
     };
@@ -5322,7 +5406,13 @@ export function mountApp(root, deps = {}) {
     const tempTag = resolveMetricTag('temperatureC', acceptedTemp, displayedReading !== null && displayedReading.temperatureC !== null);
     const hrTag = resolveMetricTag('heartRateBpm', acceptedHr, displayedReading !== null && displayedReading.heartRateBpm !== null);
     const spo2Tag = resolveMetricTag('spo2Percent', acceptedSpo2, displayedReading !== null && displayedReading.spo2Percent !== null);
+    const weightTag = resolveMetricTag('weightKg', acceptedWeight, displayedReading !== null && displayedReading.weightKg !== null);
     const objTag = metricTag('objectDetected', displayedReading !== null && displayedReading.objectDetected !== null);
+    const userScaleStatus = formatUserScaleStatus({
+      deviceOnline: Boolean(dev?.active && dev.connectionStatus === 'online'),
+      scaleConnected: dev?.scaleConnected,
+      scaleState: dev?.scaleState,
+    });
 
     const reliabilityCls =
       assessment.reliability === 'simulation_ok'
@@ -5331,15 +5421,37 @@ export function mountApp(root, deps = {}) {
           ? 'pill-danger'
           : 'pill-warn';
 
-    const step1Done = Boolean(active && (guidedProg ? guidedProg.step >= 1 : (displayedReading?.objectDetected === true || examSnap?.surfaceTemperatureC || examSnap?.heartRateBpm)));
-    const step2Done = Boolean(active && (acceptedTemp !== null || (displayedReading?.temperatureC != null && !assessment.unreliableFields.includes('temperatureC'))));
-    const step3Done = Boolean(active && ((acceptedHr !== null && acceptedSpo2 !== null) || (displayedReading?.heartRateBpm != null && displayedReading?.spo2Percent != null && !assessment.unreliableFields.includes('heartRateBpm') && !assessment.unreliableFields.includes('spo2Percent'))));
+    const activeScope = active?.examScope || guidedProg?.scope || 'full';
+    const stepLabelsByKey = {
+      presence: 'كشف التموضع',
+      temperature: 'قياس حرارة السطح',
+      pulse: 'قياس النبض والأكسجين',
+      weight: 'قياس الوزن',
+    };
+    const stepperSteps = guidedProg?.steps?.length
+      ? guidedProg.steps
+      : activeScope === 'temperature'
+        ? [{ key: 'presence', status: 'measuring' }, { key: 'temperature', status: 'pending' }]
+        : activeScope === 'pulse'
+          ? [{ key: 'pulse', status: 'measuring' }]
+          : activeScope === 'weight'
+            ? [{ key: 'weight', status: 'measuring' }]
+            : [
+                { key: 'presence', status: displayedReading?.objectDetected ? 'accepted' : 'measuring' },
+                { key: 'temperature', status: acceptedTemp != null ? 'accepted' : 'pending' },
+                { key: 'pulse', status: acceptedHr != null && acceptedSpo2 != null ? 'accepted' : 'pending' },
+                { key: 'weight', status: acceptedWeight != null ? 'accepted' : 'pending' },
+              ];
     const hasPartialAccepted = Boolean(
       active &&
-      (acceptedTemp !== null || acceptedHr !== null || acceptedSpo2 !== null) &&
-      (acceptedTemp === null || acceptedHr === null || acceptedSpo2 === null),
+      (guidedProg
+        ? guidedProg.partialResultsAvailable
+        : (acceptedTemp !== null || acceptedHr !== null || acceptedSpo2 !== null || acceptedWeight !== null) &&
+          (acceptedTemp === null || acceptedHr === null || acceptedSpo2 === null || acceptedWeight === null)),
     );
-    const canRetryStep = Boolean(active && guidedProg && guidedProg.step < 3 && !guidedProg.offline);
+    const totalGuidedSteps = guidedProg?.totalSteps ?? stepperSteps.length;
+    const canRetryStep = Boolean(active && guidedProg && guidedProg.step < totalGuidedSteps && !guidedProg.offline);
+    const canSkipStep = Boolean(active && guidedProg && guidedProg.step < totalGuidedSteps && !guidedProg.offline);
 
     const examMicPaused = micSuspension.isExamSuspended();
     return `
@@ -5379,6 +5491,13 @@ export function mountApp(root, deps = {}) {
                       ? `<button type="button" class="btn btn-secondary" data-action="retry-exam-step" ${
                           state.busyAction !== null ? 'disabled' : ''
                         }>إعادة محاولة الخطوة</button>`
+                      : ''
+                  }
+                  ${
+                    canSkipStep
+                      ? `<button type="button" class="btn btn-secondary" data-action="skip-exam-step" ${
+                          state.busyAction !== null ? 'disabled' : ''
+                        }>تخطي الخطوة</button>`
                       : ''
                   }
                    <button type="button" class="btn btn-success" data-action="finish-session" ${
@@ -5427,9 +5546,20 @@ export function mountApp(root, deps = {}) {
         ${
           active
             ? `<div class="product-exam-stepper" aria-label="خطوات الفحص التجريبي">
-                <div class="product-exam-step ${step1Done ? 'is-done' : 'is-active'}"><span class="product-exam-step-num">1</span><span>كشف وجود الهدف</span></div>
-                <div class="product-exam-step ${step2Done ? 'is-done' : step1Done ? 'is-active' : ''}"><span class="product-exam-step-num">2</span><span>قياس حرارة السطح</span></div>
-                <div class="product-exam-step ${step3Done ? 'is-done' : step2Done ? 'is-active' : ''}"><span class="product-exam-step-num">3</span><span>قياس النبض والأكسجين</span></div>
+                ${stepperSteps
+                  .map((st, idx) => {
+                    const cls =
+                      st.status === 'accepted'
+                        ? 'is-done'
+                        : st.status === 'skipped'
+                          ? 'is-skipped'
+                          : st.status === 'pending'
+                            ? ''
+                            : 'is-active';
+                    const suffix = st.status === 'skipped' ? ' (تم التخطي)' : '';
+                    return `<div class="product-exam-step ${cls}"><span class="product-exam-step-num">${idx + 1}</span><span>${escapeHtml((stepLabelsByKey[st.key] || st.key) + suffix)}</span></div>`;
+                  })
+                  .join('')}
               </div>`
             : ''
         }
@@ -5524,6 +5654,15 @@ export function mountApp(root, deps = {}) {
             </div>
             <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(shownSpo2, '%'))}</div>
             <p class="metric-hint">تقدير تجريبي للأكسجين لأغراض التوعية الأولية فقط</p>
+          </article>
+
+          <article class="metric-card">
+            <div class="metric-top">
+              <span class="metric-title-wrap">${sensorIcon('scale')}<span class="metric-label">الوزن</span></span>
+              <span class="pill ${weightTag.cls}">${weightTag.text}</span>
+            </div>
+            <div class="metric-value" dir="ltr">${escapeHtml(formatMetricValue(shownWeight, 'kg', 2))}</div>
+            <p class="metric-hint">${escapeHtml(userScaleStatus.label)} — قياس مباشر بالكيلوغرام عند الوقوف بثبات على الميزان</p>
           </article>
 
           <article class="metric-card">
@@ -5760,9 +5899,9 @@ export function mountApp(root, deps = {}) {
     const unrequested = Array.isArray(rec.unrequestedFields)
       ? rec.unrequestedFields
       : rec.examScope === 'temperature'
-        ? ['heartRateBpm', 'spo2Percent']
+        ? ['heartRateBpm', 'spo2Percent', 'weightKg']
         : rec.examScope === 'pulse'
-          ? ['temperatureC']
+          ? ['temperatureC', 'weightKg']
           : rec.examScope === 'weight'
             ? ['temperatureC', 'heartRateBpm', 'spo2Percent']
             : [];
@@ -5823,7 +5962,25 @@ export function mountApp(root, deps = {}) {
             <span>تشبع الأكسجين</span>
             <strong dir="${unrequested.includes('spo2Percent') ? 'rtl' : 'ltr'}">${escapeHtml(fmtVal('spo2Percent', rec.spo2Percent, '%', 0))}</strong>
             <small>${escapeHtml(fmtSub('spo2Percent', rec.spo2Percent))}</small>
-          </div>`;
+          </div>
+          ${
+            !unrequested.includes('weightKg')
+              ? `<div class="product-home-metric">
+                  <span>الوزن (قياس مباشر)</span>
+                  <strong dir="ltr">${escapeHtml(fmtVal('weightKg', rec.weightKg, 'kg', 2))}</strong>
+                  <small>${escapeHtml(fmtSub('weightKg', rec.weightKg))}</small>
+                </div>
+                ${
+                  rec.bmi?.value != null
+                    ? `<div class="product-home-metric">
+                        <span>مؤشر كتلة الجسم (محسوب)</span>
+                        <strong dir="ltr">${escapeHtml(formatMetricValue(Number(rec.bmi.value), 'kg/m²', 1))}</strong>
+                        <small>${rec.heightCmUsedForBmi != null ? `من الطول ${Number(rec.heightCmUsedForBmi).toFixed(1)} سم` : 'محسوب بالخادم'}</small>
+                      </div>`
+                    : ''
+                }`
+              : ''
+          }`;
 
     return `<article class="personal-exam-detail" id="personal-exam-detail-card">
       <div class="summary-detail-head">
@@ -5967,7 +6124,12 @@ export function mountApp(root, deps = {}) {
                                    ${item.bmi ? `<span dir="ltr">BMI: ${escapeHtml(Number(item.bmi.value).toFixed(1))}</span>` : ''}`
                                 : `<span dir="ltr">حرارة: ${escapeHtml(tempTxt)}</span>
                                    <span dir="rtl">نبض: ${escapeHtml(hrTxt)}</span>
-                                   <span dir="ltr">أكسجين: ${escapeHtml(spo2Txt)}</span>`
+                                   <span dir="ltr">أكسجين: ${escapeHtml(spo2Txt)}</span>
+                                   ${
+                                     item.examScope === 'full'
+                                       ? `<span dir="ltr">الوزن: ${escapeHtml(item.weightKg ? formatMetricValue(Number(item.weightKg.value), 'kg', 2) : 'غير متاح')}</span>`
+                                       : ''
+                                   }`
                             }
                           </div>
                         </button>
@@ -7024,7 +7186,7 @@ export function mountApp(root, deps = {}) {
       guidance.hidden = !current;
       if (current) {
         const step = syncedProgress.step;
-        const totalSteps = Math.max(1, syncedProgress.totalSteps ?? 3);
+        const totalSteps = Math.max(1, syncedProgress.totalSteps ?? 4);
         const finishFailed = state.examFinishFailedSessionId === active.id;
         const heading = finishFailed
           ? 'تعذر إنهاء الجلسة — القياسات محفوظة'
@@ -7035,11 +7197,23 @@ export function mountApp(root, deps = {}) {
               : syncedProgress.acquiringBanner
                 ? `الخطوة ${step + 1} من ${totalSteps} — ${syncedProgress.acquiringBanner}`
                 : `الخطوة ${step + 1} من ${totalSteps}`;
+        const showSkipBtn = Boolean(
+          !finishFailed &&
+          step < totalSteps &&
+          (syncedProgress.timedOut ||
+            (syncedProgress.currentStepKey === 'weight' && syncedProgress.scaleConnected === false) ||
+            (syncedProgress.currentStepKey === 'pulse' &&
+              syncedProgress.results?.heartRateBpm != null &&
+              syncedProgress.results?.spo2Percent == null)),
+        );
         const retryBtn = finishFailed
           ? ' <button type="button" class="btn btn-secondary btn-xs" data-action="retry-finish-exam">إعادة محاولة إنهاء الفحص</button>'
           : syncedProgress.timedOut
             ? ' <button type="button" class="btn btn-secondary btn-xs" data-action="retry-exam-step">إعادة المحاولة</button>'
             : '';
+        const skipBtn = showSkipBtn
+          ? ' <button type="button" class="btn btn-secondary btn-xs" data-action="skip-exam-step">تخطي الخطوة</button>'
+          : '';
         const trackDots = Array.from({ length: totalSteps }, (_, i) =>
           `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('');
         const posCue =
@@ -7049,7 +7223,7 @@ export function mountApp(root, deps = {}) {
         const posHtml = posCue
           ? `<small class="product-positioning-cue">${escapeHtml(posCue.text)}</small>`
           : '';
-        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}</span>${posHtml}<div class="product-guided-track" aria-hidden="true">${trackDots}</div>`);
+        setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}${skipBtn}</span>${posHtml}<div class="product-guided-track" aria-hidden="true">${trackDots}</div>`);
       } else setHtmlIfChanged(guidance, '');
     }
     const result = root.querySelector('#product-result');
@@ -7058,20 +7232,24 @@ export function mountApp(root, deps = {}) {
       const isJustCompleted = !showLiveExam && Boolean(histSnap) && state.conversationExamSessionId === histSnap.sessionId;
       const isHistorical = !showLiveExam && Boolean(histSnap) && !isJustCompleted;
       const expectedTotal = showLiveExam
-        ? (liveScoped?.requiredFields.length ?? 3)
-        : (histScoped?.requiredFields.length ?? 3);
+        ? (liveScoped?.requiredFields.length ?? 4)
+        : (histScoped?.requiredFields.length ?? 4);
       const isPartial = results.length > 0 && results.length < expectedTotal;
       const headerHtml = isJustCompleted
         ? `<div class="product-result-head"><span>${isPartial ? 'نتائج الفحص (جزئية)' : 'نتائج الفحص'}</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
         : isHistorical
           ? `<div class="product-result-head"><span>${isPartial ? 'نتائج فحص سابق (جزئية)' : 'نتائج فحص سابق'}</span><button type="button" class="product-result-close" data-action="dismiss-result-card" aria-label="إخفاء النتائج">×</button></div>`
           : `<div class="product-result-head"><span>${isPartial ? 'قياسات مباشرة (جزئية)' : 'قياسات مباشرة'}</span></div>`;
+      const reportActionHtml =
+        isJustCompleted && histSnap?.sessionId
+          ? ` <button type="button" class="btn btn-secondary btn-xs" data-action="open-health-report" data-session-id="${escapeHtml(histSnap.sessionId)}">عرض التقرير الكامل</button>`
+          : '';
       const resultFoot = isJustCompleted
         ? 'قياسات مثبتة من الجلسة الحالية'
         : isHistorical
           ? 'سجل تاريخي — ليست قراءة حالية'
           : 'قياسات تجريبية مباشرة';
-      setHtmlIfChanged(result, headerHtml + results.join('') + `<small>${resultFoot}</small>`);
+      setHtmlIfChanged(result, headerHtml + results.join('') + `<small>${resultFoot}${reportActionHtml}</small>`);
     }
     const isExamMicPaused = micSuspension.isExamSuspended();
 
@@ -7783,24 +7961,11 @@ export function mountApp(root, deps = {}) {
         }
         break;
       case 'retry-exam-step': {
-        const retryCue = examGuidance.retryStep?.(serverNowMs());
-        if (retryCue) {
-          state.voiceLastGuidance = retryCue.text;
-          if (productExperience && !state.voiceEmergencyActive) {
-            state.examVoiceCyclePhase = 'guiding';
-            syncExamMicSuspension(true);
-          }
-          if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceEmergencyActive) {
-            examGuidance.setInstructionSpeaking?.(true, serverNowMs());
-            speakVoiceAssistant(retryCue.text, {
-              resumeAfter: false,
-              allowCloud: productExperience,
-              priority: SPEECH_PRIORITY.EXAM_STAGE,
-              examRole: 'step_instruction',
-            });
-          }
-          render();
-        }
+        executeRetryExamStep();
+        break;
+      }
+      case 'skip-exam-step': {
+        executeSkipExamStep();
         break;
       }
       case 'retry-finish-exam': {

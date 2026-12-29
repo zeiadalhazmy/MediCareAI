@@ -206,7 +206,7 @@ def main() -> int:
         assert snap["heartRateBpm"]["value"] == 74
         assert snap["heartRateBpm"]["provenance"] == "confirmed_stable"
         assert snap["spo2Percent"] is None
-        assert snap["missingFields"] == ["spo2Percent"]
+        assert snap["missingFields"] == ["spo2Percent", "weightKg"]
 
         # 7. AI Examination Awareness: verify Groq prompt receives accepted snapshot, units, timestamps,
         #    partial completeness, and hardwareScope (never substituting trailing all-null raw frame!)

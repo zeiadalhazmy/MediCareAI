@@ -103,7 +103,7 @@ export function scopeRequiredMetrics(scope = 'full') {
   if (scope === 'temperature') return ['temperatureC'];
   if (scope === 'pulse') return ['heartRateBpm', 'spo2Percent'];
   if (scope === 'weight') return ['weightKg'];
-  return ['temperatureC', 'heartRateBpm', 'spo2Percent'];
+  return ['temperatureC', 'heartRateBpm', 'spo2Percent', 'weightKg'];
 }
 
 /**
@@ -116,22 +116,15 @@ export function extractAuthoritativeScopedMetrics(snapshot, scope = 'full') {
     scope === 'temperature' || scope === 'pulse' || scope === 'weight' ? scope : 'full';
   const requiredFields = scopeRequiredMetrics(normalizedScope);
 
-  const values =
-    normalizedScope === 'weight'
-      ? {
-          temperatureC: null,
-          heartRateBpm: null,
-          spo2Percent: null,
-          weightKg: null,
-          bmi: null,
-          heightCmUsedForBmi: null,
-          bodyComposition: null,
-        }
-      : {
-          temperatureC: null,
-          heartRateBpm: null,
-          spo2Percent: null,
-        };
+  const values = {
+    temperatureC: null,
+    heartRateBpm: null,
+    spo2Percent: null,
+    weightKg: null,
+    bmi: null,
+    heightCmUsedForBmi: null,
+    bodyComposition: null,
+  };
   const confirmedFields = [];
   const missingRequired = [];
   const unconfirmedRequired = [];
@@ -154,7 +147,7 @@ export function extractAuthoritativeScopedMetrics(snapshot, scope = 'full') {
   checkField('spo2Percent', snapshot?.spo2Percent);
   checkField('weightKg', snapshot?.weightKg);
 
-  if (normalizedScope === 'weight' && values.weightKg !== null) {
+  if (requiredFields.includes('weightKg') && values.weightKg !== null) {
     if (
       snapshot?.bmi != null &&
       Number.isFinite(Number(snapshot.bmi.value)) &&
@@ -395,9 +388,9 @@ export function validateConfirmedCompletedSnapshot(snapshot, expectedDeviceId, e
       unrequestedFields: Array.isArray(snapshot.unrequestedFields)
         ? snapshot.unrequestedFields
         : projected.scope === 'temperature'
-          ? ['heartRateBpm', 'spo2Percent']
+          ? ['heartRateBpm', 'spo2Percent', 'weightKg']
           : projected.scope === 'pulse'
-            ? ['temperatureC']
+            ? ['temperatureC', 'weightKg']
             : projected.scope === 'weight'
               ? ['temperatureC', 'heartRateBpm', 'spo2Percent']
               : [],

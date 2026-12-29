@@ -358,6 +358,7 @@ def main() -> int:
             {"deviceId": "esp32-p17-live", "sessionId": exam_id, "measurementId": "p17-r2", "temperatureC": 36.6, "objectDetected": True},
             {"deviceId": "esp32-p17-live", "sessionId": exam_id, "measurementId": "p17-r3", "heartRateBpm": 76, "spo2Percent": 98, "objectDetected": False},
             {"deviceId": "esp32-p17-live", "sessionId": exam_id, "measurementId": "p17-r4", "heartRateBpm": 76, "spo2Percent": 98, "objectDetected": False},
+            {"deviceId": "esp32-p17-live", "sessionId": exam_id, "measurementId": "p17-r5", "weightKg": 60.2, "weightStable": True, "weightSource": "ble_scale_if_fff0"},
         ]
         for r in confirmed_readings:
             st, _, _ = http_json("POST", f"{base_url}/api/v1/simulation/readings", r, {"X-Device-Key": dev_key})
@@ -368,11 +369,12 @@ def main() -> int:
         assert st == 200
         assert final_snap["hasConfirmedStableMeasurement"] is True
         assert final_snap["stabilityStatus"] == "confirmed_stable"
-        assert set(final_snap["confirmedFields"]) == {"temperatureC", "heartRateBpm", "spo2Percent"}
+        assert set(final_snap["confirmedFields"]) == {"temperatureC", "heartRateBpm", "spo2Percent", "weightKg"}
         assert final_snap["surfaceTemperatureC"]["value"] == 36.6
         assert final_snap["heartRateBpm"]["value"] == 76
         assert final_snap["spo2Percent"]["value"] == 98
-        print("[PASS] 4. Confirmed-stable exam snapshot verified on server (36.6°C, 76 bpm, 98%)")
+        assert final_snap["weightKg"]["value"] == 60.2
+        print("[PASS] 4. Confirmed-stable full exam snapshot verified on server (36.6°C, 76 bpm, 98%, 60.2 kg)")
 
         # Resume mic after result narration -> post-exam follow-up preserves pre-exam symptoms + links actual exam!
         ws.send_json({"type": "config", "sessionId": exam_id, "linkExamId": exam_id, "externalAiConsent": True})
