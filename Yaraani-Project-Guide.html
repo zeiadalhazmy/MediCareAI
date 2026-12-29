@@ -1,0 +1,998 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>الدليل الهندسي والتعليمي الشامل — يرعاني (MediCareAI)</title>
+  <style>
+    :root {
+      --teal-900: #04393d;
+      --teal-800: #054d52;
+      --teal-700: #066166;
+      --teal-600: #08767b;
+      --teal-500: #119397;
+      --teal-100: #d1ece8;
+      --teal-50: #eaf7f5;
+      --navy-900: #0b212e;
+      --navy-700: #244a60;
+      --bg: #f4f8f8;
+      --surface: #ffffff;
+      --surface-warm: #f9fcfc;
+      --border: #cfe0e3;
+      --text: #0b212e;
+      --muted: #3e596a;
+      --ok: #0c6844;
+      --ok-bg: #e5f6ee;
+      --warn: #854406;
+      --warn-bg: #fef4de;
+      --danger: #99191d;
+      --danger-bg: #fdebec;
+      --info: #095361;
+      --info-bg: #e4f3f6;
+      --radius: 16px;
+      --shadow: 0 6px 24px rgba(11, 33, 46, 0.06);
+      --font: 'Tajawal', 'Cairo', 'Segoe UI', 'Tahoma', 'Arial', system-ui, sans-serif;
+      --mono: ui-monospace, 'Cascadia Code', Consolas, 'Courier New', monospace;
+    }
+
+    * { box-sizing: border-box; }
+    html, body { scroll-behavior: smooth; overflow-x: clip; }
+    body {
+      margin: 0;
+      font-family: var(--font);
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.75;
+      font-size: 16px;
+    }
+
+    /* Layout */
+    .layout {
+      max-width: 1400px;
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: 290px minmax(0, 1fr);
+      gap: 24px;
+      padding: 20px;
+      align-items: start;
+    }
+
+    /* Sidebar TOC */
+    .sidebar {
+      position: sticky;
+      top: 16px;
+      max-height: calc(100vh - 32px);
+      overflow-y: auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 16px;
+      box-shadow: var(--shadow);
+    }
+    .sidebar-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding-bottom: 12px;
+      margin-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .brand-badge {
+      width: 42px;
+      height: 42px;
+      border-radius: 12px;
+      background: linear-gradient(145deg, var(--teal-500), var(--teal-800));
+      color: #fff;
+      display: grid;
+      place-items: center;
+      font-weight: 800;
+      font-size: 1.15rem;
+      flex: 0 0 auto;
+    }
+    .sidebar-brand h2 { margin: 0; font-size: 1.05rem; color: var(--navy-900); }
+    .sidebar-brand small { display: block; color: var(--teal-700); font-weight: 600; font-size: 0.8rem; }
+    .toc-title {
+      font-size: 0.84rem;
+      font-weight: 800;
+      color: var(--muted);
+      margin: 10px 0 8px;
+      letter-spacing: 0.02em;
+    }
+    .toc-list {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 4px;
+    }
+    .toc-list a {
+      display: block;
+      padding: 6px 10px;
+      border-radius: 10px;
+      color: var(--navy-700);
+      text-decoration: none;
+      font-size: 0.88rem;
+      font-weight: 600;
+      transition: background 0.15s, color 0.15s;
+    }
+    .toc-list a:hover, .toc-list a:focus-visible {
+      background: var(--teal-50);
+      color: var(--teal-800);
+      outline: none;
+    }
+    .print-btn {
+      width: 100%;
+      margin-top: 14px;
+      padding: 10px 14px;
+      border-radius: 12px;
+      border: 0;
+      background: var(--teal-700);
+      color: #fff;
+      font-family: inherit;
+      font-size: 0.92rem;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .print-btn:hover { background: var(--teal-800); }
+
+    /* Main content */
+    main { display: grid; gap: 22px; min-width: 0; }
+    .hero {
+      background: linear-gradient(135deg, var(--teal-900) 0%, var(--teal-700) 58%, var(--teal-600) 100%);
+      color: #fff;
+      border-radius: 22px;
+      padding: 32px 30px;
+      box-shadow: var(--shadow);
+    }
+    .hero-eyebrow {
+      display: inline-block;
+      background: rgba(255, 255, 255, 0.16);
+      border: 1px solid rgba(255, 255, 255, 0.28);
+      padding: 4px 12px;
+      border-radius: 999px;
+      font-size: 0.84rem;
+      font-weight: 700;
+      margin-bottom: 12px;
+    }
+    .hero h1 { margin: 0 0 8px; font-size: clamp(1.6rem, 3vw, 2.25rem); line-height: 1.3; }
+    .hero p { margin: 0 0 18px; color: #e2f5f3; max-width: 820px; font-size: 1.02rem; }
+    .hero-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+    }
+    .hero-chip {
+      background: rgba(255, 255, 255, 0.14);
+      padding: 6px 12px;
+      border-radius: 10px;
+      font-size: 0.85rem;
+      font-weight: 600;
+    }
+
+    section.card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px 26px;
+      box-shadow: var(--shadow);
+      scroll-margin-top: 16px;
+    }
+    section.card h2 {
+      margin: 0 0 14px;
+      padding-bottom: 10px;
+      border-bottom: 2px solid var(--teal-100);
+      font-size: 1.35rem;
+      color: var(--teal-900);
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .sec-num {
+      display: inline-grid;
+      place-items: center;
+      min-width: 34px;
+      height: 34px;
+      padding: 0 8px;
+      border-radius: 10px;
+      background: var(--teal-50);
+      color: var(--teal-800);
+      font-size: 0.92rem;
+      font-weight: 800;
+    }
+    h3 {
+      margin: 20px 0 8px;
+      font-size: 1.08rem;
+      color: var(--navy-900);
+    }
+    p { margin: 0 0 12px; color: var(--text); }
+    ul, ol { margin: 0 0 14px; padding-inline-start: 22px; }
+    li { margin-bottom: 6px; }
+
+    /* Callouts */
+    .callout {
+      padding: 14px 16px;
+      border-radius: 12px;
+      margin: 14px 0;
+      border-inline-start: 4px solid var(--teal-600);
+      background: var(--teal-50);
+      font-size: 0.95rem;
+    }
+    .callout.warn { background: var(--warn-bg); border-inline-start-color: #d9820b; color: #5c2e03; }
+    .callout.danger { background: var(--danger-bg); border-inline-start-color: var(--danger); color: #661013; }
+    .callout.ok { background: var(--ok-bg); border-inline-start-color: var(--ok); color: #08482f; }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; margin: 14px 0; border-radius: 12px; border: 1px solid var(--border); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.91rem; }
+    th, td { padding: 10px 12px; text-align: right; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: var(--teal-50); color: var(--teal-900); font-weight: 800; white-space: nowrap; }
+    tr:last-child td { border-bottom: 0; }
+    tr:nth-child(even) td { background: var(--surface-warm); }
+
+    /* Code & LTR spans */
+    code, .ltr {
+      font-family: var(--mono);
+      direction: ltr;
+      unicode-bidi: isolate;
+      background: #edf5f6;
+      color: var(--teal-900);
+      padding: 1px 6px;
+      border-radius: 6px;
+      font-size: 0.85em;
+    }
+    pre {
+      direction: ltr;
+      text-align: left;
+      background: #0d212c;
+      color: #e4f4f2;
+      padding: 14px 16px;
+      border-radius: 12px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.84rem;
+      line-height: 1.55;
+      margin: 12px 0;
+    }
+    pre code { background: transparent; color: inherit; padding: 0; }
+
+    /* Grid cards */
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin: 12px 0; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; margin: 12px 0; }
+    .mini-card {
+      background: var(--surface-warm);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 14px 16px;
+    }
+    .mini-card h4 { margin: 0 0 6px; color: var(--teal-800); font-size: 0.98rem; }
+    .pill {
+      display: inline-block;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 0.78rem;
+      font-weight: 700;
+    }
+    .pill-ok { background: var(--ok-bg); color: var(--ok); }
+    .pill-warn { background: var(--warn-bg); color: var(--warn); }
+    .pill-info { background: var(--info-bg); color: var(--info); }
+    .pill-danger { background: var(--danger-bg); color: var(--danger); }
+
+    /* Diagrams & Screenshots */
+    .diagram-box {
+      background: #fcfefe;
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 16px;
+      margin: 14px 0;
+      overflow-x: auto;
+      text-align: center;
+    }
+    .diagram-box svg { max-width: 100%; height: auto; display: block; margin: 0 auto; }
+    .diagram-caption { font-size: 0.85rem; color: var(--muted); margin-top: 8px; font-weight: 600; }
+
+    .gallery {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin: 14px 0;
+    }
+    figure.shot {
+      margin: 0;
+      background: var(--surface-warm);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      overflow: hidden;
+    }
+    figure.shot img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-bottom: 1px solid var(--border);
+    }
+    figure.shot figcaption {
+      padding: 10px 12px;
+      font-size: 0.86rem;
+      color: var(--muted);
+      font-weight: 600;
+    }
+
+    footer {
+      text-align: center;
+      padding: 18px;
+      color: var(--muted);
+      font-size: 0.88rem;
+    }
+
+    @media (max-width: 1020px) {
+      .layout { grid-template-columns: 1fr; padding: 12px; }
+      .sidebar { position: static; max-height: none; }
+      .grid-2, .grid-3, .gallery { grid-template-columns: 1fr; }
+    }
+    @media print {
+      body { background: #fff; font-size: 12pt; }
+      .sidebar, .print-btn { display: none !important; }
+      .layout { display: block; padding: 0; max-width: none; }
+      section.card { box-shadow: none; break-inside: avoid; page-break-inside: avoid; margin-bottom: 14px; }
+      .hero { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar" aria-label="فهرس الدليل">
+      <div class="sidebar-brand">
+        <div class="brand-badge" aria-hidden="true">ي</div>
+        <div>
+          <h2>يرعاني — MediCareAI</h2>
+          <small>نرعاك بين أهلك · الدليل الشامل</small>
+        </div>
+      </div>
+      <div class="toc-title">فهرس المحتويات (Table of Contents)</div>
+      <ul class="toc-list">
+        <li><a href="#sec-1">1. الفكرة والمشكلة والأهداف</a></li>
+        <li><a href="#sec-2">2. المكونات المادية (BOM)</a></li>
+        <li><a href="#sec-3">3. تقسيم لوحتي ESP32 والمنافذ</a></li>
+        <li><a href="#sec-4">4. قراءة الحساسات والمعالجة</a></li>
+        <li><a href="#sec-5">5. الميزان الذكي (BLE IF_B2A)</a></li>
+        <li><a href="#sec-6">6. السماعتين والليدات والجرس</a></li>
+        <li><a href="#sec-7">7. التقنيات والبروتوكولات (23 تقنية)</a></li>
+        <li><a href="#sec-8">8. المعمارية (Backend/Frontend/DB)</a></li>
+        <li><a href="#sec-9">9. الذكاء الاصطناعي والذاكرة والصوت</a></li>
+        <li><a href="#sec-10">10. الأمن والمصادقة والخصوصية</a></li>
+        <li><a href="#sec-11">11. هيكل المشروع وأهم الأكواد</a></li>
+        <li><a href="#sec-12">12. دورة الفحص ودورة المحادثة</a></li>
+        <li><a href="#sec-13">13. لقطات الواجهة والتركيب والتشغيل</a></li>
+        <li><a href="#sec-14">14. نتائج الاختبارات والقيود الصريحة</a></li>
+      </ul>
+      <button type="button" class="print-btn" onclick="window.print()">طباعة / حفظ كـ PDF</button>
+    </aside>
+
+    <main>
+      <header class="hero">
+        <span class="hero-eyebrow">مرجع هندسي وتعليمي متكامل · يعمل محليًا بدون إنترنت (Offline RTL Guide)</span>
+        <h1>مشروع يرعاني (MediCareAI) — نرعاك بين أهلك</h1>
+        <p>
+          نظام روبوت ومساعد صحي تفاعلي جامعي قائم على إنترنت الأشياء (IoT) والذكاء الاصطناعي المحلي والسحابي، يدمج بين لوحتي <strong>ESP32 Classic</strong>
+          وحساسات حيوية تجريبية وميزان ذكي عبر البلوتوث (BLE) وسماعتين فعليتين وأربعة ليدات متفاعلة مع الصوت، مع خادم <strong>ASP.NET Core (.NET 10)</strong>
+          وواجهة ويب عربية ثلاثية الأبعاد تعمل محليًا بالكامل.
+        </p>
+        <div class="hero-meta">
+          <span class="hero-chip">المستودع: zeiadalhazmy/MediCareAI</span>
+          <span class="hero-chip">الفرع: feature/interactive-robot</span>
+          <span class="hero-chip">الإصدار المرجعي: P30 Final Delivery</span>
+          <span class="hero-chip">الحالة: مقبول ميدانيًا (31.07 دقيقة استقرار)</span>
+        </div>
+      </header>
+
+      <div class="callout danger">
+        <strong>تنبيه طبي وتعليمي إلزامي (Medical &amp; Educational Boundary):</strong>
+        <strong>يرعاني</strong> نموذج جامعي تعليمي للتوعية الصحية وتوجيه القياسات الأولية فقط. جميع الحساسات (<code>MLX90614</code>، <code>MAX30100</code>، <code>IF_B2A</code>) غير معايرة سريريًا، وحرارة السطح لا تعادل حرارة الجسم الأساسية، ولا يقدم النظام تشخيصًا طبيًا قطعيًا أو وصفات دوائية، ويُفعّل إرشاد الطوارئ الحتمي فورًا عند ذكر أعراض خطرة.
+      </div>
+
+      <!-- SECTION 1 -->
+      <section class="card" id="sec-1">
+        <h2><span class="sec-num">01</span> فكرة المشروع والمشكلة والأهداف وسيناريوهات الاستخدام</h2>
+        <h3>المشكلة التي يعالجها المشروع (Problem Statement)</h3>
+        <p>
+          يواجه كبار السن والمستخدمون في المنازل والعيادات التعليمية صعوبة في التعامل مع أجهزة قياس صحية متفرقة تعرض أرقامًا صامتة دون توجيه خطوة بخطوة، أو تطبيقات أجنبية معقدة تتطلب تصفحًا يدويًا معقدًا وتُرسل البيانات والملفات الصوتية إلى سحابات خارجية دون ضوابط خصوصية واضحة.
+        </p>
+        <h3>فكرة يرعاني (Solution Concept)</h3>
+        <p>
+          بناء رفيق صحي ناطق بالعربية واللهجة اليمنية (<strong>يرعاني — نرعاك بين أهلك</strong>) يجمع بين:
+          شخصية تفاعلية ثلاثية الأبعاد، ومحادثة صوتية طبيعية دون الضغط المتكرر على الأزرار، وتوجيه حسي مباشر لفحص شامل من 4 مؤشرات (حرارة السطح، النبض، تشبع الأكسجين، والوزن بالكيلوجرام)، وحفظ السجل الصحي والتذكيرات وملخصات المحادثات بعزل صارم لكل حساب.
+        </p>
+        <div class="grid-3">
+          <div class="mini-card">
+            <h4>أهداف تقنية (IoT &amp; Engineering)</h4>
+            <ul>
+              <li>تطبيق <strong>Clean Architecture</strong> فعلية بأربع طبقات في .NET 10.</li>
+              <li>فصل الحساسات الزمنية الحساسة (<code>COM5</code>) عن الصوت والليدات (<code>COM13</code>).</li>
+              <li>تشفير الاتصالات محليًا (HTTPS/WSS/MQTT TLS) وعزل الصوت الخام على الخادم المحلي.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h4>أهداف تفاعلية (AI &amp; Voice UX)</h4>
+            <ul>
+              <li>فهم العربية واللهجة اليمنية (مثل «أشتي أفحص»، «كم كان وزني أول؟»).</li>
+              <li>نطق عربي أنثوي طبيعي محلي عبر <strong>SILMA TTS</strong> ببث تدريجي منخفض الكمون.</li>
+              <li>تزامن 4 ليدات على <code>GPIO18</code> مع طاقة الصوت الفعلي الخارج من السماعتين.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h4>سيناريوهات الاستخدام الفعلية</h4>
+            <ul>
+              <li><strong>المحادثة التوعوية:</strong> سؤال صحي يومي مع تذكّر السياق والتصحيح.</li>
+              <li><strong>الفحص الشامل 4/4:</strong> حرارة ← نبض وأكسجين ← وزن ← تقرير محفوظ ونطق النتائج.</li>
+              <li><strong>المتابعة الشخصية:</strong> استرجاع الفحوص السابقة، التذكيرات، وطباعة التقرير الصحي.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 2 -->
+      <section class="card" id="sec-2">
+        <h2><span class="sec-num">02</span> المكونات المادية الكاملة (Hardware Bill of Materials)</h2>
+        <p>جميع المكونات التالية مستخرجة من العتاد الفعلي الموصول والمختبر ميدانيًا في المستودع دون إضافة أي قطعة غير موجودة:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>المكوّن (Component)</th>
+                <th>العدد</th>
+                <th>المواصفات الفعلية</th>
+                <th>الوظيفة وسبب الاختيار</th>
+                <th>المدخلات / المخرجات (I/O)</th>
+                <th>اللوحة / الحالة</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>ESP32 Classic DevKit</strong><br />(<code>ESP32-D0WDQ6 v1.1</code> &amp; <code>ESP32-D0WD v1.0</code>)</td>
+                <td>2</td>
+                <td>ثنائي النواة 240 MHz، Wi-Fi + BLE، 4 MB Flash، DAC 8-bit، LEDC PWM، NVS</td>
+                <td>لوحة مخصصة للحساسات والـ BLE (<code>COM5</code>) وأخرى للصوت والليدات (<code>COM13</code>) لمنع تداخل مقاطعات الصوت مع MAX30100 وBLE</td>
+                <td>مدخل: 5V USB / حساسات / WSS<br />مخرج: MQTT TLS / DAC / PWM / GPIO</td>
+                <td><span class="pill pill-ok">معتمد ومختبر</span></td>
+              </tr>
+              <tr>
+                <td><strong>MLX90614</strong><br />Infrared Temp Sensor</td>
+                <td>1</td>
+                <td>حساس حرارة بالأشعة تحت الحمراء دون تلامس، واجهة I2C (<code>0x5A</code>)، تغذية 3.3V</td>
+                <td>قياس سريع وآمن لحرارة سطح الجلد دون ملامسة مباشرة</td>
+                <td>مدخل: أشعة IR<br />مخرج: حرارة السطح <code>°C</code> عبر I2C</td>
+                <td><code>COM5</code> <span class="pill pill-ok">مختبر</span></td>
+              </tr>
+              <tr>
+                <td><strong>MAX30100</strong><br />Pulse &amp; SpO2 Sensor</td>
+                <td>1</td>
+                <td>مستشعر بصري RED + IR عبر I2C (<code>0x57</code>)، تيار IR مضبوط ميدانيًا على <code>14.2 mA</code></td>
+                <td>قياس معدل النبض (<code>bpm</code>) وتقدير تشبع الأكسجين (<code>SpO2 %</code>) بإصبع واحد</td>
+                <td>مدخل: امتصاص الضوء بالإصبع<br />مخرج: <code>HR</code> + <code>SpO2</code> عبر I2C</td>
+                <td><code>COM5</code> <span class="pill pill-ok">مختبر</span></td>
+              </tr>
+              <tr>
+                <td><strong>HC-SR04</strong><br />Ultrasonic Distance Sensor</td>
+                <td>1</td>
+                <td>موجات فوق صوتية (20–4000 mm)، تغذية 5V، مخرج ECHO عبر مقسّم جهد <code>1kΩ + 2kΩ</code></td>
+                <td>تحويل المسافة إلى حالات تموضع ذكية (<code>too_far</code> / <code>in_range</code> / <code>too_close</code>) دون حجب القراءات</td>
+                <td>مدخل: نبضة TRIG 10 µs<br />مخرج: نبضة ECHO (ISR غير حاصرة)</td>
+                <td><code>COM5</code> <span class="pill pill-ok">مختبر</span></td>
+              </tr>
+              <tr>
+                <td><strong>HW-511</strong><br />IR Obstacle Sensor</td>
+                <td>1</td>
+                <td>حساس عائق بالأشعة تحت الحمراء رقمي ثنائي (Active-LOW)، تغذية 3.3V</td>
+                <td>تأكيد وجود اليد أمام حساس الحرارة قبل قبول قراءة <code>MLX90614</code> (مع Debounce)</td>
+                <td>مدخل: انعكاس IR قريب (2–4 cm)<br />مخرج: إشارة رقمية <code>GPIO27</code></td>
+                <td><code>COM5</code> <span class="pill pill-ok">مختبر</span></td>
+              </tr>
+              <tr>
+                <td><strong>مؤشرات LED للحساسات</strong><br />(أحمر، أصفر، أزرق)</td>
+                <td>3</td>
+                <td>Active-HIGH مع مقاومات تحديد تيار</td>
+                <td>دلالة بصرية فورية: أزرق (اتصال)، أصفر (فحص نشط)، أحمر (انقطاع/عطل)</td>
+                <td>مدخل: <code>GPIO18/19/23</code><br />مخرج: إضاءة ثابتة أو وامضة</td>
+                <td><code>COM5</code> <span class="pill pill-ok">مختبر</span></td>
+              </tr>
+              <tr>
+                <td><strong>Active Buzzer</strong><br />جرس نشط</td>
+                <td>1</td>
+                <td>Active-HIGH (<code>BuzzerEnabled = true</code>)</td>
+                <td>تنبيه صوتي قصير ومحدود عند اكتمال الفحص أو العطل التقني دون إزعاج</td>
+                <td>مدخل: <code>GPIO25</code><br />مخرج: نغمة تنبيه قصيرة</td>
+                <td><code>COM5</code> <span class="pill pill-ok">مختبر</span></td>
+              </tr>
+              <tr>
+                <td><strong>IF_B2A Smart BLE Scale</strong><br />ميزان بلوتوث ذكي</td>
+                <td>1</td>
+                <td>خدمة GATT <code>FFF0</code>، خاصية إشعارات <code>FFF1</code>، إطار 14 بايت مع Checksum</td>
+                <td>اتصال تلقائي لاسلكي عبر BLE وقراءة الوزن بالكيلوجرام حصريًا (<code>kg-only</code>) دون خلايا وزن خارجية</td>
+                <td>مدخل: وزن المستخدم<br />مخرج: إطارات BLE مستقرة (<code>0xAA</code>)</td>
+                <td><code>COM5 BLE</code> <span class="pill pill-ok">مطابقة 1:1</span></td>
+              </tr>
+              <tr>
+                <td><strong>مضخما صوت LM386 مستقلان + سماعتان</strong></td>
+                <td>2 + 2</td>
+                <td>مضخمان مستقلان يتشاركان إشارة الدخل من <code>GPIO26</code> بتغذية مستقرة وأرضي مشترك</td>
+                <td>توزيع صوت يرعاني بوضوح وتوازن عبر سماعتين مع الحفاظ الصارم على حد السلامة <code>MAX_DAC = 16</code></td>
+                <td>مدخل: إشارة DAC من <code>GPIO26</code><br />مخرج: صوت عربي واضح على السماعتين</td>
+                <td><code>COM13</code> <span class="pill pill-ok">معتمد P29-HW-01</span></td>
+              </tr>
+              <tr>
+                <td><strong>4 ليدات متفاعلة مع الصوت</strong></td>
+                <td>4</td>
+                <td>موصولة بالتوازي على <code>GPIO18</code>، مقاومة مستقلة لكل ليد، PWM فوق صوتي <code>25 kHz</code></td>
+                <td>إضاءة متدرجة حيوية متزامنة مع طاقة عينات PCM المنطوقة وتنطفئ فور الصمت أو الإلغاء</td>
+                <td>مدخل: PWM 10-bit (0–1023)<br />مخرج: سطوع متدرج متزامن مع الكلام</td>
+                <td><code>COM13</code> <span class="pill pill-ok">معتمد P29-HW-01</span></td>
+              </tr>
+              <tr>
+                <td><strong>MAX4466 Microphone</strong></td>
+                <td>1</td>
+                <td>كان موصولًا على <code>GPIO34</code> (ADC1_CH6)</td>
+                <td><strong>مستثنى حاليًا</strong> بعد إثبات عطل كهربائي داخلي (تشبع ADC ~4000)؛ يُستخدم ميكروفون الهاتف/اللابتوب في وضع Hybrid Audio</td>
+                <td>غير مفعّل في التشغيل الحالي</td>
+                <td><span class="pill pill-warn">مستثنى مؤقتًا</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 3 -->
+      <section class="card" id="sec-3">
+        <h2><span class="sec-num">03</span> تقسيم المسؤوليات بين لوحتي ESP32 وخريطة المنافذ (Pinout &amp; Wiring)</h2>
+        <div class="grid-2">
+          <div class="mini-card">
+            <h4>ESP32 #1 — لوحة الحساسات (<code>COM5</code> · <code>esp32-medical-demo</code>)</h4>
+            <ul>
+              <li><strong>الشريحة وMAC:</strong> <code>ESP32-D0WDQ6 (rev v1.1)</code> · <code>f8:b3:b7:74:aa:10</code></li>
+              <li><strong>التقسيم (Partition):</strong> <code>min_spiffs</code> (لاستيعاب Wi-Fi TLS + BLE + MQTT).</li>
+              <li><strong>البرمجية الثابتة:</strong> <code>0.16.0-p27b07-sensor</code></li>
+              <li><strong>المسؤوليات:</strong> قراءة MLX90614 وMAX30100 (أولوية زمنية صارمة <code>maxPulseGap &le; 24 ms</code>)، وHW-511، وHC-SR04 (عبر ISR)، والبحث التلقائي والاتصال بالميزان <code>IF_B2A</code>، وإرسال القراءات عبر <strong>MQTT TLS 8883</strong> والنبض عبر HTTPS.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h4>ESP32 #2 — لوحة الصوت والليدات (<code>COM13</code> · <code>yaraani-audio-01</code>)</h4>
+            <ul>
+              <li><strong>الشريحة وMAC:</strong> <code>ESP32-D0WD (rev v1.0)</code> · <code>0c:dc:7e:63:04:d0</code></li>
+              <li><strong>التقسيم (Partition):</strong> <code>default (4MB)</code></li>
+              <li><strong>البرمجية الثابتة:</strong> <code>0.16.1-p27b08-audio-led</code></li>
+              <li><strong>المسؤوليات:</strong> اتصال دائم عبر <strong>WSS</strong> (<code>/ws/device-audio</code>)، واستقبال تدفق PCM 16 kHz في مخزن حلقي <code>32 KB</code>، ومؤقت عتادي <code>64 kHz</code> (4× OSR + Noise Shaping 8/16) على <code>GPIO26</code>، وحساب مغلف الصوت (RMS Envelope) لتشغيل الليدات الأربعة على <code>GPIO18</code> بـ <code>25 kHz PWM</code>.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="diagram-box">
+          <svg viewBox="0 0 980 410" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="مخطط توصيلات لوحتي ESP32">
+            <rect x="8" y="8" width="964" height="394" rx="18" fill="#f7fbfb" stroke="#cfe0e3" stroke-width="2"/>
+            <!-- ESP32 #1 Box -->
+            <rect x="30" y="34" width="435" height="342" rx="14" fill="#ffffff" stroke="#08767b" stroke-width="2"/>
+            <rect x="30" y="34" width="435" height="44" rx="14" fill="#066166"/>
+            <text x="247" y="61" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">ESP32 #1 — Sensor Node (COM5 · min_spiffs)</text>
+            <g font-size="12.5" fill="#0b212e">
+              <rect x="48" y="92" width="398" height="32" rx="8" fill="#eaf7f5"/>
+              <text x="247" y="113" text-anchor="middle">I2C Bus: GPIO 21 (SDA) + GPIO 22 (SCL) ◄─ MLX90614 + MAX30100 (3.3V)</text>
+              <rect x="48" y="132" width="398" height="32" rx="8" fill="#f2fbf8"/>
+              <text x="247" y="153" text-anchor="middle">GPIO 27 (Input) ◄─ HW-511 IR Presence (Active-LOW, 3.3V)</text>
+              <rect x="48" y="172" width="398" height="38" rx="8" fill="#fef4de" stroke="#f0ce82"/>
+              <text x="247" y="190" text-anchor="middle" font-weight="700">HC-SR04 (5V): TRIG = GPIO 32 | ECHO = GPIO 35</text>
+              <text x="247" y="205" text-anchor="middle" font-size="11.5" fill="#854406">إلزامي: مقسّم جهد 5V→3.3V على ECHO (مقاومتان 1kΩ + 2kΩ)</text>
+              <rect x="48" y="218" width="398" height="32" rx="8" fill="#f4f8f8"/>
+              <text x="247" y="239" text-anchor="middle">Status LEDs (Active-HIGH): Red=18 · Yellow=19 · Blue=23</text>
+              <rect x="48" y="258" width="398" height="32" rx="8" fill="#f4f8f8"/>
+              <text x="247" y="279" text-anchor="middle">Active Buzzer (Active-HIGH): GPIO 25</text>
+              <rect x="48" y="298" width="398" height="32" rx="8" fill="#e4f3f6"/>
+              <text x="247" y="319" text-anchor="middle" font-weight="700">BLE Radio ◄─► IF_B2A Smart Scale (FFF0/FFF1 · kg-only · NVS)</text>
+              <text x="247" y="356" text-anchor="middle" font-size="12" fill="#066166" font-weight="700">Wi-Fi LAN ◄─► MQTT TLS (8883) + HTTPS Heartbeat (5443)</text>
+            </g>
+
+            <!-- ESP32 #2 Box -->
+            <rect x="515" y="34" width="435" height="342" rx="14" fill="#ffffff" stroke="#08767b" stroke-width="2"/>
+            <rect x="515" y="34" width="435" height="44" rx="14" fill="#0b212e"/>
+            <text x="732" y="61" text-anchor="middle" fill="#ffffff" font-size="15" font-weight="700">ESP32 #2 — Audio &amp; LED Node (COM13 · 4MB)</text>
+            <g font-size="12.5" fill="#0b212e">
+              <rect x="533" y="92" width="398" height="52" rx="8" fill="#fef4de" stroke="#f0ce82"/>
+              <text x="732" y="114" text-anchor="middle" font-weight="700">GPIO 26 (DAC2) ──► إشارة مشتركة لمضخمي LM386 مستقلين</text>
+              <text x="732" y="134" text-anchor="middle" font-size="11.5" fill="#854406">سماعتان · 16→64 kHz (4x OSR) · NS 8/16 · حد أمان MAX_DAC = 16</text>
+              <rect x="533" y="154" width="398" height="52" rx="8" fill="#e5f6ee" stroke="#a9dec6"/>
+              <text x="732" y="176" text-anchor="middle" font-weight="700">GPIO 18 (LEDC PWM 25 kHz) ──► 4 ليدات متوازية</text>
+              <text x="732" y="196" text-anchor="middle" font-size="11.5" fill="#0c6844">مقاومة مستقلة لكل ليد (موصى ≥ 220–330 Ω) + GND مشترك</text>
+              <rect x="533" y="216" width="398" height="34" rx="8" fill="#f4f8f8"/>
+              <text x="732" y="238" text-anchor="middle">GND ──► أرضي مشترك مع المضخمين والليدات الأربعة</text>
+              <rect x="533" y="260" width="398" height="36" rx="8" fill="#fdebec" stroke="#f3b1b5"/>
+              <text x="732" y="283" text-anchor="middle" fill="#99191d">GPIO 34 (MAX4466): مستثنى حاليًا · الميكروفون عبر المتصفح (Hybrid)</text>
+              <rect x="533" y="306" width="398" height="30" rx="8" fill="#e4f3f6"/>
+              <text x="732" y="326" text-anchor="middle" font-weight="700">GPIO 19: غير موصول (Reserved) · Idle: DAC Disabled LOW</text>
+              <text x="732" y="356" text-anchor="middle" font-size="12" fill="#066166" font-weight="700">Wi-Fi LAN ◄─► WSS /ws/device-audio (5443) + HTTPS Heartbeat</text>
+            </g>
+          </svg>
+          <div class="diagram-caption">الشكل (1): خريطة المنافذ وتوزيع المسؤوليات الفعلي والمعتمد بين لوحتي ESP32 (#1 COM5 و#2 COM13)</div>
+        </div>
+
+        <div class="callout warn">
+          <strong>لماذا اخترنا هذه المنافذ تحديدًا؟</strong>
+          تم تجنّب منافذ الذاكرة Flash (<code>GPIO 6–11</code>) ومنافذ الإقلاع الحساسة (Boot Strapping: <code>GPIO 0, 2, 12, 15</code>). استُخدم <code>GPIO 35</code> (إدخال فقط) لاستقبال ECHO بعد مقسّم الجهد، و<code>GPIO 26</code> لأنه أحد منفذي DAC الحقيقيين في ESP32، و<code>GPIO 18</code> لإخراج PWM فوق صوتي (25 kHz) دون أي تداخل مسموع مع المضخم.
+        </div>
+      </section>
+
+      <!-- SECTION 4 -->
+      <section class="card" id="sec-4">
+        <h2><span class="sec-num">04</span> قراءة الحساسات ومعالجة البيانات ومنع القراءات الزائفة</h2>
+        <div class="grid-2">
+          <div class="mini-card">
+            <h4>1) حرارة السطح (MLX90614 + HW-511)</h4>
+            <p>
+              يقرأ <code>MediCareAI.ino</code> حساس <code>HW-511</code> مع مرشح إزالة ارتداد (<code>DebouncedObject</code>)، ولا تُقبل قراءة <code>MLX90614</code> إلا عند تحقق وجود اليد/الهدف وتمريرها عبر مرشح استقرار (<code>SurfaceFilter</code>) وتدقيق النطاق المنطقي في <code>ValidationRules.cs</code>. كما يُميّز النظام صراحةً في الواجهة والصوت والتقرير أن هذه <strong>حرارة سطح</strong> وليست حرارة الجسم الداخلية.
+            </p>
+          </div>
+          <div class="mini-card">
+            <h4>2) النبض والأكسجين (MAX30100)</h4>
+            <p>
+              يُخدم <code>pox.update()</code> باستمرار في الحلقة الرئيسية مع مراقبة فجوة الخدمة <code>maxPulseGapMs</code> (ثابتة ميدانيًا عند <code>23–24 ms</code> &ll; الحد الأقصى <code>120 ms</code>) وتيار LED مضبوط على <code>14.2 mA</code> لتجنب تشبع الإشارة، ومعالجة تعافي تلقائي لفيضان FIFO، ونافذة استقرار (<code>PulseWindow</code>) ترفض القراءات العشوائية ولا تخترع أرقامًا عند رفع الإصبع.
+            </p>
+          </div>
+          <div class="mini-card">
+            <h4>3) المسافة والتموضع الذكي (HC-SR04)</h4>
+            <p>
+              تُلتقط نبضة ECHO بمقاطعة فورية غير حاصرة <code>IRAM_ATTR onDistanceEchoChange()</code> بدل <code>pulseIn()</code> الحاصرة، فتُحافظ على توقيت <code>MAX30100</code>. يُطبق <code>DistanceFilter</code> ترشيح القيم الشاذة والوسيط (Median) وHysteresis لإصدار 11 حالة دلالية (مثل <code>in_range</code>، <code>too_close</code>، <code>too_far</code>، <code>unstable</code>، <code>no_target</code>)، كما يحتوي على حارس ترحيب (<code>createProximityGreetingGuard</code>) يمنع الترحيب المكرر عند المرور العابر.
+            </p>
+          </div>
+          <div class="mini-card">
+            <h4>4) ضمان سلامة القياسات في الخادم (Backend Integrity)</h4>
+            <p>
+              يُرفق كل قياس بمعرّف فريد <code>measurementId</code> لمنع التكرار عبر جدول <code>measurement_dedup</code>، ويُقيّم <code>ExamResultSnapshotEvaluator</code> اكتمال الجلسة حسب النطاق المطلوب (<code>full</code> / <code>temperature</code> / <code>pulse</code> / <code>weight</code>) مع رفض القراءات المتأخرة وخارج النطاق وحساب <strong>BMI</strong> عند توفر الطول في الملف الصحي.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 5 -->
+      <section class="card" id="sec-5">
+        <h2><span class="sec-num">05</span> آلية الاتصال بالميزان الذكي (IF_B2A Bluetooth Scale)</h2>
+        <p>
+          صُمّم محوّل البلوتوث في <code>BleScaleAdapter.h</code> و<code>BleScaleProtocol.h</code> ليعمل تلقائيًا بدون أي تطبيق جوال وسيط أو خلايا HX711، مع دعم المعيار القياسي (<code>0x181D</code>) وبروتوكول الميزان الموثّق ميدانيًا (<strong>IF_B2A</strong>):
+        </p>
+        <ul>
+          <li><strong>البحث الخلفي التكيفي المستمر (Adaptive Background Discovery):</strong> يبحث <code>ESP32 #1</code> تلقائيًا في الخلفية طوال فترة عدم اتصال الميزان ويتصل به فور إيقاظه (ميدانيًا خلال <strong>3.0 ثوانٍ</strong>)، مع حفظ ربط الميزان في ذاكرة <strong>NVS</strong> الدائمة لمنع الارتباط بميزان عشوائي مجاور.</li>
+          <li><strong>بروتوكول IF_B2A الموثّق (خدمة <code>FFF0</code> · إشعارات <code>FFF1</code> · 14 بايت):</strong>
+            <ul>
+              <li>البايتات <code>7–8</code> (Big-Endian <code>uint16 / 100</code>): <strong>الوزن بالكيلوجرام مباشرة (kg-only policy)</strong> بغض النظر عن وحدة شاشة الميزان.</li>
+              <li>البايت <code>12</code>: <code>0xA0</code> وزن حي (يُرفض كنتيجة فحص) · <code>0xAA</code> <strong>وزن مستقر نهائي</strong>.</li>
+              <li>البايت <code>13</code>: مجموع التحقق <code>sum(bytes[4..12]) mod 256</code> (نجح 471/471 إطارًا في الاختبار الميداني).</li>
+            </ul>
+          </li>
+          <li><strong>منع القراءات القديمة وخارج الجلسة:</strong> يرفض النظام أي إطار قديم بعد إعادة الاتصال ما لم تثبت دورة صعود جديدة، ولا تُحفظ أي قراءة وزن في السجل الصحي خارج جلسة فحص نشطة ومعتمدة (مُتحقق ميدانيًا في P28 بمطابقة <code>59.55 kg</code> = <code>59.55 kg</code> على الشاشة).</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 6 -->
+      <section class="card" id="sec-6">
+        <h2><span class="sec-num">06</span> تشغيل السماعتين والليدات الأربعة والجرس (Audio &amp; Indicators)</h2>
+        <div class="grid-2">
+          <div class="mini-card">
+            <h4>مسار السماعتين (LM386 × 2 على GPIO26)</h4>
+            <p>
+              يولّد محرك <strong>SILMA TTS</strong> صوتًا عربيًا بمعدل <code>24 kHz</code>، يعالجه الخادم في <code>PcmAudioProcessor.cs</code> (مرشح تمرير نطاق صوتي <code>280–3400 Hz</code> + ضبط ديناميكي AGC + تحويل إلى <code>16 kHz PCM16</code>) ثم يبثه عبر WSS بإطارات <code>&le; 2048 B</code>. على <code>COM13</code>، يقرأ مؤقت عتادي بسرعة <strong><code>64 kHz</code></strong> (4× Oversampling) العينات مع تشكيل ضوضاء (<code>Noise Shaping 8/16</code>) مقيدًا صارمًا بحد السلامة <strong><code>MAX_DAC = 16</code></strong> وتغذية مشتركة للمضخمين المستقلين، مع إطفاء كامل للـ DAC وخفض <code>GPIO26 = LOW</code> أثناء الصمت لمنع الوشوشة.
+            </p>
+          </div>
+          <div class="mini-card">
+            <h4>تزامن الليدات الأربعة (GPIO18) والجرس (GPIO25)</h4>
+            <p>
+              يجمع الـ ISR على <code>COM13</code> طاقة عينات PCM الحقيقية كل <code>16 ms</code> (256 عينة عند 16 kHz)، ويحسب <code>AudioReactiveLedController</code> مغلّف RMS بعد إزالة الانحياز DC مع بوابة ضوضاء وهجوم/انحدار سلس (Attack/Release) وتصحيح جاما، ليقود قناة <strong>LEDC PWM بتردد فوق صوتي <code>25 kHz</code></strong> (دقة 10-bit) تشغّل الليدات الأربعة معًا بمقاومة مستقلة لكل ليد، وتنطفئ فور انتهاء الكلام أو الإلغاء. أما الجرس النشط على <code>COM5 (GPIO25)</code> فيقتصر على تنبيهات قصيرة مؤكدة دون تنبيهات كاذبة.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 7 -->
+      <section class="card" id="sec-7">
+        <h2><span class="sec-num">07</span> مصفوفة التقنيات والبروتوكولات المستخدمة فعليًا (23 تقنية)</h2>
+        <p>جميع الإصدارات والمكتبات أدناه مستخرجة من ملفات المشروع وبيئة التشغيل الفعلية:</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>التقنية / البروتوكول</th>
+                <th>الإصدار الفعلي</th>
+                <th>ما هي؟ ولماذا اخترناها؟</th>
+                <th>أين استُخدمت وكيف ترتبط بالنظام؟</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>C++ / Arduino / ESP32</strong></td><td>Core <code>2.0.17</code></td><td>برمجة منخفضة المستوى للتحكم الدقيق بالمقاطعات والمؤقتات والذاكرة</td><td><code>firmware/esp32/MediCareAI</code> و<code>YaraaniAudioNode</code>؛ تجمع الحساسات وتشغّل السماعتين والليدات</td></tr>
+              <tr><td><strong>ASP.NET Core &amp; C#</strong></td><td><code>.NET 10.0.404</code></td><td>إطار خادم عالي الأداء يدعم REST وWSS وSignalR وMQTT في عملية واحدة</td><td><code>src/MediCareAI.*</code>؛ يدير الأعمال والمصادقة والتخزين وتوجيه الصوت والذكاء</td></tr>
+              <tr><td><strong>Clean Architecture</strong></td><td>4 طبقات</td><td>فصل قواعد المجال عن البنية التحتية لتسهيل الاختبار والصيانة</td><td><code>Domain → Application → Infrastructure → Api</code> (تُفحص آليًا بـ <code>check_architecture.py</code>)</td></tr>
+              <tr><td><strong>HTML5 / CSS3 / JS ES Modules</strong></td><td>Vanilla (بلا CDN)</td><td>واجهة سريعة وخفيفة تعمل محليًا بالكامل دون Build معقد أو مكتبات ثقيلة</td><td><code>src/MediCareAI.Api/wwwroot</code> + <code>Three.js</code> المحلي + <code>yaraani-character.glb</code></td></tr>
+              <tr><td><strong>SQLite</strong></td><td><code>Microsoft.Data.Sqlite 10.0.14</code></td><td>قاعدة بيانات محلية موثوقة بوضع WAL دون خادم خارجي</td><td>13 جدولًا في <code>demo.db</code> للسجلات والملخصات والتذكيرات والأجهزة والعزل</td></tr>
+              <tr><td><strong>Python Speech Worker</strong></td><td><code>Python 3.12.4</code>, <code>FastAPI 0.115.12</code>, <code>Uvicorn 0.34.0</code></td><td>خدمة صوتية معزولة على Loopback فقط (<code>127.0.0.1:5109</code>) لحماية الخصوصية</td><td><code>speech_worker/worker.py</code>؛ تستقبل PCM وتعيد النص أو الصوت WAV للـ Backend</td></tr>
+              <tr><td><strong>Faster-Whisper</strong></td><td><code>1.2.1</code> (<code>large-v3-turbo-ct2</code>)</td><td>تحويل الكلام العربي واليمني إلى نص محليًا بسرعة عالية على GPU (<code>int8_float16</code>)</td><td>نقطة <code>/stt</code> في <code>worker.py</code>؛ تُغذي محرك الأوامر والمحادثة</td></tr>
+              <tr><td><strong>Silero VAD</strong></td><td><code>v6 ONNX</code> (<code>onnxruntime 1.21.1</code>)</td><td>كشف نشاط الكلام بدقة لفصل الكلام البشري عن الضوضاء والصمت</td><td>تنظيف الصوت قبل STT وتقليل الهلوسة في <code>worker.py</code></td></tr>
+              <tr><td><strong>SILMA TTS</strong></td><td><code>v1 (F5-TTS, NFE=12, fp16)</code></td><td>توليد صوت عربي أنثوي طبيعي محليًا مع تشكيل انتقائي وكاش RAM آمن للثوابت</td><td>نقطة <code>/tts</code> في <code>worker.py</code> (بـ <code>PyTorch 2.6.0+cu124</code>)؛ تغذي المتصفح و<code>COM13</code></td></tr>
+              <tr><td><strong>Groq LLM</strong></td><td><code>openai/gpt-oss-20b</code></td><td>توليد ردود عربية ذكية متدفقة (SSE) بزمن استجابة سريع (<code>~308–731 ms</code>)</td><td><code>GroqAiProvider.cs</code>؛ يعمل بموافقة صريحة مع تجاوز فوري للطوارئ</td></tr>
+              <tr><td><strong>REST API</strong></td><td>Minimal APIs</td><td>واجهة برمجية واضحة للمصادقة والجلسات والتقارير والتذكيرات والمحطة</td><td><code>Program.cs</code>؛ تتواصل معها الواجهة ولوحات ESP32 (النبض/المزامنة)</td></tr>
+              <tr><td><strong>HTTPS / TLS</strong></td><td>TLS + Local CA</td><td>تشفير حركة الشبكة المحلية وحماية الكوكيز وكلمات المرور ومفاتيح الأجهزة</td><td>منفذ <code>5443</code> للويب/WSS و<code>8883</code> لـ MQTT بشهادة محلية في <code>%LOCALAPPDATA%</code></td></tr>
+              <tr><td><strong>MQTT (TLS)</strong></td><td><code>MQTTnet.Server 5.2.0.1603</code></td><td>بروتوكول IoT خفيف وموثوق لإرسال قراءات الحساسات والوزن لحظيًا</td><td>وسيط مدمج على <code>8883</code> يستقبل من <code>COM5</code> (<code>Mqtt5Packet.h</code>)</td></tr>
+              <tr><td><strong>WebSocket / WSS</strong></td><td>RFC 6455 (TLS)</td><td>قناة ثنائية الاتجاه منخفضة الكمون لبث الصوت والمقاطعة الفورية</td><td><code>/ws/voice</code> للمتصفح (Hybrid Mic) و<code>/ws/device-audio</code> لـ <code>COM13</code></td></tr>
+              <tr><td><strong>SignalR</strong></td><td><code>@microsoft/signalr 8.0.29</code></td><td>دفع فوري لتحديثات القراءات وحالة المحطة والتذكيرات للواجهة</td><td><code>/hubs/simulation</code>؛ يبث التحديثات معزولة لكل مالك حساب</td></tr>
+              <tr><td><strong>BLE / GATT</strong></td><td>ESP32 BLE Stack</td><td>اتصال لاسلكي منخفض الطاقة بالميزان الذكي دون أسلاك</td><td><code>BleScaleAdapter.h</code> على <code>COM5</code> (خدمة <code>FFF0</code>، خاصية <code>FFF1</code>)</td></tr>
+              <tr><td><strong>I2C</strong></td><td>Wire (SDA 21, SCL 22)</td><td>ناقل رقمي ثنائي السلك لربط عدة حساسات على نفس المنفذين</td><td>يربط <code>MLX90614</code> (<code>2.1.7</code>) و<code>MAX30100</code> (<code>1.2.1</code>) بـ <code>COM5</code></td></tr>
+              <tr><td><strong>ADC / DAC</strong></td><td>12-bit ADC / 8-bit DAC</td><td>تحويل الإشارة التماثلية للصوت (DAC2 على <code>GPIO26</code>) مع تكميم Noise Shaping</td><td>تشغيل سماعتي <code>LM386</code> من <code>COM13</code> بـ <code>MAX_DAC = 16</code></td></tr>
+              <tr><td><strong>PWM (LEDC)</strong></td><td><code>25 kHz</code>, 10-bit</td><td>تعديل عرض النبضة لتدريج سطوع الليدات الأربعة بتردد فوق صوتي بلا صفير</td><td><code>GPIO18</code> على <code>COM13</code> متزامن مع RMS الصوت الفعلي</td></tr>
+              <tr><td><strong>GPIO</strong></td><td>Digital I/O &amp; ISR</td><td>إشارات تحكم رقمية ومقاطعات فورية للحساسات والمؤشرات والجرس</td><td>HW-511، HC-SR04، مصابيح الحالة، البازر، الليدات</td></tr>
+              <tr><td><strong>NVS</strong></td><td>ESP32 Preferences</td><td>تخزين غير متطاير على الشريحة يحفظ ربط الميزان بعد إعادة التشغيل</td><td>حفظ عنوان وبروتوكول الميزان <code>IF_B2A</code> على <code>COM5</code></td></tr>
+              <tr><td><strong>JSON</strong></td><td><code>System.Text.Json</code> &amp; <code>ArduinoJson 7.4.3</code></td><td>تنسيق موحد خفيف لتبادل القراءات والنبض وأوامر WSS</td><td>جميع رسائل REST وMQTT والتحكم في <code>/ws/device-audio</code></td></tr>
+              <tr><td><strong>Git / GitHub / CI</strong></td><td>GitHub Actions (3 مسارات)</td><td>تتبع الإصدارات والتحقق الآلي المستمر من البناء والأمان والواجهة</td><td><code>Backend CI (push/PR)</code> + <code>P13 prototype UX</code> (Playwright)</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- SECTION 8 -->
+      <section class="card" id="sec-8">
+        <h2><span class="sec-num">08</span> المعمارية الشاملة وتدفق البيانات وقاعدة البيانات</h2>
+        <div class="diagram-box">
+          <svg viewBox="0 0 980 340" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="مخطط المعمارية الشاملة لمشروع يرعاني">
+            <rect x="6" y="6" width="968" height="328" rx="18" fill="#f7fbfb" stroke="#cfe0e3" stroke-width="2"/>
+            <!-- Column 1: Browser / Phone -->
+            <rect x="24" y="34" width="215" height="272" rx="14" fill="#ffffff" stroke="#08767b" stroke-width="2"/>
+            <rect x="24" y="34" width="215" height="38" rx="14" fill="#08767b"/>
+            <text x="131" y="58" text-anchor="middle" fill="#fff" font-size="13.5" font-weight="700">المتصفح / الهاتف (RTL UI)</text>
+            <text x="131" y="96" text-anchor="middle" font-size="12" fill="#0b212e">• شخصية يرعاني 3D (Three.js)</text>
+            <text x="131" y="122" text-anchor="middle" font-size="12" fill="#0b212e">• ميكروفون Hybrid (/ws/voice)</text>
+            <text x="131" y="148" text-anchor="middle" font-size="12" fill="#0b212e">• توجيه الفحص والسجل والتقارير</text>
+            <text x="131" y="174" text-anchor="middle" font-size="12" fill="#0b212e">• تحديثات SignalR اللحظية</text>
+            <text x="131" y="200" text-anchor="middle" font-size="12" fill="#0b212e">• كوكي HttpOnly + CSRF Origin</text>
+            <rect x="42" y="226" width="179" height="60" rx="10" fill="#eaf7f5"/>
+            <text x="131" y="251" text-anchor="middle" font-size="11.5" font-weight="700" fill="#054d52">HTTPS + WSS (5443)</text>
+            <text x="131" y="271" text-anchor="middle" font-size="11" fill="#3e596a">Zero CDN · Offline-First</text>
+
+            <!-- Column 2: ASP.NET Core Backend -->
+            <rect x="285" y="24" width="380" height="292" rx="14" fill="#ffffff" stroke="#0b212e" stroke-width="2"/>
+            <rect x="285" y="24" width="380" height="40" rx="14" fill="#0b212e"/>
+            <text x="475" y="49" text-anchor="middle" fill="#fff" font-size="14" font-weight="700">ASP.NET Core Backend (.NET 10 · Clean Architecture)</text>
+            <rect x="304" y="76" width="342" height="42" rx="8" fill="#eaf7f5"/>
+            <text x="475" y="95" text-anchor="middle" font-size="12" font-weight="700" fill="#054d52">Api: REST · SignalR · /ws/voice · /ws/device-audio</text>
+            <text x="475" y="111" text-anchor="middle" font-size="11" fill="#3e596a">Auth Cookies · Station Registry · Pipelined Audio Streaming</text>
+            <rect x="304" y="126" width="342" height="42" rx="8" fill="#f2fbf8"/>
+            <text x="475" y="145" text-anchor="middle" font-size="12" font-weight="700" fill="#054d52">Application: UseCases · SpeechTextFormatter · PcmAudioProcessor</text>
+            <text x="475" y="161" text-anchor="middle" font-size="11" fill="#3e596a">Emergency Policy · Memory/Summaries · Reminders · Records</text>
+            <rect x="304" y="176" width="342" height="34" rx="8" fill="#e4f3f6"/>
+            <text x="475" y="197" text-anchor="middle" font-size="12" font-weight="700" fill="#095361">Domain: Entities · ValidationRules · OwnershipRule</text>
+            <rect x="304" y="218" width="165" height="84" rx="10" fill="#fef4de" stroke="#f0ce82"/>
+            <text x="386" y="242" text-anchor="middle" font-size="12" font-weight="700" fill="#854406">SQLite WAL DB</text>
+            <text x="386" y="262" text-anchor="middle" font-size="11" fill="#5c2e03">13 جدولًا معزولًا</text>
+            <text x="386" y="280" text-anchor="middle" font-size="11" fill="#5c2e03">بالمستخدم + Dedup</text>
+            <rect x="481" y="218" width="165" height="84" rx="10" fill="#e5f6ee" stroke="#a9dec6"/>
+            <text x="563" y="242" text-anchor="middle" font-size="12" font-weight="700" fill="#0c6844">MQTTnet TLS 8883</text>
+            <text x="563" y="262" text-anchor="middle" font-size="11" fill="#08482f">Groq SSE Client</text>
+            <text x="563" y="280" text-anchor="middle" font-size="11" fill="#08482f">Loopback Speech Client</text>
+
+            <!-- Column 3: Speech + Groq + ESP32s -->
+            <rect x="710" y="24" width="246" height="88" rx="12" fill="#ffffff" stroke="#119397" stroke-width="2"/>
+            <text x="833" y="48" text-anchor="middle" font-size="12.5" font-weight="700" fill="#054d52">Speech Worker (127.0.0.1:5109)</text>
+            <text x="833" y="68" text-anchor="middle" font-size="11.5" fill="#0b212e">Silero VAD + Faster-Whisper</text>
+            <text x="833" y="88" text-anchor="middle" font-size="11.5" fill="#0b212e">SILMA TTS (CUDA · RAM Cache)</text>
+
+            <rect x="710" y="124" width="246" height="60" rx="12" fill="#ffffff" stroke="#244a60" stroke-width="2"/>
+            <text x="833" y="148" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0b212e">Groq Cloud LLM (Opt-In)</text>
+            <text x="833" y="168" text-anchor="middle" font-size="11.5" fill="#3e596a">openai/gpt-oss-20b (SSE · النص فقط)</text>
+
+            <rect x="710" y="196" width="246" height="120" rx="12" fill="#ffffff" stroke="#0c6844" stroke-width="2"/>
+            <text x="833" y="220" text-anchor="middle" font-size="12.5" font-weight="700" fill="#0c6844">Dual ESP32 Hardware (LAN)</text>
+            <text x="833" y="243" text-anchor="middle" font-size="11.5" fill="#0b212e">COM5: MLX · MAX · HC-SR04 · BLE</text>
+            <text x="833" y="264" text-anchor="middle" font-size="11.5" fill="#0b212e">COM13: LM386 ×2 + 4× LEDs</text>
+            <text x="833" y="290" text-anchor="middle" font-size="11" fill="#066166" font-weight="700">MQTT TLS 8883 + WSS 5443</text>
+
+            <!-- Arrows -->
+            <line x1="239" y1="168" x2="285" y2="168" stroke="#08767b" stroke-width="2.5"/>
+            <line x1="665" y1="68" x2="710" y2="68" stroke="#119397" stroke-width="2.5"/>
+            <line x1="665" y1="154" x2="710" y2="154" stroke="#244a60" stroke-width="2.5"/>
+            <line x1="665" y1="256" x2="710" y2="256" stroke="#0c6844" stroke-width="2.5"/>
+          </svg>
+          <div class="diagram-caption">الشكل (2): المعمارية الكاملة وتدفق البيانات بين المتصفح، الخادم (.NET 10)، محرك الصوت المحلي، Groq، ولوحتي ESP32</div>
+        </div>
+
+        <h3>جداول قاعدة بيانات SQLite الـ 13 الفعلية</h3>
+        <p>تُدار قاعدة البيانات عبر <code>SqliteSimulationStore</code> بترحيلات إضافية آمنة (Additive Migrations) تحفظ السجلات القديمة دون نسبها تلقائيًا لأي حساب:</p>
+        <div class="grid-3">
+          <div class="mini-card">
+            <h4>الأجهزة والمحطة والقياسات</h4>
+            <ul>
+              <li><code>devices</code>: الأجهزة المسجلة ومفاتيحها وحالتها.</li>
+              <li><code>physical_stations</code>: ربط المحطة بحساب و<code>audioOwner</code>.</li>
+              <li><code>readings</code> &amp; <code>measurement_dedup</code>: القراءات ومنع التكرار.</li>
+              <li><code>exam_sessions</code> &amp; <code>exam_readings</code>: جلسات الفحص المملوكة.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h4>المحادثة والذاكرة والخصوصية</h4>
+            <ul>
+              <li><code>assistant_messages</code>: سجل المحادثة المرتبطة بالجلسات.</li>
+              <li><code>user_preferences</code>: تفضيلات الموافقة واللغة وحفظ الملخصات.</li>
+              <li><code>voice_conversation_summaries</code>: ملخصات منظمة معزولة بالمستخدم.</li>
+              <li><code>deleted_conversation_summaries</code>: tombstones لمنع الإحياء بعد الحذف.</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h4>الملف الصحي والتذكيرات</h4>
+            <ul>
+              <li><code>user_health_profiles</code>: ملف اختياري (الطول لحساب BMI، العمر، إلخ).</li>
+              <li><code>personal_reminders</code>: تذكيرات (مرة/يومي/أسبوعي/مخصص) بـ UTC.</li>
+              <li><code>health_followup_checkins</code>: متابعة تحسّن أو تغيّر الأعراض السابقة.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 9 -->
+      <section class="card" id="sec-9">
+        <h2><span class="sec-num">09</span> الذكاء الاصطناعي والذاكرة وجودة النطق العربي</h2>
+        <ul>
+          <li><strong>فهم العربية واليمنية وأولوية الطوارئ:</strong> يفصل <code>voiceCommands.js</code> و<code>AssistantPolicy</code> بين أوامر الفحص («أشتي أفحص»، «قيس وزني») وطلبات العلاج/التفسير والنفي اليمني («ما أشتيش»)، مع فحص أعراض الطوارئ حتميًا قبل أي أمر فحص أو استدعاء لـ Groq (<code>25 ms</code> فقط).</li>
+          <li><strong>تطبيع النطق والتشكيل الانتقائي (P18 + P27-B10):</strong> يحوّل <code>SpeechTextFormatter.cs</code> و<code>speechFormat.js</code> و<code>worker.py</code> الأرقام العشرية (`36.05°C` ← `36 فاصلة صفر 5 درجة مئوية`) والوحدات (`SpO2`، `bpm`، `kg`، `HH:MM`، `m`)، ثم يطبّق <code>worker.py</code> تشكيلًا انتقائيًا حتميًا (`&lt; 0.1 ms`) وحساب مدة بدون حركات وسقف <code>0.96</code> (<code>0</code> عينات تشبع).</li>
+          <li><strong>التدفق التدرجي المتوازي (Pipelined Progressive Streaming):</strong> يقسم <code>DeviceAudioWebSocketEndpoint.cs</code> الرد الطويل عند حدود الجمل الآمنة ويبدأ تشغيل المقطع الأول على <code>COM13</code> بينما يولّد المقطع التالي بالتوازي، مما خفض زمن أول صوت (TTFA) للفحص الشامل من <code>5940 ms</code> إلى <strong><code>2695 ms</code> (-54.6%)</strong>.</li>
+          <li><strong>الذاكرة السياقية (P27-B09 + P28):</strong> يسترجع <code>ConversationMemoryUseCases.cs</code> الملخصات ذات الصلة فقط (بوابة تقييم صارمة تمنع حقن ملخصات غير مرتبطة) ويستدعي أحدث فحص مؤكد في السجل الصحي للمستخدم نفسه عند سؤاله «كم كان وزني في آخر فحص مسجل؟».</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 10 -->
+      <section class="card" id="sec-10">
+        <h2><span class="sec-num">10</span> الحماية والمصادقة وأمن الشبكة والخصوصية</h2>
+        <div class="grid-2">
+          <div class="mini-card">
+            <h4>أمن الاتصالات والمصادقة</h4>
+            <ul>
+              <li>كوكي جلسة محمية بـ <code>HttpOnly; SameSite=Strict</code> مع تحقق أصل الطلب (Same-Origin CSRF).</li>
+              <li>تشفير LAN كامل بـ <strong>HTTPS/WSS (5443)</strong> و<strong>MQTT TLS (8883)</strong> وتقييد الوصول بنطاق CIDR خاص (RFC1918).</li>
+              <li>مصادقة مستقلة لكل جهاز عبر <code>X-Device-Key</code> قابل للإلغاء الفوري (<code>/revoke</code>) يقطع الاتصال النشط مباشرة.</li>
+              <li>سياسة <code>Content-Security-Policy</code> صارمة (بلا سكربتات مضمّنة أو CDN خارجي).</li>
+            </ul>
+          </div>
+          <div class="mini-card">
+            <h4>حماية الخصوصية والعزل الكامل</h4>
+            <ul>
+              <li><strong>الصوت الخام لا يغادر الحاسوب أبدًا:</strong> يعمل <code>Faster-Whisper</code> و<code>SILMA</code> على <code>127.0.0.1</code> فقط ولا يُحفظ أي ملف صوتي على القرص.</li>
+              <li><strong>كاش TTS آمن للخصوصية:</strong> يُخبّأ فقط العبارات الثابتة في قائمة <code>ALLOWED_STATIC_TTS_PHRASES</code> دون أرقام، ولا تُخبّأ أبدًا قراءات المستخدمين.</li>
+              <li><strong>عزل صارم بين الحسابات:</strong> السجل الصحي، الملخصات، التذكيرات، وربط المحطة معزولة بملكية الخادم (<code>409/403/404</code> لمحاولات الوصول المتقاطع).</li>
+              <li><strong>موافقة ذكاء اصطناعي صريحة:</strong> عند إيقافها يرجع الخادم <code>428</code> للدردشة العادية مع بقاء الطوارئ المحلية <code>200</code>.</li>
+            </ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- SECTION 11 -->
+      <section class="card" id="sec-11">
+        <h2><span class="sec-num">11</span> هيكل المشروع وأهم الملفات والدوال والخوارزميات</h2>
+        <pre><code>MediCareAI/
+├── Launch-Yaraani.bat                         # المشغّل الموحّد بنقرة مزدوجة (--check-only / --skip-flash)
+├── Yaraani-Project-Guide.html                 # هذا الدليل التعليمي الشامل (يعمل بدون إنترنت)
+├── MediCareAI.slnx                            # ملف الحل (.NET 10)
+├── src/
+│   ├── MediCareAI.Domain/                     # الكيانات + ValidationRules + OwnershipRule + StationRule
+│   ├── MediCareAI.Application/                # UseCases + SpeechTextFormatter + PcmAudioProcessor + AssistantPolicy
+│   ├── MediCareAI.Infrastructure/             # SqliteSimulationStore (13 جدولاً) + GroqAiProvider + MqttBroker + SpeechWorkerClient
+│   └── MediCareAI.Api/                        # Program.cs + DeviceAudioWebSocketEndpoint + VoiceWebSocketEndpoint + wwwroot/
+├── speech_worker/worker.py                    # محرك الصوت المحلي (Silero VAD + Faster-Whisper + SILMA TTS)
+├── firmware/esp32/
+│   ├── MediCareAI/                            # ESP32 #1 (COM5): الحساسات + BleScaleAdapter + LanTransport + Mqtt5Packet
+│   └── YaraaniAudioNode/                      # ESP32 #2 (COM13): AudioDsp (64kHz NS + LED RMS) + AudioTransport (WSS)
+├── scripts/                                   # yaraani_dual_esp32_orchestrator.ps1 + 20+ سكربت فحص ودخان ونسخ احتياطي
+├── tests/                                     # MediCareAI.Tests (13 جناح .NET) + wwwroot.test.mjs (72) + p27_b09_eval.mjs (71)
+└── docs/                                      # تقارير المراحل P12–P30 + أدلة العتاد والتشغيل والمناقشة ولقطات الشاشة</code></pre>
+        <h3>أهم الدوال والخوارزميات الجوهرية في الكود</h3>
+        <ul>
+          <li><code>serviceDistance()</code> &amp; <code>onDistanceEchoChange()</code> في <code>MediCareAI.ino</code>: قياس مسافة HC-SR04 بمقاطعة غير حاصرة مع فك تعليق ECHO لحماية توقيت <code>MAX30100</code>.</li>
+          <li><code>BleScaleProtocol::parseIfFrame()</code> في <code>BleScaleProtocol.h</code>: فك إطارات <code>IF_B2A</code> مع التحقق من Checksum واستقرار <code>0xAA</code> ودورة صعود جديدة.</li>
+          <li><code>AudioDsp::NoiseShapedDacMapper</code> &amp; <code>AudioReactiveLedController</code> في <code>AudioDsp.h</code>: تحويل PCM16 إلى DAC بـ <code>4x OSR + NS 8/16</code> محكوم بـ <code>MAX_DAC=16</code> مع تتبع مغلّف RMS لليدات <code>GPIO18</code>.</li>
+          <li><code>SpeechTextFormatter.SplitProgressiveSegments()</code> و<code>DeviceAudioWebSocketEndpoint.SpeakReplyAsync()</code>: تقسيم لغوي آمن للأرقام والوحدات وبث متوازٍ بإطارات <code>&le; 2048 B</code> وإلغاء فوري.</li>
+          <li><code>ConversationMemoryUseCases.SelectHistoricalContext()</code>: استرجاع انتقائي للملخصات وأحدث فحص مؤكد مع عزل تام بين المستخدمين.</li>
+          <li><code>resolveRobotAnimationState()</code> &amp; <code>toCanonicalVisualState()</code> في <code>robotStateMachine.js</code>: 10 حالات بصرية موحدة لشخصية يرعاني مع إيقاف فوري لحركة الفم ومنع الاستماع الوهمي.</li>
+        </ul>
+      </section>
+
+      <!-- SECTION 12 -->
+      <section class="card" id="sec-12">
+        <h2><span class="sec-num">12</span> دورة الفحص الصحي الشامل (4/4) ودورة المحادثة الصوتية الكاملة</h2>
+        <div class="diagram-box">
+          <svg viewBox="0 0 980 230" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="دورة الفحص الشامل ودورة المحادثة الهجينة">
+            <rect x="6" y="6" width="968" height="218" rx="16" fill="#f7fbfb" stroke="#cfe0e3" stroke-width="2"/>
+            <!-- Row 1: Full Exam -->
+            <text x="952" y="34" text-anchor="end" font-size="13" font-weight="800" fill="#054d52">أولاً: دورة الفحص الصحي الشامل (Unified 4/4 Exam — تعليق الميكروفون تلقائياً أثناء القياس)</text>
+            <g font-size="11.5" font-weight="700">
+              <rect x="815" y="46" width="140" height="48" rx="10" fill="#08767b"/><text x="885" y="67" text-anchor="middle" fill="#fff">1. بدء الجلسة</text><text x="885" y="84" text-anchor="middle" fill="#d1ece8" font-size="10.5">scope=full + تعليق Mic</text>
+              <rect x="655" y="46" width="140" height="48" rx="10" fill="#eaf7f5" stroke="#08767b"/><text x="725" y="67" text-anchor="middle" fill="#054d52">2. حرارة السطح</text><text x="725" y="84" text-anchor="middle" fill="#3e596a" font-size="10.5">HW-511 + MLX90614</text>
+              <rect x="495" y="46" width="140" height="48" rx="10" fill="#eaf7f5" stroke="#08767b"/><text x="565" y="67" text-anchor="middle" fill="#054d52">3. النبض والأكسجين</text><text x="565" y="84" text-anchor="middle" fill="#3e596a" font-size="10.5">MAX30100 (إصبع ثابت)</text>
+              <rect x="335" y="46" width="140" height="48" rx="10" fill="#eaf7f5" stroke="#08767b"/><text x="405" y="67" text-anchor="middle" fill="#054d52">4. الوزن (kg)</text><text x="405" y="84" text-anchor="middle" fill="#3e596a" font-size="10.5">IF_B2A BLE مستقر</text>
+              <rect x="175" y="46" width="140" height="48" rx="10" fill="#e5f6ee" stroke="#0c6844"/><text x="245" y="67" text-anchor="middle" fill="#0c6844">5. نطق النتائج</text><text x="245" y="84" text-anchor="middle" fill="#08482f" font-size="10.5">COM13 + 4 LEDs</text>
+              <rect x="24" y="46" width="132" height="48" rx="10" fill="#0b212e"/><text x="90" y="67" text-anchor="middle" fill="#fff">6. حفظ التقرير</text><text x="90" y="84" text-anchor="middle" fill="#a9dec6" font-size="10.5">SQLite + استئناف Mic</text>
+            </g>
+
+            <!-- Row 2: Hybrid Voice Turn -->
+            <text x="952" y="132" text-anchor="end" font-size="13" font-weight="800" fill="#0b212e">ثانياً: دورة المحادثة الصوتية الهجينة (Hybrid Audio — زمن فعلي مقاس 4.58 ثانية حتى أول صوت)</text>
+            <g font-size="11.5" font-weight="700">
+              <rect x="785" y="146" width="170" height="54" rx="10" fill="#e4f3f6" stroke="#095361"/><text x="870" y="169" text-anchor="middle" fill="#095361">ميكروفون الهاتف/الحاسوب</text><text x="870" y="187" text-anchor="middle" fill="#3e596a" font-size="10.5">WSS /ws/voice + Pre-roll</text>
+              <rect x="595" y="146" width="170" height="54" rx="10" fill="#eaf7f5" stroke="#08767b"/><text x="680" y="169" text-anchor="middle" fill="#054d52">Silero VAD + Whisper</text><text x="680" y="187" text-anchor="middle" fill="#3e596a" font-size="10.5">STT محلي (~1.38 s)</text>
+              <rect x="405" y="146" width="170" height="54" rx="10" fill="#fef4de" stroke="#d9820b"/><text x="490" y="169" text-anchor="middle" fill="#854406">أوامر + طوارئ + Groq</text><text x="490" y="187" text-anchor="middle" fill="#5c2e03" font-size="10.5">طوارئ 25 ms · Groq ~0.63 s</text>
+              <rect x="215" y="146" width="170" height="54" rx="10" fill="#eaf7f5" stroke="#119397"/><text x="300" y="169" text-anchor="middle" fill="#054d52">SILMA TTS (متدرج)</text><text x="300" y="187" text-anchor="middle" fill="#3e596a" font-size="10.5">NFE=12 · TTFA ~2.56 s</text>
+              <rect x="24" y="146" width="170" height="54" rx="10" fill="#0c6844"/><text x="109" y="169" text-anchor="middle" fill="#fff">سماعتا COM13 + 4 LEDs</text><text x="109" y="187" text-anchor="middle" fill="#dcf6ef" font-size="10.5">WSS ≤2048B · underruns=0</text>
+            </g>
+          </svg>
+          <div class="diagram-caption">الشكل (3): تسلسل الفحص الصحي الشامل 4/4 ومسار المحادثة الصوتية الهجينة بالكامل</div>
+        </div>
+      </section>
+
+      <!-- SECTION 13 -->
+      <section class="card" id="sec-13">
+        <h2><span class="sec-num">13</span> لقطات الواجهة الفعلية (P29) وطريقة التشغيل السريع</h2>
+        <p>لقطات شاشة حقيقية ومُعقّمة (من قاعدة اختبار مؤقتة خالية من الأسرار والبيانات الشخصية) للنسخة النهائية المعتمدة:</p>
+        <div class="gallery">
+          <figure class="shot">
+            <img src="docs/screenshots/p30/02_home_1280.png" alt="الصفحة الرئيسية ليرعاني على سطح المكتب" />
+            <figcaption>الصفحة الرئيسية — خدمات الفحص، حالة الاتصال والميزان، التذكيرات والملخصات (1280×800)</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="docs/screenshots/p30/03_voice_robot_1280.png" alt="شاشة الروبوت ثلاثي الأبعاد والمحادثة الصوتية" />
+            <figcaption>شاشة الروبوت ثلاثي الأبعاد — 10 حالات بصرية صادقة وتزامن صوتي بلا تداخل (1280×800)</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="docs/screenshots/p30/05_exam_1280.png" alt="شاشة الفحص الصحي المباشر" />
+            <figcaption>الفحص الصحي المباشر — قياس تجريبي واضح، تمييز حرارة السطح، وصدق في الحقول الناقصة</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="docs/screenshots/p30/07_settings_devices_1280.png" alt="الإعدادات والملف الصحي والمحطة" />
+            <figcaption>الإعدادات والملف الصحي والخصوصية — شريط انتقال سريع وعزل التشخيص التقني في قسم مطوي</figcaption>
+          </figure>
+        </div>
+
+        <h3>طريقة التشغيل الموحّدة بنقرة مزدوجة (دون إعادة تفليش)</h3>
+        <pre><code>:: 1) فحص الجاهزية المسبق (لا يشغّل الخدمات ولا يفلش اللوحتين):
+Launch-Yaraani.bat --check-only
+
+:: 2) تشغيل النظام الكامل (Faster-Whisper + SILMA + Backend + MQTT TLS + الواجهة) دون تفليش:
+Launch-Yaraani.bat --skip-flash</code></pre>
+        <p>للتفاصيل الكاملة حول التثبيت والإعدادات واستكشاف الأعطال، راجع <code>docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md</code>.</p>
+      </section>
+
+      <!-- SECTION 14 -->
+      <section class="card" id="sec-14">
+        <h2><span class="sec-num">14</span> نتائج الاختبارات الفعلية والقيود الصريحة (Verified Results &amp; Limitations)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>مجال التحقق</th>
+                <th>نوع الاختبار</th>
+                <th>النتيجة الفعلية الموثّقة</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td>بناء الإصدار وClean Architecture</td><td>آلي + CI</td><td><code>dotnet build -c Release</code> (0 تحذيرات / 0 أخطاء) + <code>check_architecture.py PASS</code></td></tr>
+              <tr><td>الاختبارات البرمجية والواجهة والذكاء</td><td>آلي + CI (3/3 Green)</td><td><code>MediCareAI.Tests 13/13</code> · <code>wwwroot.test.mjs 72/72</code> · <code>p27_b09_eval 71/71 (100%)</code> · <code>9/9</code> حزم دخان</td></tr>
+              <tr><td>الإقلاع الموحّد (<code>Launch-Yaraani.bat</code>)</td><td>ميداني فعلي</td><td>إقلاع بارد كامل خلال <code>41 ثانية</code> (<code>exit=0</code>) + إعادة استخدام دون تكرار عمليات</td></tr>
+              <tr><td>الفحص الشامل الحقيقي 4/4 (<code>COM5 + IF_B2A</code>)</td><td>ميداني فعلي</td><td>جلسة <code>7c946c7a</code>: <code>32.6 °C</code> · <code>66 bpm</code> · <code>94%</code> · <code>59.55 kg</code> (مطابقة <code>0.00 kg</code> مع شاشة الميزان) + اتصال تلقائي <code>3.0 s</code></td></tr>
+              <tr><td>السماعتان والليدات الأربعة (<code>P29-HW-01</code>)</td><td>ميداني فعلي (<code>COM13</code>)</td><td><code>45.91 ثانية</code> كلام مستمر بـ <strong><code>underruns = 0</code></strong>، <code>63,743 Hz</code>، <code>MAX_DAC = 16</code>، <code>0</code> إعادة تشغيل، وتزامن كامل للأربعة ليدات</td></tr>
+              <tr><td>اختبار الاستقرار المستمر (Soak Test)</td><td>ميداني فعلي</td><td><strong><code>31.07 دقيقة</code> متواصلة</strong>: <code>0</code> إعادة تشغيل، <code>0</code> انقطاع <code>COM5/COM13</code>، <code>maxPulseGap = 23–24 ms</code>، فارق ذاكرة <code>COM13 = -28 B</code></td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="callout warn">
+          <strong>القيود المتبقية الموثّقة بصراحة (Honest Remaining Limitations):</strong>
+          <ul>
+            <li><strong>ميكروفون <code>MAX4466</code> مستثنى حاليًا:</strong> ثبت عطل كهربائي داخلي في الوحدة الحالية (تشبع ADC)، ولذلك يعمل النظام بوضع <strong>Hybrid Audio</strong> (ميكروفون الهاتف/الحاسوب + سماعتا الروبوت).</li>
+            <li><strong>Hybrid Audio ليس Full Duplex مثبتًا:</strong> يعمل بنظام نصف مزدوج (Half-Duplex) مع تعليق تلقائي للميكروفون أثناء القياس والكلام ودعم المقاطعة والإلغاء الصريح (<code>audio_stop</code>).</li>
+            <li><strong>الفاصل الصوتي في P29-HW-01:</strong> الجمل الافتتاحية القصيرة جدًا (&lt; 2 ثانية) قد تُحدث وقفة ~0.38 ثانية ريثما ينتهي كرت الشاشة من توليد المقطع الثاني (~2.3 ثانية)، وهو قيد زمني برمجي لـ GPU وليس خللًا في السماعتين.</li>
+            <li><strong>القياسات غير معايرة سريريًا:</strong> الحساسات والنتائج تعليمية تجريبية فقط ولا تصلح للتشخيص الطبي.</li>
+            <li><strong>جهاز قياس الضغط USB-C غير مدمج:</strong> مؤجّل خارج نطاق هذا الإصدار.</li>
+          </ul>
+        </div>
+      </section>
+
+      <footer>
+        يرعاني — نرعاك بين أهلك (MediCareAI) · الدليل الهندسي والتعليمي النهائي (P30) · يعمل محليًا بالكامل بدون إنترنت
+      </footer>
+    </main>
+  </div>
+</body>
+</html>

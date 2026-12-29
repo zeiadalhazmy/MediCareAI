@@ -48,7 +48,8 @@
 | **الميزان الذكي BLE (`IF_B2A`)** | `BLE GATT (FFF0/FFF1)` | وزن بالكيلوجرام فقط (`kg-only`) مرتبط بـ NVS مع منع القراءات القديمة |
 
 ### لوح الصوت `ESP32 #2` (`firmware/esp32/YaraaniAudioNode` — `COM13`) والوضع الهجين (`Hybrid Audio`)
-- **وضع التشغيل المعتمد حاليًا (`Hybrid`):** ميكروفون الهاتف أو الحاسوب عبر `/ws/voice` (مع `Faster-Whisper`) ← ذكاء **Groq** وملخصات المحادثة المعزولة ← **SILMA TTS** ← بث `16 kHz → 64 kHz (4x)` + `Noise Shaping 8/16` عبر `/ws/device-audio` إلى مضخم **`LM386`** على `GPIO 26` بحد أمان صارم **`MAX_DAC = 16`** وإطفاء `DAC + GPIO26 = LOW` أثناء الصمت.
+- **وضع التشغيل المعتمد حاليًا (`Hybrid`):** ميكروفون الهاتف أو الحاسوب عبر `/ws/voice` (مع `Faster-Whisper`) ← ذكاء **Groq** وملخصات المحادثة المعزولة ← **SILMA TTS** ببث تدرجي متوازٍ (`NFE=12`, `0` تشبع) ← بث `16 kHz → 64 kHz (4x)` + `Noise Shaping 8/16` عبر `/ws/device-audio` إلى **مضخمين مستقلين `LM386` وسماعتين** على `GPIO 26` بحد أمان صارم **`MAX_DAC = 16`** وإطفاء `DAC + GPIO26 = LOW` أثناء الصمت.
+- **الليدات الأربعة المتفاعلة مع الصوت (`GPIO 18`):** قناة PWM فوق صوتية واحدة (`25 kHz`, 10-bit) تقود 4 ليدات بالتوازي بمقاومة مستقلة لكل ليد وأرضي مشترك، متزامنة مع مغلف RMS للصوت المنطوق وتنطفئ فور الصمت أو الإلغاء (معتمدة ميدانيًا في `P29-HW-01`: `45.91 s` متواصلة بـ `underruns=0`).
 - **ميكروفون `MAX4466` (`GPIO 34`):** مستثنى مؤقتًا بعد إثبات عطل كهربائي داخلي في الوحدة الحالية؛ ويُعطَّل تلقائيًا في الوضع الهجين مع إبقاء وضع `physical_device` جاهزًا عند تركيب ميكروفون سليم لاحقًا، والعودة التلقائية لصوت المتصفح عند انقطاع `ESP32 #2`.
 
 ---
@@ -118,10 +119,11 @@ python scripts/check_architecture.py
 dotnet build MediCareAI.slnx -c Release
 dotnet publish src/MediCareAI.Api/MediCareAI.Api.csproj -c Release -o ./publish
 
-# 2. اختبارات الواجهة والأمان والتكافؤ العابر للغات والوضع الهجين والمهل (66 اختبارًا)
+# 2. اختبارات الواجهة والأمان والتكافؤ العابر للغات والوضع الهجين وتجربة P29 (72 اختبارًا) + تقييم النوايا (71/71)
 node --test tests/wwwroot/wwwroot.test.mjs
+node tests/wwwroot/p27_b09_eval.mjs --strict
 
-# 3. اختبارات .NET الحتمية + التكامل والذكاء الاصطناعي والنطق واللوحين والتحقق النهائي
+# 3. اختبارات .NET الحتمية (13 جناحًا) + التكامل والذكاء الاصطناعي والنطق واللوحين والتحقق النهائي
 dotnet run --project tests/MediCareAI.Tests --no-launch-profile
 $dll = "src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll"
 python scripts/p27_dual_esp32_smoke.py --api-dll $dll
@@ -142,10 +144,12 @@ python scripts/conversation_memory_smoke.py $dll
 
 ---
 
-## 5. الوثائق والتقارير المرجعية
+## 5. الوثائق والتقارير المرجعية (P30 Final Delivery)
 
-- **دليل المعمارية والتشغيل وقائمة القبول الميداني وسيناريو العرض الجامعي:** [`docs/P21-YARAANI-ARCHITECTURE-AND-OPERATIONS-GUIDE.md`](docs/P21-YARAANI-ARCHITECTURE-AND-OPERATIONS-GUIDE.md)
-- **التقرير النهائي الموحد للإصدار (P21):** [`docs/P21-YARAANI-FINAL-RELEASE-REPORT.md`](docs/P21-YARAANI-FINAL-RELEASE-REPORT.md)
-- **تقرير التحقق الهندسي الشامل (P20):** [`docs/P20-YARAANI-FINAL-VALIDATION-REPORT.md`](docs/P20-YARAANI-FINAL-VALIDATION-REPORT.md)
-- **تقرير جودة النطق العربي وقياس الأداء (P18 / P18-R01):** [`docs/P18-YARAANI-SPEECH-AND-CONVERSATION-QUALITY-REPORT.md`](docs/P18-YARAANI-SPEECH-AND-CONVERSATION-QUALITY-REPORT.md)
+- **الدليل الهندسي والتعليمي الشامل (HTML عربي RTL يعمل محليًا بدون إنترنت):** [`Yaraani-Project-Guide.html`](Yaraani-Project-Guide.html)
+- **التوثيق النهائي للعتاد والتوصيلات والخرائط والسلامة الكهربائية:** [`docs/P30-HARDWARE-DOCUMENTATION.md`](docs/P30-HARDWARE-DOCUMENTATION.md)
+- **دليل التثبيت والتشغيل والمستخدم والمسؤول باللقطات الحقيقية:** [`docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md`](docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md)
+- **سيناريو العرض الجامعي وبنك أسئلة المناقشة:** [`docs/P30-UNIVERSITY-PRESENTATION-AND-QA.md`](docs/P30-UNIVERSITY-PRESENTATION-AND-QA.md)
+- **التقرير النهائي لتسليم المنتج (P30):** [`docs/P30-FINAL-DELIVERY-REPORT.md`](docs/P30-FINAL-DELIVERY-REPORT.md)
+- **تقارير القبول الميداني الأخيرة:** [`P28` (اختبار 31 دقيقة + فحص 4/4)](docs/P28-END-TO-END-PRODUCT-VALIDATION-REPORT.md)، [`P29` (تجربة المنتج)](docs/P29-FINAL-PRODUCT-UX-REPORT.md)، [`P29-HW-01` (السماعتين والليدات الأربعة)](docs/P29-HW-01-DUAL-SPEAKER-QUAD-LED-ACCEPTANCE.md)، [`P27-B10` (النطق التدريجي)](docs/P27-B10-NATURAL-ARABIC-VOICE-REPORT.md).
 - **ترخيص المكونات المحلية:** [`src/MediCareAI.Api/wwwroot/vendor/SIGNALR-NOTICE.md`](src/MediCareAI.Api/wwwroot/vendor/SIGNALR-NOTICE.md)، [`src/MediCareAI.Api/wwwroot/vendor/THREE-LICENSE.txt`](src/MediCareAI.Api/wwwroot/vendor/THREE-LICENSE.txt)، [`src/MediCareAI.Api/wwwroot/models/YARAANI-MODEL-PROVENANCE.md`](src/MediCareAI.Api/wwwroot/models/YARAANI-MODEL-PROVENANCE.md).
