@@ -100,6 +100,7 @@ export function mountApp(root, deps = {}) {
   let ephemeralVoiceHistory = [];
   let voiceRequest = null;
   let stationSpeakRequest = null;
+  let activeHybridConversationId = null;
   const voiceResumeDelayMs = deps.voiceResumeDelayMs ?? 400;
   const examGuidance = (productExperience ? createGuidedExamController : createExamGuidanceController)({ cooldownMs: deps.guidanceCooldownMs ?? 15000 });
   const voiceConfirm = createConfirmationGuard({ timeoutMs: deps.confirmTimeoutMs ?? 12000 });
@@ -578,6 +579,36 @@ export function mountApp(root, deps = {}) {
     );
   }
 
+  function ensureHybridConversationId() {
+    if (activeHybridConversationId) return activeHybridConversationId;
+    if (typeof globalThis.crypto?.randomUUID === 'function') {
+      activeHybridConversationId = globalThis.crypto.randomUUID();
+    } else {
+      const hex = (n) => Math.floor(Math.random() * n).toString(16);
+      activeHybridConversationId = `${Date.now().toString(16).padStart(8, '0').slice(-8)}-${hex(0x10000).padStart(4, '0')}-4${hex(0x1000).padStart(3, '0')}-${(8 + Math.floor(Math.random() * 4)).toString(16)}${hex(0x1000).padStart(3, '0')}-${hex(0x1000000000000).padStart(12, '0')}`;
+    }
+    return activeHybridConversationId;
+  }
+
+  function finalizeActiveHybridConversation(opEpoch = authEpoch, refreshAfter = false) {
+    const convId = activeHybridConversationId;
+    activeHybridConversationId = null;
+    if (!convId || !state.auth || typeof api.finalizeConversationSummary !== 'function') {
+      if (refreshAfter && state.auth && !destroyed && opEpoch === authEpoch) {
+        void loadConversationSummaries(state.conversationSummaryQuery, opEpoch);
+      }
+      return;
+    }
+    void api
+      .finalizeConversationSummary(convId)
+      .catch(() => undefined)
+      .finally(() => {
+        if (refreshAfter && !destroyed && opEpoch === authEpoch && state.auth) {
+          void loadConversationSummaries(state.conversationSummaryQuery, opEpoch);
+        }
+      });
+  }
+
   function setHybridTurnPaused(paused) {
     const reason = MIC_SUSPEND_REASONS.HYBRID_TURN;
     if (paused) {
@@ -597,6 +628,8 @@ export function mountApp(root, deps = {}) {
     const request = stationSpeakRequest;
     stationSpeakRequest = null;
     request?.abort();
+    voiceSocket.setRobotSpeaking?.(false);
+    voiceSocket.setRobotBusy?.(false);
     setHybridTurnPaused(false);
     reminderDelivery.abort({ force: true, reason: 'tts_stopped' });
     bargeIn.stop();
@@ -717,6 +750,8 @@ export function mountApp(root, deps = {}) {
       // Discard pending browser speech/turns on explicit route change, not on playback events.
       stopVoiceAssistantActivity();
       stopTtsOps();
+    } else if (!hybridNow && wasHybridAudioOwner) {
+      finalizeActiveHybridConversation(opEpoch);
     }
     wasHybridAudioOwner = hybridNow;
     if (physicalNow && wasPhysicalAudioOwner) return;
@@ -1234,6 +1269,9 @@ export function mountApp(root, deps = {}) {
       }
       if (voiceSocket.isConnected()) {
         voiceSocket.updateConfig({ sessionId: updated.id, linkExamId: updated.id });
+      }
+      if (activeHybridConversationId && typeof api.linkExamToConversationSummary === 'function') {
+        void api.linkExamToConversationSummary(activeHybridConversationId, updated.id).catch(() => undefined);
       }
 
       // Reset guided controller cleanly so a repeated exam starts with zero stale readings.
@@ -1837,8 +1875,12 @@ export function mountApp(root, deps = {}) {
       cloudSpeech.stop();
       voice.stopSpeaking();
       const hybrid = physicalStation.activeAudioOwner === 'hybrid';
-      if (hybrid) setHybridTurnPaused(true);
-      else voiceSocket.disconnect();
+      if (hybrid) {
+        setHybridTurnPaused(true);
+        voiceSocket.setRobotSpeaking?.(true);
+      } else {
+        voiceSocket.disconnect();
+      }
       const controller = new AbortController();
       stationSpeakRequest = controller;
       activeTtsOp = { opId: ++ttsSeq, authEpoch: opEpoch, owner: 'voice-assistant', speakToken };
@@ -1857,6 +1899,8 @@ export function mountApp(root, deps = {}) {
         .then((res) => {
           if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq || stationSpeakRequest !== controller) return;
           stationSpeakRequest = null;
+          voiceSocket.setRobotSpeaking?.(false);
+          voiceSocket.setRobotBusy?.(false);
           setHybridTurnPaused(false);
           if (res?.delivered) {
             reminderDelivery.confirmPlaybackStarted({ speakToken, authEpoch: opEpoch });
@@ -1888,6 +1932,8 @@ export function mountApp(root, deps = {}) {
         .catch(() => {
           if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq || stationSpeakRequest !== controller) return;
           stationSpeakRequest = null;
+          voiceSocket.setRobotSpeaking?.(false);
+          voiceSocket.setRobotBusy?.(false);
           setHybridTurnPaused(false);
           state.voiceAssistantError = 'تعذر تشغيل الصوت على الروبوت. الرد ظاهر نصيًا.';
           reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: 'station_speak_error' });
@@ -2444,6 +2490,10 @@ export function mountApp(root, deps = {}) {
     const targetDeviceId = sess?.deviceId ?? null;
     state.voiceAssistantError = null;
     state.voiceAssistantStatus = 'processing';
+    if (productExperience) {
+      state.voiceCaption = 'أفكر في الإجابة...';
+      coordinator.setState('thinking');
+    }
     render();
 
     try {
@@ -2457,6 +2507,7 @@ export function mountApp(root, deps = {}) {
         payload.externalAiConsent = Boolean(state.externalAiConsent);
       }
       let response;
+      const usedContinueSummaryId = state.continueSummaryId ?? null;
       if (productExperience) {
         const controller = new AbortController();
         voiceRequest = controller;
@@ -2471,11 +2522,14 @@ export function mountApp(root, deps = {}) {
         }
         try {
           const ctxSession = voiceContextSession({ allowHistoricalLookup: asksMeasurements });
+          const hybridConversationId = ensureHybridConversationId();
           response = await api.sendVoiceConversation({
             sessionId: ctxSession?.id ?? null,
             message: trimmed,
             externalAiConsent: Boolean(state.voiceExternalAiConsent),
             history: ephemeralVoiceHistory.slice(-6),
+            continueSummaryId: usedContinueSummaryId,
+            conversationId: hybridConversationId,
           }, controller.signal);
         } finally {
           if (voiceRequest === controller) { voiceRequest = null; bargeIn.stop(); }
@@ -2490,6 +2544,10 @@ export function mountApp(root, deps = {}) {
           { role: 'user', content: trimmed },
           { role: 'assistant', content: String(response.reply ?? '').slice(0, MAX_MESSAGE_LENGTH) }
         ].slice(-6);
+        if (usedContinueSummaryId && state.continueSummaryId === usedContinueSummaryId) {
+          state.continueSummaryId = null;
+          state.continueSummaryTitle = null;
+        }
       } else if (response.persisted) {
         const refreshed = await api.getAssistantMessages(targetSessionId, 'voice');
         if (destroyed || opEpoch !== authEpoch) return;
@@ -3039,6 +3097,7 @@ export function mountApp(root, deps = {}) {
       micSuspension.suspend(MIC_SUSPEND_REASONS.USER_STOP);
       micSuspension.resume(MIC_SUSPEND_REASONS.USER_MUTE);
       voiceConfirm.clear();
+      finalizeActiveHybridConversation(authEpoch);
       stopVoiceAssistantActivity('inactive');
       render();
       return;
@@ -3474,7 +3533,7 @@ export function mountApp(root, deps = {}) {
       activeExam: Boolean(activeSession()),
       micExamSuspended: micSuspension.isExamSuspended(),
       voiceStatus: state.voiceAssistantStatus,
-      hasActiveRequest: Boolean(state.sendingSessionId || examStartInFlight),
+      hasActiveRequest: Boolean(state.sendingSessionId || examStartInFlight || voiceRequest || stationSpeakRequest),
       activeWsTurnId,
       activeTtsOp,
       pendingWsSpeakToken,
@@ -4101,6 +4160,7 @@ export function mountApp(root, deps = {}) {
     state.isStoppingListening = false;
     state.speakingMessageId = null;
     ephemeralVoiceHistory = [];
+    activeHybridConversationId = null;
     lastVoiceSubmission = { key: '', atMs: 0 };
     state.voicePersistedBySession = {};
     state.voiceTransientBySession = {};
@@ -7360,7 +7420,10 @@ export function mountApp(root, deps = {}) {
             state.voiceAssistantActive = false;
             state.voicePendingConfirmation = null;
             voiceConfirm.clear();
+            finalizeActiveHybridConversation(authEpoch, nextTab === 'history' && state.historySection === 'summaries');
             stopVoiceAssistantActivity('inactive');
+          } else if (nextTab === 'history' && state.historySection === 'summaries') {
+            finalizeActiveHybridConversation(authEpoch, true);
           }
           state.mobileTab = nextTab;
           render();
@@ -7576,6 +7639,7 @@ export function mountApp(root, deps = {}) {
           state.voiceAssistantMuted = !state.voiceAssistantMuted;
           if (state.voiceAssistantMuted) {
             micSuspension.suspend(MIC_SUSPEND_REASONS.USER_MUTE);
+            finalizeActiveHybridConversation(authEpoch);
             stopVoiceAssistantActivity('muted');
           } else {
             micSuspension.resume(MIC_SUSPEND_REASONS.USER_MUTE);

@@ -3853,3 +3853,146 @@ test('P27-B03: hybrid keeps the browser mic, routes replies only to robot and wa
     assert.equal(wsUtteranceCalls, 1, 'Disconnected robot restores browser conversation path');
   } finally { app.destroy(); }
 });
+
+test('P27-B04: hybrid mode syncs thinking/echo-guard states, sends continueSummaryId + conversationId, and finalizes summaries on mute/tab switch', async () => {
+  const { mountApp } = await import('../../src/MediCareAI.Api/wwwroot/js/app.js');
+
+  let clickHandler = null;
+  const mockRoot = {
+    innerHTML: '',
+    addEventListener: (ev, fn) => { if (ev === 'click') clickHandler = fn; },
+    removeEventListener: () => {},
+    contains: () => true,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+
+  let wsHandlers = null;
+  let connected = false;
+  let microphone = false;
+  let resolvePlayback = null;
+  const voicePayloads = [];
+  const finalizedIds = [];
+  const robotSpeakingTransitions = [];
+  let summaryListCalls = 0;
+
+  const mockApi = {
+    getHealth: async () => ({ status: 'ready', serverTimeUtc: new Date().toISOString() }),
+    getCapabilities: async () => ({
+      ai: true, aiProvider: 'Groq', aiExternalConsentRequired: false,
+      voice: true, voiceWebSocket: true, localSpeechConfigured: true,
+      deviceOnlineWindowSeconds: 60, serverTimeUtc: new Date().toISOString(),
+      dualEsp32Station: true, deviceAudioWebSocket: true,
+    }),
+    getCurrentAuth: async () => ({ authenticated: true, username: 'alice', role: 'user', authMethod: 'cookie' }),
+    getLatestReading: async () => null,
+    getReadingHistory: async () => [],
+    getHealthProfile: async () => null,
+    getPreferences: async () => ({
+      autoSaveVoiceSummaries: true, externalAiConsentDefault: true,
+      voicePrivacyPromptCompleted: true, proactiveRemindersEnabled: false,
+    }),
+    listDevices: async () => ([
+      { deviceId: 'esp32-medical-demo', nodeRole: 'sensor', active: true, connectionStatus: 'online' },
+      { deviceId: 'yaraani-audio-01', nodeRole: 'audio', active: true, connectionStatus: 'online' },
+    ]),
+    listStations: async () => ([{
+      stationId: 'station-01', sensorDeviceId: 'esp32-medical-demo', audioDeviceId: 'yaraani-audio-01',
+      boundUsername: 'alice', isBoundToCurrentUser: true, audioOwnerPreference: 'hybrid',
+      activeAudioOwner: 'hybrid', audioNodeSocketConnected: true, audioFallbackToBrowser: false,
+    }]),
+    listSessions: async () => [],
+    listConversationSummaries: async () => {
+      summaryListCalls += 1;
+      return [{ id: '11111111-1111-4111-8111-111111111111', title: 'متابعة الصداع السابقة', topic: 'توعية', conciseSummary: 'ملخص سابق', status: 'completed', turnCount: 2, reportedSymptoms: ['صداع'], linkedExamIds: [] }];
+    },
+    listPersonalExams: async () => ({ items: [], totalCount: 0, page: 1, pageSize: 15, hasMore: false }),
+    getLatestConfirmedExam: async () => ({ status: 'empty', record: null }),
+    listReminders: async () => ({ items: [], dueCount: 0, upcomingCount: 0 }),
+    getPersonalFollowUp: async () => ({ items: [] }),
+    getSpeechStatus: async () => ({ localWorkerReady: true, sttEngine: 'faster-whisper', ttsEngine: 'silma-tts', device: 'cuda' }),
+    sendVoiceConversation: async (payload) => {
+      voicePayloads.push(payload);
+      return { reply: 'بناءً على متابعتنا السابقة، احرص على الراحة وشرب الماء.', safetyFlags: [] };
+    },
+    finalizeConversationSummary: async (id) => { finalizedIds.push(id); return null; },
+    speakOnStation: (_stationId, _payload, signal) => new Promise((resolve, reject) => {
+      resolvePlayback = () => resolve({ delivered: true, activeAudioOwner: 'hybrid', fallbackToBrowser: false, turnId: 7 });
+      signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    }),
+  };
+
+  const mockVoiceSocket = {
+    connect: async (handlers) => { wsHandlers = handlers; connected = true; handlers.onReady?.({ localSpeechAvailable: true, ttsEngine: 'silma-tts' }); return { localSpeechAvailable: true }; },
+    disconnect: () => { connected = false; microphone = false; },
+    isConnected: () => connected,
+    isMicActive: () => microphone,
+    startMicCapture: async () => { microphone = true; return true; },
+    sendUtteranceText: () => {},
+    setMuted: () => {},
+    setSuspended: () => {},
+    setRobotSpeaking: (v) => { robotSpeakingTransitions.push(Boolean(v)); },
+    setRobotBusy: () => {},
+    updateConfig: () => {},
+    cancel: () => {},
+    speakLocal: () => {},
+  };
+
+  const app = mountApp(mockRoot, {
+    productExperience: true,
+    apiClient: mockApi,
+    realtimeClient: { start: async (h) => h.onStatusChange?.('connected'), stop: async () => {} },
+    voiceSocketClient: mockVoiceSocket,
+    localSpeechPlayer: { prepare: async () => true, speak: async () => {}, stop: () => {}, dispose: () => {}, level: () => 0 },
+    cloudSpeechPlayer: { prepare: async () => true, speak: async () => {}, stop: () => {}, dispose: () => {}, level: () => 0 },
+    voiceAdapter: { getCapabilities: () => ({ sttSupported: true, ttsSupported: true }), startListening: () => {}, stopListening: () => {}, cancelListening: () => {}, speak: () => {}, stopSpeaking: () => {}, dispose: () => {} },
+  });
+
+  const tick = () => new Promise(r => setTimeout(r, 35));
+  const click = (dataset) => {
+    const button = { dataset, closest: () => button };
+    clickHandler({ target: button, preventDefault: () => {} });
+  };
+  try {
+    await tick();
+    // 1. User clicks "متابعة محادثة سابقة" from summaries — switches to Robot & auto-activates Hybrid voice!
+    click({ action: 'continue-summary', summaryId: '11111111-1111-4111-8111-111111111111' });
+    await tick();
+    if (!connected) { click({ action: 'voice-toggle-active' }); await tick(); }
+    if (resolvePlayback) { resolvePlayback(); resolvePlayback = null; await tick(); }
+
+    // 2. First hybrid turn MUST pass continueSummaryId AND a generated conversationId
+    wsHandlers.onTranscript?.('ما زال الصداع مستمرًا');
+    await tick();
+    assert.equal(voicePayloads.length, 1);
+    assert.equal(voicePayloads[0].continueSummaryId, '11111111-1111-4111-8111-111111111111', 'Hybrid turn must pass continueSummaryId');
+    assert.ok(typeof voicePayloads[0].conversationId === 'string' && voicePayloads[0].conversationId.length >= 32, 'Hybrid turn must pass conversationId');
+    const firstConvId = voicePayloads[0].conversationId;
+    assert.ok(robotSpeakingTransitions.includes(true), 'Hybrid robot playback must arm voiceSocket echo-tail guard (setRobotSpeaking(true))');
+    resolvePlayback();
+    resolvePlayback = null;
+    await tick();
+    assert.equal(robotSpeakingTransitions[robotSpeakingTransitions.length - 1], false, 'Hybrid playback completion must clear setRobotSpeaking(false)');
+
+    // 3. Second turn in same hybrid conversation reuses conversationId and clears continueSummaryId
+    wsHandlers.onTranscript?.('هل أشرب ماء أكثر؟');
+    await tick();
+    assert.equal(voicePayloads.length, 2);
+    assert.equal(voicePayloads[1].conversationId, firstConvId, 'Second hybrid turn must reuse active conversationId');
+    assert.equal(voicePayloads[1].continueSummaryId, null, 'continueSummaryId must be cleared after first hybrid reply');
+    resolvePlayback();
+    resolvePlayback = null;
+    await tick();
+
+    // 4. Muting finalizes active hybrid conversation cleanly on the backend
+    click({ action: 'voice-toggle-mute' });
+    await tick();
+    assert.deepEqual(finalizedIds, [firstConvId], 'Muting must finalize active hybrid conversation summary');
+
+    // 5. Switching to History -> summaries refreshes summaries list
+    const beforeRefresh = summaryListCalls;
+    click({ action: 'history-section', section: 'summaries' });
+    await tick();
+    assert.ok(summaryListCalls > beforeRefresh, 'Opening summaries section must refresh conversation summaries');
+  } finally { app.destroy(); }
+});

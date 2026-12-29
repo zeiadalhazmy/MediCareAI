@@ -25,13 +25,18 @@ public sealed record AssistantChatRequest(
     bool ExternalAiConsent = false,
     string? Channel = null);
 
-// Voice conversation context is request-scoped, never persisted by this endpoint.
+// Voice conversation context is request-scoped; optional ConversationId enables consent-gated
+// structured summary checkpointing in hybrid/HTTP mode without ever storing raw audio or verbatim logs.
 public sealed record VoiceConversationTurn(string? Role, string? Content);
 public sealed record VoiceConversationRequest(
     string? Message,
     Guid? SessionId = null,
     bool ExternalAiConsent = false,
-    IReadOnlyList<VoiceConversationTurn?>? History = null);
+    IReadOnlyList<VoiceConversationTurn?>? History = null,
+    Guid? ContinueSummaryId = null,
+    Guid? ConversationId = null);
+
+public sealed record LinkSummaryExamRequest(Guid SessionId);
 
 public sealed record AiTokenUsage(
     int PromptTokens,

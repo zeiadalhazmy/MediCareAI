@@ -90,7 +90,8 @@ public static class VoiceWebSocketEndpoint
         HealthRecordsUseCases healthRecords,
         ISpeechWorkerClient speechWorker,
         GroqSpeechProvider? groqSpeech,
-        ILogger logger)
+        ILogger logger,
+        VoiceSummarySessionTracker? summaryTracker = null)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -129,7 +130,7 @@ public static class VoiceWebSocketEndpoint
             }
 
             using var ws = await context.WebSockets.AcceptWebSocketAsync();
-            await RunSessionLoopAsync(ws, actor, sessionHash, auth, assistant, memory, telemetry, healthRecords, speechWorker, groqSpeech, logger, socketCts.Token);
+            await RunSessionLoopAsync(ws, actor, sessionHash, auth, assistant, memory, telemetry, healthRecords, speechWorker, groqSpeech, logger, summaryTracker, socketCts.Token);
         }
         finally
         {
@@ -150,6 +151,7 @@ public static class VoiceWebSocketEndpoint
         ISpeechWorkerClient speechWorker,
         GroqSpeechProvider? groqSpeech,
         ILogger logger,
+        VoiceSummarySessionTracker? summaryTracker,
         CancellationToken ct)
     {
         var ownerUsername = actor?.Username ?? "anonymous";
@@ -1018,6 +1020,7 @@ public static class VoiceWebSocketEndpoint
                         var nextTurn = CancelActiveTurn();
                         pcmBuffer.SetLength(0);
                         ScheduleBackgroundSummaryPersist("completed", resetAfter: true);
+                        summaryTracker?.FinalizeAllForUser(ownerUsername, "completed");
                         lock (stateLock) ephemeralHistory.Clear();
                         await SendJsonAsync(new { type = "audio_stop", turnId = nextTurn }, ct);
                         await SendJsonAsync(new { type = "state", state = "listening", turnId = nextTurn }, ct);
@@ -1039,6 +1042,7 @@ public static class VoiceWebSocketEndpoint
                         var nextTurn = CancelActiveTurn();
                         pcmBuffer.SetLength(0);
                         ScheduleBackgroundSummaryPersist("completed", resetAfter: true);
+                        summaryTracker?.FinalizeAllForUser(ownerUsername, "completed");
                         lock (stateLock) ephemeralHistory.Clear();
                         await SendJsonAsync(new { type = "audio_stop", turnId = nextTurn }, ct);
                         await SendJsonAsync(new { type = "state", state = "muted", turnId = nextTurn }, ct);
@@ -1194,6 +1198,7 @@ public static class VoiceWebSocketEndpoint
             // Finalize any unsaved structured summary on close/logout/disconnect (consent-checked inside TryPersistCheckpoint).
             var finalStatus = cleanCloseRequested ? "completed" : "incomplete";
             PersistSummarySynchronouslyIfPending(finalStatus);
+            summaryTracker?.FinalizeAllForUser(ownerUsername, finalStatus);
             lock (stateLock)
             {
                 ephemeralHistory.Clear();

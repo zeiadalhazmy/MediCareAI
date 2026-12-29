@@ -377,6 +377,52 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
         st_h, hybrid_result = await hybrid_task
         assert st_h == 200 and hybrid_result["delivered"] is True and hybrid_result["activeAudioOwner"] == "hybrid"
 
+        # P27-B04: Hybrid conversation summary opt-out vs opt-in, exam linking, finalization, emergency non-persistence, and isolation!
+        opt_out_conv_id = "22222222-2222-4222-8222-222222222222"
+        st_vo, _ = alice.request("POST", "/api/v1/assistant/voice", {
+            "message": "عندي صداع خفيف",
+            "conversationId": opt_out_conv_id,
+        })
+        assert st_vo == 200
+        st_sl, summaries_optout = alice.request("GET", "/api/v1/conversations/summaries")
+        assert st_sl == 200 and len(summaries_optout) == 0, f"Opt-out must save 0 summaries, got {summaries_optout}"
+
+        st_pref, _ = alice.request("PUT", "/api/v1/preferences", {"autoSaveVoiceSummaries": True})
+        assert st_pref == 200
+        hybrid_conv_id = "33333333-3333-4333-8333-333333333333"
+        # Emergency turn MUST NOT be persisted into conversation summaries
+        st_em, _ = alice.request("POST", "/api/v1/assistant/voice", {
+            "message": "عندي ألم شديد في الصدر وضيق تنفس",
+            "conversationId": "44444444-4444-4444-8444-444444444444",
+        })
+        assert st_em == 200
+        st_sl_em, summaries_em = alice.request("GET", "/api/v1/conversations/summaries")
+        assert st_sl_em == 200 and len(summaries_em) == 0, f"Emergency turn must NOT persist summary: {summaries_em}"
+
+        # Ordinary hybrid turn with opt-in persists structured summary + links owned exam + finalizes cleanly
+        st_vh, _ = alice.request("POST", "/api/v1/assistant/voice", {
+            "message": "أشعر بصداع وإرهاق اليوم",
+            "sessionId": session_id,
+            "conversationId": hybrid_conv_id,
+        })
+        assert st_vh == 200
+        st_lk, _ = alice.request("POST", f"/api/v1/conversations/summaries/{hybrid_conv_id}/link-exam", {"sessionId": session_id})
+        assert st_lk in (200, 204)
+        st_bob_lk, _ = bob.request("POST", f"/api/v1/conversations/summaries/{hybrid_conv_id}/link-exam", {"sessionId": session_id})
+        assert st_bob_lk == 404, f"Bob must NOT link Alice's exam to any summary, got {st_bob_lk}"
+        st_fin, fin_sum = alice.request("POST", f"/api/v1/conversations/summaries/{hybrid_conv_id}/finalize")
+        assert st_fin == 200 and fin_sum["status"] == "completed" and session_id in fin_sum["linkedExamIds"], \
+            f"Expected completed summary with linked exam, got {st_fin} {fin_sum}"
+        st_bob_sum, bob_sums = bob.request("GET", "/api/v1/conversations/summaries")
+        assert st_bob_sum == 200 and len(bob_sums) == 0, "Bob must NOT see Alice's hybrid summaries"
+        # Continue summary works cleanly on follow-up hybrid turn
+        st_cont, _ = alice.request("POST", "/api/v1/assistant/voice", {
+            "message": "هل تحسن وضعي؟",
+            "continueSummaryId": hybrid_conv_id,
+            "conversationId": "55555555-5555-4555-8555-555555555555",
+        })
+        assert st_cont == 200
+
         # Switch back to auto for disconnect fallback test
         st, _ = alice.request("PATCH", "/api/v1/stations/station-01/audio-owner", {"audioOwnerPreference": "auto"})
         assert st == 200

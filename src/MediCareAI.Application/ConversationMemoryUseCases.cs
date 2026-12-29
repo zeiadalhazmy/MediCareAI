@@ -567,3 +567,196 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
     private static string NormalizeUsername(string username) =>
         string.IsNullOrWhiteSpace(username) ? "anonymous" : username.Trim();
 }
+
+/// <summary>
+/// Thread-safe, bounded, in-memory accumulator for consent-gated structured voice conversation
+/// summaries across Hybrid Audio (HTTP /api/v1/assistant/voice + ESP32 speaker) and physical
+/// device audio turns. Never writes raw audio or full verbatim transcripts to SQLite, enforces
+/// strict per-user isolation, and always delegates opt-in checks to ConversationMemoryUseCases.
+/// </summary>
+public sealed class VoiceSummarySessionTracker(ConversationMemoryUseCases memory)
+{
+    private const int MaxTrackedSessions = 128;
+    private const int MaxTurnsPerSession = 24;
+    private static readonly TimeSpan IdleExpiry = TimeSpan.FromHours(2);
+
+    private sealed class TrackedConversation
+    {
+        public required string OwnerUsername { get; init; }
+        public required Guid ConversationId { get; init; }
+        public DateTimeOffset StartedAtUtc { get; init; }
+        public DateTimeOffset LastActivityUtc { get; set; }
+        public List<VoiceConversationTurn> Turns { get; } = [];
+        public HashSet<Guid> LinkedExamIds { get; } = [];
+    }
+
+    private readonly object _gate = new();
+    private readonly Dictionary<(string Owner, Guid ConversationId), TrackedConversation> _sessions = [];
+
+    public VoiceConversationSummary? RecordTurnAndCheckpoint(
+        string ownerUsername,
+        Guid conversationId,
+        string userText,
+        string assistantText,
+        Guid? linkedExamId = null)
+    {
+        if (conversationId == Guid.Empty || string.IsNullOrWhiteSpace(userText))
+            return null;
+
+        var normalizedOwner = NormalizeOwner(ownerUsername);
+        var trimmedUser = userText.Trim();
+        var trimmedAssistant = (assistantText ?? "").Trim();
+        if (trimmedAssistant.Length > AssistantPolicy.MaxMessageLength)
+            trimmedAssistant = trimmedAssistant[..AssistantPolicy.MaxMessageLength];
+
+        DateTimeOffset startedAt;
+        VoiceConversationTurn[] turnsCopy;
+        Guid[] examsCopy;
+        lock (_gate)
+        {
+            PruneExpiredLocked(DateTimeOffset.UtcNow);
+            var key = (normalizedOwner, conversationId);
+            if (!_sessions.TryGetValue(key, out var tracked))
+            {
+                EnsureCapacityLocked();
+                var now = DateTimeOffset.UtcNow;
+                tracked = new TrackedConversation
+                {
+                    OwnerUsername = normalizedOwner,
+                    ConversationId = conversationId,
+                    StartedAtUtc = now,
+                    LastActivityUtc = now
+                };
+                _sessions[key] = tracked;
+            }
+            tracked.LastActivityUtc = DateTimeOffset.UtcNow;
+            tracked.Turns.Add(new VoiceConversationTurn("user", trimmedUser));
+            if (!string.IsNullOrWhiteSpace(trimmedAssistant))
+                tracked.Turns.Add(new VoiceConversationTurn("assistant", trimmedAssistant));
+            if (tracked.Turns.Count > MaxTurnsPerSession)
+                tracked.Turns.RemoveRange(0, tracked.Turns.Count - MaxTurnsPerSession);
+            if (linkedExamId is Guid eid && eid != Guid.Empty)
+                tracked.LinkedExamIds.Add(eid);
+
+            startedAt = tracked.StartedAtUtc;
+            turnsCopy = tracked.Turns.ToArray();
+            examsCopy = tracked.LinkedExamIds.ToArray();
+        }
+
+        return memory.TryPersistCheckpoint(
+            normalizedOwner,
+            conversationId,
+            startedAt,
+            endedAtUtc: null,
+            turnsCopy,
+            examsCopy,
+            status: "in_progress");
+    }
+
+    public VoiceConversationSummary? LinkExamAndCheckpoint(
+        string ownerUsername,
+        Guid conversationId,
+        Guid examSessionId)
+    {
+        if (conversationId == Guid.Empty || examSessionId == Guid.Empty)
+            return null;
+
+        var normalizedOwner = NormalizeOwner(ownerUsername);
+        DateTimeOffset startedAt;
+        VoiceConversationTurn[] turnsCopy;
+        Guid[] examsCopy;
+        lock (_gate)
+        {
+            PruneExpiredLocked(DateTimeOffset.UtcNow);
+            var key = (normalizedOwner, conversationId);
+            if (!_sessions.TryGetValue(key, out var tracked))
+                return null;
+            tracked.LastActivityUtc = DateTimeOffset.UtcNow;
+            tracked.LinkedExamIds.Add(examSessionId);
+            startedAt = tracked.StartedAtUtc;
+            turnsCopy = tracked.Turns.ToArray();
+            examsCopy = tracked.LinkedExamIds.ToArray();
+        }
+
+        return memory.TryPersistCheckpoint(
+            normalizedOwner,
+            conversationId,
+            startedAt,
+            endedAtUtc: null,
+            turnsCopy,
+            examsCopy,
+            status: "in_progress");
+    }
+
+    public VoiceConversationSummary? FinalizeConversation(
+        string ownerUsername,
+        Guid conversationId,
+        string status = "completed")
+    {
+        if (conversationId == Guid.Empty) return null;
+        var normalizedOwner = NormalizeOwner(ownerUsername);
+        TrackedConversation? tracked;
+        lock (_gate)
+        {
+            var key = (normalizedOwner, conversationId);
+            if (!_sessions.Remove(key, out tracked))
+                return null;
+        }
+        return PersistFinal(tracked, status);
+    }
+
+    public int FinalizeAllForUser(string ownerUsername, string status = "completed")
+    {
+        var normalizedOwner = NormalizeOwner(ownerUsername);
+        List<TrackedConversation>? removed = null;
+        lock (_gate)
+        {
+            var keys = _sessions.Keys.Where(k => string.Equals(k.Owner, normalizedOwner, StringComparison.OrdinalIgnoreCase)).ToList();
+            if (keys.Count == 0) return 0;
+            removed = new List<TrackedConversation>(keys.Count);
+            foreach (var key in keys)
+            {
+                if (_sessions.Remove(key, out var item))
+                    removed.Add(item);
+            }
+        }
+        int finalized = 0;
+        foreach (var item in removed)
+        {
+            if (PersistFinal(item, status) is not null)
+                finalized++;
+        }
+        return finalized;
+    }
+
+    private VoiceConversationSummary? PersistFinal(TrackedConversation tracked, string status)
+    {
+        if (tracked.Turns.Count == 0 && tracked.LinkedExamIds.Count == 0)
+            return null;
+        return memory.TryPersistCheckpoint(
+            tracked.OwnerUsername,
+            tracked.ConversationId,
+            tracked.StartedAtUtc,
+            DateTimeOffset.UtcNow,
+            tracked.Turns.ToArray(),
+            tracked.LinkedExamIds.ToArray(),
+            status is "completed" or "incomplete" ? status : "completed");
+    }
+
+    private void PruneExpiredLocked(DateTimeOffset nowUtc)
+    {
+        if (_sessions.Count == 0) return;
+        var expired = _sessions.Where(kv => nowUtc - kv.Value.LastActivityUtc > IdleExpiry).Select(kv => kv.Key).ToList();
+        foreach (var key in expired) _sessions.Remove(key);
+    }
+
+    private void EnsureCapacityLocked()
+    {
+        if (_sessions.Count < MaxTrackedSessions) return;
+        var oldestKey = _sessions.OrderBy(kv => kv.Value.LastActivityUtc).First().Key;
+        _sessions.Remove(oldestKey);
+    }
+
+    private static string NormalizeOwner(string username) =>
+        OwnershipRule.NormalizeUsername(username);
+}

@@ -187,7 +187,8 @@ public static class DeviceAudioWebSocketEndpoint
         ConversationMemoryUseCases memory,
         ISpeechWorkerClient speechWorker,
         IRealtimeEventBus realtime,
-        ILogger logger)
+        ILogger logger,
+        VoiceSummarySessionTracker? summaryTracker = null)
     {
         if (!context.WebSockets.IsWebSocketRequest)
         {
@@ -279,6 +280,7 @@ public static class DeviceAudioWebSocketEndpoint
                 speechWorker,
                 realtime,
                 logger,
+                summaryTracker,
                 socketCts.Token);
         }
         finally
@@ -339,6 +341,7 @@ public static class DeviceAudioWebSocketEndpoint
         ISpeechWorkerClient speechWorker,
         IRealtimeEventBus realtime,
         ILogger logger,
+        VoiceSummarySessionTracker? summaryTracker,
         CancellationToken ct)
     {
         int uplinkRateHz = 8000;
@@ -351,6 +354,8 @@ public static class DeviceAudioWebSocketEndpoint
         bool IsHybridOwner() => StationRule.ResolveEffectiveAudioOwner(
             stations.FindStationForAudioDevice(deviceId, stationId), true, DateTimeOffset.UtcNow) == StationRule.AudioOwnerHybrid;
         var ephemeralHistory = new List<VoiceConversationTurn>();
+        string? activeDeviceSummaryOwner = null;
+        Guid activeDeviceConversationId = Guid.NewGuid();
         using var pcmBuffer = new MemoryStream(capacity: 32768);
         bool capturingUtterance = false;
         int utteranceFrames = 0;
@@ -600,6 +605,19 @@ public static class DeviceAudioWebSocketEndpoint
                 ephemeralHistory.Add(new VoiceConversationTurn("user", cleaned));
                 ephemeralHistory.Add(new VoiceConversationTurn("assistant", outcome.Response.Reply));
                 if (ephemeralHistory.Count > 12) ephemeralHistory.RemoveRange(0, ephemeralHistory.Count - 12);
+                var isEmergencyReply = outcome.Response.SafetyFlags.Contains("emergency_escalation") ||
+                                       string.Equals(outcome.Response.ProviderStatus, "emergency_override", StringComparison.OrdinalIgnoreCase);
+                if (!isEmergencyReply && summaryTracker is not null)
+                {
+                    if (!string.Equals(activeDeviceSummaryOwner, ownerUsername, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (activeDeviceSummaryOwner is not null)
+                            summaryTracker.FinalizeConversation(activeDeviceSummaryOwner, activeDeviceConversationId, "completed");
+                        activeDeviceSummaryOwner = ownerUsername;
+                        activeDeviceConversationId = Guid.NewGuid();
+                    }
+                    summaryTracker.RecordTurnAndCheckpoint(ownerUsername, activeDeviceConversationId, cleaned, replyText, activeSession?.Id);
+                }
             }
             else if (outcome.Status == AssistantChatStatus.ConsentRequired)
             {
@@ -613,6 +631,8 @@ public static class DeviceAudioWebSocketEndpoint
             await SpeakReplyAsync(replyText, lang, ownerUsername, turnId, cleaned);
         }
 
+        try
+        {
         while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
         {
             msgBuffer.SetLength(0);
@@ -747,6 +767,12 @@ public static class DeviceAudioWebSocketEndpoint
                     PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "idle", true);
                     break;
             }
+        }
+        }
+        finally
+        {
+            if (activeDeviceSummaryOwner is not null)
+                summaryTracker?.FinalizeConversation(activeDeviceSummaryOwner, activeDeviceConversationId, "completed");
         }
     }
 

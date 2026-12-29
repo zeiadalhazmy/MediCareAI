@@ -33,7 +33,8 @@ internal static class Program
             TestP26ExamCapacityPolicyAndConcurrency(Path.Combine(tempDir, "p26-cap.db"));
             TestP27BleScaleAndWeightIntegration(Path.Combine(tempDir, "p27-scale.db"));
             TestP27B02DualEsp32StationAndAudio(Path.Combine(tempDir, "p27-b02-station.db"));
-            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, SQLite restart, and G0 backend fixture tests verified");
+            TestP27B04HybridSummariesContinuityAndPrivacy(Path.Combine(tempDir, "p27-b04-hybrid.db"));
+            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -792,5 +793,64 @@ internal static class Program
             "WrapPcm16AsWav must produce a valid RIFF/WAVE round-trippable payload");
 
         Console.WriteLine("[PASS] P27-B02 Dual-ESP32 station binding, isolation, audioOwner arbitration/fallback, HC-SR04 validation, PCM FIR/DRC, and resampling verified");
+    }
+
+    private static void TestP27B04HybridSummariesContinuityAndPrivacy(string dbPath)
+    {
+        var store = new SqliteSimulationStore(dbPath);
+        var memory = new ConversationMemoryUseCases(store, TimeSpan.FromMinutes(2));
+        var tracker = new VoiceSummarySessionTracker(memory);
+        var telemetry = new TelemetryUseCases(store, TimeSpan.FromSeconds(30), TimeSpan.FromMinutes(2));
+
+        // Register a device & create owned sessions for alice and bob
+        var reg = telemetry.RegisterDevice("esp32-medical-demo");
+        Assert(reg.Success, "Device registration must succeed");
+        var aliceExam = telemetry.StartSession("esp32-medical-demo", "alice", ExamScopeRule.Temperature);
+        Assert(aliceExam.Status == SessionChange.Success && aliceExam.Session is not null, "Alice exam start must succeed");
+        telemetry.EndSession(aliceExam.Session!.Id, "completed", "alice");
+        var bobExam = telemetry.StartSession("esp32-medical-demo", "bob", ExamScopeRule.Temperature);
+        Assert(bobExam.Status == SessionChange.Success && bobExam.Session is not null, "Bob exam start must succeed");
+        telemetry.EndSession(bobExam.Session!.Id, "completed", "bob");
+
+        // 1. Privacy opt-out default: autoSaveVoiceSummaries == false -> ZERO persisted summaries
+        var optOutConvId = Guid.NewGuid();
+        var optOutCp = tracker.RecordTurnAndCheckpoint("alice", optOutConvId, "عندي صداع وسخونة", "سلامتك، احرص على الراحة والماء.", aliceExam.Session.Id);
+        Assert(optOutCp is null, "Opt-out default must NOT persist hybrid summary");
+        Assert(tracker.FinalizeConversation("alice", optOutConvId, "completed") is null, "Opt-out finalize must NOT persist summary");
+        Assert(memory.ListSummaries("alice").Count == 0, "Alice must have zero summaries while opt-out");
+
+        // 2. Enable autoSaveVoiceSummaries for alice -> hybrid turn checkpoints + exam linking + finalization
+        memory.UpdatePreferences("alice", new UserPreferencesUpdateRequest(AutoSaveVoiceSummaries: true));
+        var hybridConvId = Guid.NewGuid();
+        var cp1 = tracker.RecordTurnAndCheckpoint("alice", hybridConvId, "أشعر بصداع وإرهاق منذ الصباح", "سلامتك، احرص على الراحة وشرب السوائل وراجع الطبيب إذا استمر الصداع.", null);
+        Assert(cp1 is not null && cp1.Status == "in_progress" && cp1.TurnCount == 1, "First hybrid turn must persist in_progress summary when opt-in");
+        Assert(cp1!.ReportedSymptoms.Count >= 1, "Structured summary must extract reported symptoms");
+
+        // Link alice's owned exam AND verify bob's exam ID is ignored (strict cross-user isolation)
+        var linkedOwn = tracker.LinkExamAndCheckpoint("alice", hybridConvId, aliceExam.Session.Id);
+        Assert(linkedOwn is not null && linkedOwn.LinkedExamIds.Contains(aliceExam.Session.Id), "Owned exam must link to hybrid summary");
+        var linkedForeign = tracker.LinkExamAndCheckpoint("alice", hybridConvId, bobExam.Session.Id);
+        Assert(linkedForeign is not null && !linkedForeign.LinkedExamIds.Contains(bobExam.Session.Id), "Foreign user exam must NEVER attach to Alice's summary");
+
+        // Finalize transitions status to completed and clears in-memory tracker
+        var finalized = tracker.FinalizeConversation("alice", hybridConvId, "completed");
+        Assert(finalized is not null && finalized.Status == "completed", "FinalizeConversation must persist completed status");
+        Assert(tracker.FinalizeConversation("alice", hybridConvId, "completed") is null, "Double finalize must be idempotent no-op");
+
+        // 3. History continuity via continueSummaryId: alice gets her summary, bob gets empty!
+        var aliceHist = memory.SelectHistoricalContext("alice", "كيف أتابع اليوم؟", hybridConvId);
+        Assert(aliceHist.Count == 1 && aliceHist[0].SummaryId == hybridConvId, "Explicit continueSummaryId must inject owned hybrid summary");
+        var bobHist = memory.SelectHistoricalContext("bob", "كيف أتابع اليوم؟", hybridConvId);
+        Assert(bobHist.Count == 0, "Another user must NEVER access Alice's hybrid summary via continueSummaryId");
+        Assert(memory.ListSummaries("bob").Count == 0, "Bob's summary list must remain isolated and empty");
+
+        // 4. Logout / FinalizeAllForUser finalizes all remaining in-progress sessions for that user only
+        var openConvId = Guid.NewGuid();
+        tracker.RecordTurnAndCheckpoint("alice", openConvId, "عندي كحة خفيفة", "اشرب سوائل دافئة وراقب الأعراض.");
+        Assert(tracker.FinalizeAllForUser("alice", "completed") == 1, "FinalizeAllForUser must finalize open hybrid conversation on logout");
+        var detail = memory.GetSummaryDetail("alice", openConvId);
+        Assert(detail is not null && detail.Summary.Status == "completed", "Persisted summary must be completed after FinalizeAllForUser");
+
+        Console.WriteLine("[PASS] P27-B04 Hybrid conversation summaries, exam linking, continueSummaryId continuity, privacy opt-out, and isolation verified");
     }
 }

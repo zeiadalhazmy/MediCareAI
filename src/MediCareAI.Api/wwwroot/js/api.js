@@ -447,6 +447,15 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
       request(`/api/v1/conversations/summaries/${encodeURIComponent(id)}`, {
         method: 'DELETE',
       }),
+    finalizeConversationSummary: (id) =>
+      request(`/api/v1/conversations/summaries/${encodeURIComponent(id)}/finalize`, {
+        method: 'POST',
+      }),
+    linkExamToConversationSummary: (id, sessionId) =>
+      request(`/api/v1/conversations/summaries/${encodeURIComponent(id)}/link-exam`, {
+        method: 'POST',
+        body: JSON.stringify({ sessionId }),
+      }),
     listStations: () => request('/api/v1/stations'),
     bindStation: (stationId = 'station-01', payload = {}) =>
       request(`/api/v1/stations/${encodeURIComponent(stationId)}/bind`, {

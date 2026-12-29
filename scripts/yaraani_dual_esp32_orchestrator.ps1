@@ -612,8 +612,9 @@ Write-Host '  |   HC-SR04: TRIG=GPIO32 | ECHO=GPIO35 via 5V->3.3V divider (1k+2k
 Write-Host '  |   BLE Scale: IF_B2A (kg-only, NVS bound)                                    |' -ForegroundColor DarkCyan
 Write-Host '  +-----------------------------------------------------------------------------+' -ForegroundColor DarkCyan
 Write-Host ("  | ESP32 #2 Audio Node  ({0}, default 4MB, {1})                         " -f $audioPortKey, $AudioDeviceId) -ForegroundColor DarkCyan
-Write-Host '  |   MAX4466 Mic: VCC=3.3V, GND=GND, OUT=GPIO34 (ADC1_CH6, 8 kHz verified)     |' -ForegroundColor DarkCyan
-Write-Host '  |   LM386 Amp  : Audio IN=GPIO26 (SAFE bench_limited MAX_DAC=16 by default)   |' -ForegroundColor Yellow
+Write-Host '  |   Hybrid Audio: Phone/Laptop Mic (Browser WSS) + LM386 Robot Speaker        |' -ForegroundColor DarkCyan
+Write-Host '  |   MAX4466 Mic : Deferred (GPIO34 excluded while Hybrid Audio is active)     |' -ForegroundColor DarkCyan
+Write-Host '  |   LM386 Amp   : Audio IN=GPIO26 (SAFE bench_limited MAX_DAC=16 by default)  |' -ForegroundColor Yellow
 Write-Host '  +-----------------------------------------------------------------------------+' -ForegroundColor DarkCyan
 
 if ($fatalErrors.Count -gt 0) {
@@ -920,9 +921,11 @@ try {
             if ($null -ne $lastAudio) {
                 $ad = $lastAudio.diagnostics
                 $aWs = ($null -ne $lastStation) -and $lastStation.audioNodeSocketConnected
+                $aOwner = if ($null -ne $lastStation -and $lastStation.activeAudioOwner) { $lastStation.activeAudioOwner } else { 'web_client' }
+                $micSummary = if ($aOwner -eq 'hybrid') { 'browser(hybrid)' } else { "$($ad.micReady)" }
                 $aOn = $aWs -or ($lastAudio.active -and ($lastAudio.connectionStatus -eq 'online'))
                 Write-Status $(if ($aOn) { 'PASS' } else { 'WARN' }) "ESP32 #2 ($($lastAudio.deviceId))" `
-                    "status=$($lastAudio.connectionStatus) | WSS=$aWs | Mic=$($ad.micReady) | Speaker=$($ad.speakerReady) | Safety=$($ad.audioOutputSafetyMode) | Rate=$($ad.sampleRateHz)Hz | Heap=$($ad.freeHeapBytes)"
+                    "status=$($lastAudio.connectionStatus) | WSS=$aWs | AudioOwner=$aOwner | Mic=$micSummary | Speaker=$($ad.speakerReady) | Safety=$($ad.audioOutputSafetyMode) | Rate=$($ad.sampleRateHz)Hz | Heap=$($ad.freeHeapBytes)"
             } else {
                 Write-Status 'INFO' "ESP32 #2 ($AudioDeviceId)" 'Not connected yet — browser microphone/speaker fallback remains active automatically.'
             }

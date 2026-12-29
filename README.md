@@ -12,14 +12,14 @@
 الحل (`MediCareAI.slnx`) مقسّم إلى أربع طبقات مستقلة الاتجاه دون MediatR أو CQRS أو تبعيات غير ضرورية (يُتحقق منها آليًا عبر `scripts/check_architecture.py`):
 
 - **`src/MediCareAI.Domain`**: الكيانات (`DeviceInfo`, `Reading`, `ExamSession`, `ExamResultSnapshot`, `VoiceConversationSummary`, `ProductIdentity`) وقواعد التحقق والاستقرار الهندسي وتقييم الاتصال ومنع التكرار دون أي اعتماديات خارجية.
-- **`src/MediCareAI.Application`**: العقود (`ISimulationStore`, `IAiProvider`, `ISpeechWorkerClient`, `IRealtimeEventBus`)، وحالات الاستخدام (`TelemetryUseCases`, `AssistantUseCases`, `ConversationMemoryUseCases`)، وسياسات السلامة (`AssistantPolicy`)، وموحّد النطق العربي (`SpeechTextFormatter`).
+- **`src/MediCareAI.Application`**: العقود (`ISimulationStore`, `IAiProvider`, `ISpeechWorkerClient`, `IRealtimeEventBus`)، وحالات الاستخدام (`TelemetryUseCases`, `StationUseCases`, `HealthRecordsUseCases`, `RemindersAndFollowUpUseCases`, `AssistantUseCases`, `ConversationMemoryUseCases`, `VoiceSummarySessionTracker`)، ومعالجة PCM للسماعة (`PcmAudioProcessor`)، وسياسات السلامة (`AssistantPolicy`)، وموحّد النطق العربي (`SpeechTextFormatter`).
 - **`src/MediCareAI.Infrastructure`**:
   - التخزين المحلي في **SQLite** (`SqliteSimulationStore` مع معاملات متوافقة رجعيًا منذ R01، وسجل `measurement_dedup` دائم، وملخصات محادثة معزولة لكل مستخدم مع tombstones لمنع الإحياء بعد الحذف).
   - وسيط **MQTT TLS** المدمج (`MQTTnet.Server 5.2.0` على المنفذ `8883` في وضع LAN).
   - مزود الذكاء الاصطناعي (`GroqAiProvider` ببث SSE حقيقي عبر `GROQ_API_KEY`، بالإضافة إلى `FakeAiProvider` و`UnavailableAiProvider`).
   - عميل محرك الصوت المحلي Loopback-only (`SpeechWorkerClient`) وعميل الصوت السحابي الاختياري (`GroqSpeechProvider`).
   - أمن الشبكة والشهادات (`NetworkSecurityConfig`: Loopback افتراضي أو LAN خاص ضمن RFC1918 فقط).
-- **`src/MediCareAI.Api`**: نقطة التركيب (`Program.cs`)، وMinimal APIs، ومصادقة الكوكي والصلاحيات (`AppAuthService`)، و**SignalR** (`/hubs/simulation`)، وقناة الصوت التفاعلية الآمنة **WSS** (`/ws/voice` عبر `VoiceWebSocketEndpoint`)، والاستضافة المباشرة للواجهة داخل `wwwroot`.
+- **`src/MediCareAI.Api`**: نقطة التركيب (`Program.cs`)، وMinimal APIs، ومصادقة الكوكي والصلاحيات (`AppAuthService`)، و**SignalR** (`/hubs/simulation`)، وقناتي الصوت المشفرتين **WSS** (`/ws/voice` للمتصفح والوضع الهجين، و`/ws/device-audio` للوح الصوت `ESP32 #2`)، والاستضافة المباشرة للواجهة داخل `wwwroot`.
 
 ### الواجهة الأمامية (Hosted Vanilla RTL Web UI)
 مستضافة مباشرة من `src/MediCareAI.Api/wwwroot` باستخدام **HTML5 + CSS3 + Vanilla JavaScript ES Modules** دون React أو Vite أو أي CDN خارجي:
@@ -44,7 +44,12 @@
 | **مصباح أحمر (انقطاع/عطل حساس)** | `GPIO 18` | Active-HIGH (وميض عند انقطاع الاتصال، ثابت عند فشل تهيئة الحساس) |
 | **البازر الصوتي النشط (Active Buzzer)** | `GPIO 25` | Active-HIGH (`BuzzerEnabled = true`) — تنبيه قصير لمرة واحدة عند تأكيد اكتمال الفحص أو عطل تقني |
 
-*(توصيل السماعات والميكروفون الخارجيين مؤجّل لمرحلة لاحقة؛ التفاعل الصوتي الحالي يعمل عبر ميكروفون وسماعة الهاتف أو الحاسوب.)*
+| **المسافة (`HC-SR04`)** | `TRIG = 32`, `ECHO = 35` | إرشاد تموضع مكمّل عبر مقسّم جهد `5V→3.3V` (`1k+2kΩ`) دون حجب القراءات |
+| **الميزان الذكي BLE (`IF_B2A`)** | `BLE GATT (FFF0/FFF1)` | وزن بالكيلوجرام فقط (`kg-only`) مرتبط بـ NVS مع منع القراءات القديمة |
+
+### لوح الصوت `ESP32 #2` (`firmware/esp32/YaraaniAudioNode` — `COM13`) والوضع الهجين (`Hybrid Audio`)
+- **وضع التشغيل المعتمد حاليًا (`Hybrid`):** ميكروفون الهاتف أو الحاسوب عبر `/ws/voice` (مع `Faster-Whisper`) ← ذكاء **Groq** وملخصات المحادثة المعزولة ← **SILMA TTS** ← بث `16 kHz → 64 kHz (4x)` + `Noise Shaping 8/16` عبر `/ws/device-audio` إلى مضخم **`LM386`** على `GPIO 26` بحد أمان صارم **`MAX_DAC = 16`** وإطفاء `DAC + GPIO26 = LOW` أثناء الصمت.
+- **ميكروفون `MAX4466` (`GPIO 34`):** مستثنى مؤقتًا بعد إثبات عطل كهربائي داخلي في الوحدة الحالية؛ ويُعطَّل تلقائيًا في الوضع الهجين مع إبقاء وضع `physical_device` جاهزًا عند تركيب ميكروفون سليم لاحقًا، والعودة التلقائية لصوت المتصفح عند انقطاع `ESP32 #2`.
 
 ---
 
@@ -85,12 +90,21 @@
 ```
 افتح الواجهة من الحاسوب أو الهاتف على: `https://192.168.8.111:5443` (مع الحفاظ على `MQTT TLS` على المنفذ `8883`).
 
+**ج) التشغيل الموحّد بنقرة مزدوجة مع اللوحين Dual-ESP32 (`Launch-Yaraani.bat`):**
+```bat
+:: بعد التهيئة الأولى للوحين (COM5 وCOM13)، شغّل الخدمات دون إعادة تفليش:
+.\Launch-Yaraani.bat --skip-flash
+:: أو لفحص الجاهزية فقط دون تشغيل أو تفليش:
+.\Launch-Yaraani.bat --check-only --skip-flash
+```
+ثم افتح **الإعدادات ← محطة يرعاني ← طريقة المحادثة** واختر **«ميكروفون الهاتف / اللابتوب + سماعة الروبوت (موصى به)»**.
+
 ---
 
 ## 3. نقاط النهاية الرئيسية وضوابط الأمان
 
-- **عامة (Loopback / CIDR المسموح):** `GET /health`، `GET /api/v1/capabilities`، `POST /api/v1/auth/login`، `POST /api/v1/auth/logout` (محمي بـ Same-Origin CSRF عند وجود كوكي).
-- **المشغّل (`User` أو `Admin` عبر كوكي `HttpOnly; SameSite=Strict`):** `GET /api/v1/auth/me`، `GET /api/v1/devices`، إدارة الجلسات (`/api/v1/simulation/sessions*` و`/snapshot`)، القراءات (`/latest`, `/history`)، المساعد (`/api/v1/assistant/chat`, `/voice`, `/local-speech`, `/speech-status`)، التفضيلات (`/api/v1/preferences`)، الملخصات المعزولة لكل مستخدم (`/api/v1/conversations/summaries*`)، وقنوات `/hubs/simulation` و`/ws/voice`.
+- **عامة (Loopback / CIDR المسموح):** `GET /health`، `GET /api/v1/capabilities`، `POST /api/v1/auth/login`، `POST /api/v1/auth/logout` (محمي بـ Same-Origin CSRF ويُنهي تلقائيًا ملخصات المحادثات الهجينة المفعّلة للمستخدم).
+- **المشغّل (`User` أو `Admin` عبر كوكي `HttpOnly; SameSite=Strict`):** `GET /api/v1/auth/me`، `GET /api/v1/devices`، محطة الروبوت (`/api/v1/stations*` و`POST /stations/{id}/speak`)، إدارة الجلسات (`/api/v1/simulation/sessions*` و`/snapshot`)، السجل الصحي والتقارير (`/api/v1/health-records/*` و`/api/v1/health-profile`)، التذكيرات والمتابعة (`/api/v1/reminders*` و`/api/v1/health-followup*`)، المساعد (`/api/v1/assistant/chat`, `/voice`, `/local-speech`, `/speech-status`)، التفضيلات (`/api/v1/preferences`)، الملخصات المعزولة لكل مستخدم (`/api/v1/conversations/summaries*` مع `/finalize` و`/link-exam`)، وقناة `/hubs/simulation` و`/ws/voice`.
 - **المسؤول فقط (`Admin`):** `POST /api/v1/devices` و`POST /api/v1/devices/{deviceId}/revoke`.
 - **الجهاز فقط (`X-Device-Key` أو MQTT TLS):** `GET /api/v1/simulation/devices/{deviceId}/session`، `POST /api/v1/simulation/devices/{deviceId}/heartbeat`، `POST /api/v1/simulation/readings` (مع منع التكرار `measurementId` ورمز `409` عند التعارض).
 
@@ -104,11 +118,18 @@ python scripts/check_architecture.py
 dotnet build MediCareAI.slnx -c Release
 dotnet publish src/MediCareAI.Api/MediCareAI.Api.csproj -c Release -o ./publish
 
-# 2. اختبارات الواجهة والأمان والتكافؤ العابر للغات والمهل (49 اختبارًا)
+# 2. اختبارات الواجهة والأمان والتكافؤ العابر للغات والوضع الهجين والمهل (66 اختبارًا)
 node --test tests/wwwroot/wwwroot.test.mjs
 
-# 3. اختبارات التكامل والذكاء الاصطناعي والنطق والتحقق النهائي
+# 3. اختبارات .NET الحتمية + التكامل والذكاء الاصطناعي والنطق واللوحين والتحقق النهائي
+dotnet run --project tests/MediCareAI.Tests --no-launch-profile
 $dll = "src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll"
+python scripts/p27_dual_esp32_smoke.py --api-dll $dll
+python scripts/p27_ble_scale_smoke.py --api-dll $dll
+python scripts/p26_reliability_capacity_smoke.py --api-dll $dll
+python scripts/p25_reminders_followup_smoke.py --api-dll $dll
+python scripts/p24_companion_acceptance_smoke.py --api-dll $dll
+python scripts/p23_health_records_smoke.py --api-dll $dll
 python scripts/p18_speech_quality_smoke.py --api-dll $dll
 python scripts/p20_validation_smoke.py --api-dll $dll
 python scripts/p17_journey_smoke.py --api-dll $dll

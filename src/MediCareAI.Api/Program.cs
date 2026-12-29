@@ -104,9 +104,12 @@ builder.Services.AddSingleton(aiProvider);
 builder.Services.AddSingleton<ISpeechWorkerClient>(speechWorker);
 var healthRecordsUseCases = new HealthRecordsUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds));
 var telemetryUseCases = new TelemetryUseCases(store, deviceOnlineWindow, TimeSpan.FromSeconds(staleReadingSeconds));
+var conversationMemoryUseCases = new ConversationMemoryUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds));
+var voiceSummaryTracker = new VoiceSummarySessionTracker(conversationMemoryUseCases);
 builder.Services.AddSingleton(telemetryUseCases);
 builder.Services.AddSingleton(new StationUseCases(store, telemetryUseCases));
-builder.Services.AddSingleton(new ConversationMemoryUseCases(store, TimeSpan.FromSeconds(staleReadingSeconds)));
+builder.Services.AddSingleton(conversationMemoryUseCases);
+builder.Services.AddSingleton(voiceSummaryTracker);
 builder.Services.AddSingleton(healthRecordsUseCases);
 builder.Services.AddSingleton(new RemindersAndFollowUpUseCases(store, healthRecordsUseCases, realtime));
 builder.Services.AddSingleton(new AssistantUseCases(
@@ -201,12 +204,13 @@ app.Map("/ws/voice", async (
     AppAuthService authSvc,
     AssistantUseCases assistant,
     ConversationMemoryUseCases memory,
+    VoiceSummarySessionTracker summaryTracker,
     TelemetryUseCases telemetry,
     HealthRecordsUseCases healthRecords,
     ISpeechWorkerClient worker,
     ILogger<VoiceSocketRegistry> logger) =>
 {
-    await VoiceWebSocketEndpoint.HandleAsync(context, registry, authSvc, assistant, memory, telemetry, healthRecords, worker, speechProvider, logger);
+    await VoiceWebSocketEndpoint.HandleAsync(context, registry, authSvc, assistant, memory, telemetry, healthRecords, worker, speechProvider, logger, summaryTracker);
 }).WithMetadata(new RequireRoleMetadata(AppRole.User));
 
 app.Map("/ws/device-audio", async (
@@ -218,12 +222,13 @@ app.Map("/ws/device-audio", async (
     AssistantUseCases assistant,
     HealthRecordsUseCases healthRecords,
     ConversationMemoryUseCases memory,
+    VoiceSummarySessionTracker summaryTracker,
     ISpeechWorkerClient worker,
     IRealtimeEventBus bus,
     ILogger<DeviceAudioSocketRegistry> logger) =>
 {
     await DeviceAudioWebSocketEndpoint.HandleAsync(
-        context, audioRegistry, simStore, stations, telemetry, assistant, healthRecords, memory, worker, bus, logger);
+        context, audioRegistry, simStore, stations, telemetry, assistant, healthRecords, memory, worker, bus, logger, summaryTracker);
 });
 
 app.MapGet("/health", () => Results.Ok(new
@@ -304,10 +309,13 @@ api.MapPost("/auth/login", (HttpContext context, LoginRequest input) =>
     });
 });
 
-api.MapPost("/auth/logout", (HttpContext context) =>
+api.MapPost("/auth/logout", (HttpContext context, VoiceSummarySessionTracker summaryTracker) =>
 {
     if (!auth.PassesLogoutCsrfCheck(context))
         return Results.StatusCode(StatusCodes.Status403Forbidden);
+    var actor = auth.AuthenticateRequest(context, out _);
+    if (actor is not null)
+        summaryTracker.FinalizeAllForUser(actor.Username, "completed");
     auth.Logout(context);
     AppAuthService.ClearSessionCookie(context, security.RequireHttps);
     return Results.NoContent();
@@ -892,13 +900,20 @@ operatorGroup.MapPost("/assistant/voice", async (
     VoiceConversationRequest input,
     AssistantUseCases assistant,
     ConversationMemoryUseCases memory,
+    VoiceSummarySessionTracker summaryTracker,
     HealthRecordsUseCases records,
     ILogger<AssistantUseCases> logger,
     CancellationToken cancellationToken) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    Guid? validatedContinueId = null;
+    if (input.ContinueSummaryId is Guid cid && cid != Guid.Empty &&
+        memory.GetSummaryDetail(actor.Username, cid) is not null)
+    {
+        validatedContinueId = cid;
+    }
     var historical = !string.IsNullOrWhiteSpace(input.Message)
-        ? memory.SelectHistoricalContext(actor.Username, input.Message)
+        ? memory.SelectHistoricalContext(actor.Username, input.Message, validatedContinueId)
         : null;
     var optionalProfile = records.GetOptionalAiProfileContext(actor.Username);
     var previousComparison = input.SessionId is Guid sid && sid != Guid.Empty
@@ -912,6 +927,26 @@ operatorGroup.MapPost("/assistant/voice", async (
         allowLegacyUnowned: false,
         optionalProfile,
         previousComparison);
+    if (outcome.Status == AssistantChatStatus.Ok &&
+        outcome.Response is not null &&
+        input.ConversationId is Guid convId &&
+        convId != Guid.Empty)
+    {
+        var isEmergency = outcome.Response.SafetyFlags.Contains("emergency_escalation") ||
+                          string.Equals(outcome.Response.ProviderStatus, "emergency_override", StringComparison.OrdinalIgnoreCase);
+        if (!isEmergency)
+        {
+            var replyForSummary = !string.IsNullOrWhiteSpace(outcome.Response.SpokenReply)
+                ? outcome.Response.SpokenReply
+                : outcome.Response.Reply;
+            summaryTracker.RecordTurnAndCheckpoint(
+                actor.Username,
+                convId,
+                input.Message ?? "",
+                replyForSummary,
+                outcome.Response.SessionId);
+        }
+    }
     return MapAssistantOutcome(outcome, logger);
 });
 
@@ -941,10 +976,35 @@ operatorGroup.MapGet("/conversations/summaries/{id:guid}", (HttpContext context,
     return detail is null ? Results.NotFound(new { error = "Conversation summary not found." }) : Results.Ok(detail);
 });
 
-operatorGroup.MapDelete("/conversations/summaries/{id:guid}", (HttpContext context, Guid id, ConversationMemoryUseCases memory) =>
+operatorGroup.MapDelete("/conversations/summaries/{id:guid}", (HttpContext context, Guid id, ConversationMemoryUseCases memory, VoiceSummarySessionTracker summaryTracker) =>
 {
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    summaryTracker.FinalizeConversation(actor.Username, id, "completed");
     return memory.DeleteSummary(actor.Username, id) ? Results.NoContent() : Results.NotFound(new { error = "Conversation summary not found." });
+});
+
+operatorGroup.MapPost("/conversations/summaries/{id:guid}/finalize", (HttpContext context, Guid id, VoiceSummarySessionTracker summaryTracker) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var finalized = summaryTracker.FinalizeConversation(actor.Username, id, "completed");
+    return finalized is null ? Results.NoContent() : Results.Ok(finalized);
+});
+
+operatorGroup.MapPost("/conversations/summaries/{id:guid}/link-exam", (
+    HttpContext context,
+    Guid id,
+    LinkSummaryExamRequest input,
+    TelemetryUseCases telemetry,
+    VoiceSummarySessionTracker summaryTracker) =>
+{
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    if (input.SessionId == Guid.Empty ||
+        telemetry.GetSessionDetails(input.SessionId, actor.Username, allowLegacyUnowned: false) is null)
+    {
+        return Results.NotFound(new { error = "Exam session not found." });
+    }
+    var updated = summaryTracker.LinkExamAndCheckpoint(actor.Username, id, input.SessionId);
+    return updated is null ? Results.NoContent() : Results.Ok(updated);
 });
 
 operatorGroup.MapPost("/assistant/speech", async (
