@@ -66,6 +66,9 @@ static std::atomic<bool> playbackStreamEnded{true};
 static std::atomic<bool> playbackAbortRequested{false};
 static std::atomic<uint32_t> activeTurnId{0};
 static std::atomic<uint32_t> configuredSampleRate{8000};
+static std::atomic<uint32_t> configuredPlaybackRate{16000};
+static std::atomic<uint32_t> activeStreamPlaybackRate{16000};
+static std::atomic<bool> helloResyncPending{false};
 static std::atomic<bool> conditioningVerifiedFlag{false};
 static std::atomic<uint32_t> uplinkPcmSentCount{0};
 static std::atomic<uint32_t> uplinkDroppedCount{0};
@@ -76,6 +79,14 @@ inline bool isPlaybackActive() { return playbackActiveFlag.load(std::memory_orde
 inline bool isPlaybackStreamEnded() { return playbackStreamEnded.load(std::memory_order_acquire); }
 inline bool isPlaybackAbortRequested() { return playbackAbortRequested.load(std::memory_order_acquire); }
 inline uint32_t currentTurnId() { return activeTurnId.load(std::memory_order_acquire); }
+inline uint32_t currentPlaybackRateHz() { return activeStreamPlaybackRate.load(std::memory_order_acquire); }
+inline uint32_t configuredPlaybackRateHz() { return configuredPlaybackRate.load(std::memory_order_acquire); }
+inline void setPlaybackRateHz(uint32_t rateHz) {
+  if (rateHz != 8000 && rateHz != 12000 && rateHz != 16000) return;
+  configuredPlaybackRate.store(rateHz, std::memory_order_release);
+  activeStreamPlaybackRate.store(rateHz, std::memory_order_release);
+  helloResyncPending.store(true, std::memory_order_release);
+}
 inline uint32_t uplinkPcmFramesSent() { return uplinkPcmSentCount.load(std::memory_order_relaxed); }
 inline uint32_t uplinkFramesDropped() { return uplinkDroppedCount.load(std::memory_order_relaxed); }
 inline void setMicSpeechActive(bool active) { micSpeechActive.store(active, std::memory_order_relaxed); }
@@ -187,7 +198,7 @@ inline bool sendHeartbeat() {
   JsonDocument body;
   body["nodeRole"] = "audio";
   body["stationId"] = STATION_ID;
-  body["firmwareVersion"] = "0.14.5-p27b02-r05-audio";
+  body["firmwareVersion"] = "0.14.6-p27b02-r05b-audio";
   body["micReady"] = true;
   body["speakerReady"] = true;
   body["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
@@ -224,6 +235,21 @@ inline bool wsSendFrame(WiFiClientSecure& client, uint8_t opcode, const uint8_t*
 inline bool wsSendText(WiFiClientSecure& client, const String& text) {
   return wsSendFrame(client, AudioDsp::WsCodec::OpText,
                      reinterpret_cast<const uint8_t*>(text.c_str()), text.length());
+}
+
+inline bool sendHelloFrame(WiFiClientSecure& wsClient) {
+  JsonDocument hello;
+  hello["type"] = "hello";
+  hello["deviceId"] = DEVICE_ID;
+  hello["stationId"] = STATION_ID;
+  hello["sampleRateHz"] = configuredSampleRate.load(std::memory_order_acquire);
+  hello["playbackSampleRateHz"] = configuredPlaybackRate.load(std::memory_order_acquire);
+  hello["halfDuplex"] = true;
+  hello["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
+  hello["firmwareVersion"] = "0.14.6-p27b02-r05b-audio";
+  String helloJson;
+  serializeJson(hello, helloJson);
+  return wsSendText(wsClient, helloJson);
 }
 
 inline bool connectDeviceAudioWs(AudioTlsClient& wsClient) {
@@ -287,25 +313,15 @@ inline bool connectDeviceAudioWs(AudioTlsClient& wsClient) {
     }
   }
 
-  // Send initial hello describing verified audio rate and LM386 safety mode
-  JsonDocument hello;
-  hello["type"] = "hello";
-  hello["deviceId"] = DEVICE_ID;
-  hello["stationId"] = STATION_ID;
-  hello["sampleRateHz"] = configuredSampleRate.load();
-  hello["playbackSampleRateHz"] = configuredSampleRate.load();
-  hello["halfDuplex"] = true;
-  hello["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
-  hello["firmwareVersion"] = "0.14.5-p27b02-r05-audio";
-  String helloJson;
-  serializeJson(hello, helloJson);
-  if (!wsSendText(wsClient, helloJson)) {
+  // Send initial hello describing verified uplink rate, playback rate, and LM386 safety mode
+  if (!sendHelloFrame(wsClient)) {
     wsClient.stop();
     return false;
   }
 
-  Serial.printf("Audio WSS connected (/ws/device-audio) rate=%uHz safety=%s freeHeap=%u\n",
+  Serial.printf("Audio WSS connected (/ws/device-audio) mic=%uHz play=%uHz safety=%s freeHeap=%u\n",
                 (unsigned)configuredSampleRate.load(),
+                (unsigned)configuredPlaybackRate.load(),
                 conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited",
                 ESP.getFreeHeap());
   return true;
@@ -340,6 +356,7 @@ inline void handleServerText(const uint8_t* data, size_t len) {
     Serial.println("Audio WSS: mic resumed");
   } else if (strcmp(type, "audio_start") == 0) {
     const uint32_t tid = doc["turnId"] | 0u;
+    const uint32_t srvRate = doc["sampleRateHz"] | configuredPlaybackRate.load(std::memory_order_acquire);
     // Wait briefly if previous playback ISR is still finishing ramp-down before resetting ring.
     if (playbackActiveFlag.load(std::memory_order_acquire)) {
       playbackAbortRequested.store(true, std::memory_order_release);
@@ -349,6 +366,9 @@ inline void handleServerText(const uint8_t* data, size_t len) {
       }
     }
     pcmRing.clear();
+    if (srvRate == 8000 || srvRate == 12000 || srvRate == 16000) {
+      activeStreamPlaybackRate.store(srvRate, std::memory_order_release);
+    }
     activeTurnId.store(tid, std::memory_order_release);
     playbackAbortRequested.store(false, std::memory_order_release);
     playbackStreamEnded.store(false, std::memory_order_release);
@@ -502,7 +522,18 @@ inline void worker(void*) {
       }
     }
 
-    // 2. Drain queued uplink mic / playback events -> server
+    // 2. Live hello resync if playback sample rate was changed on the fly
+    if (wsConnected.load() && helloResyncPending.exchange(false, std::memory_order_acq_rel)) {
+      if (!sendHelloFrame(wsClient)) {
+        wsClient.stop();
+        wsConnected.store(false);
+      } else {
+        Serial.printf("Audio WSS re-negotiated playbackSampleRateHz=%u\n",
+                      (unsigned)configuredPlaybackRate.load());
+      }
+    }
+
+    // 3. Drain queued uplink mic / playback events -> server
     UplinkMessage msg;
     while (wsConnected.load() && xQueueReceive(uplinkQueue, &msg, 0) == pdTRUE) {
       bool ok = true;
@@ -539,8 +570,10 @@ inline void worker(void*) {
   }
 }
 
-inline void begin(uint32_t sampleRateHz, bool conditioningVerified) {
+inline void begin(uint32_t sampleRateHz, bool conditioningVerified, uint32_t playbackRateHz = 16000) {
   configuredSampleRate.store(sampleRateHz);
+  configuredPlaybackRate.store(playbackRateHz);
+  activeStreamPlaybackRate.store(playbackRateHz);
   conditioningVerifiedFlag.store(conditioningVerified);
   uplinkQueue = xQueueCreate(UplinkQueueDepth, sizeof(UplinkMessage));
   if (!uplinkQueue) {

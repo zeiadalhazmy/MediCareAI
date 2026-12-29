@@ -718,6 +718,12 @@ internal static class Program
         Assert(PcmAudioProcessor.TryConvertWavToPcm16Mono(wav, 8000, out var down8k, out var srcRate) &&
                srcRate == 24000 && down8k.Length == 800 * 2,
             "24 kHz SILMA WAV must decimate cleanly to 8 kHz PCM16 mono");
+        Assert(PcmAudioProcessor.TryConvertWavToPcm16Mono(wav, 12000, out var down12k, out var srcRate12) &&
+               srcRate12 == 24000 && down12k.Length == 1200 * 2,
+            "24 kHz SILMA WAV must decimate cleanly 2:1 to 12 kHz PCM16 mono");
+        Assert(PcmAudioProcessor.TryConvertWavToPcm16Mono(wav, 16000, out var down16k, out var srcRate16) &&
+               srcRate16 == 24000 && down16k.Length == 1600 * 2,
+            "24 kHz SILMA WAV must resample cleanly to 16 kHz PCM16 mono");
 
         // 6. P27-B02-R03: Anti-alias FIR rejection, speech DRC normalization for MAX_DAC=16, stats, and WAV round-trip
         var alias24k = new byte[2400 * 2];

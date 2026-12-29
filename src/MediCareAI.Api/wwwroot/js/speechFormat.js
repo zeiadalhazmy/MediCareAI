@@ -100,6 +100,7 @@ export function formatTextForSpeech(rawText, lang = null) {
       .replace(/(?<![A-Za-z0-9])ECG(?![A-Za-z0-9])/gi, 'electrocardiogram')
       .replace(/(?<![A-Za-z0-9])MLX90614(?![A-Za-z0-9])/gi, 'temperature sensor')
       .replace(/(?<![A-Za-z0-9])MAX30100(?![A-Za-z0-9])/gi, 'pulse oximeter sensor')
+      .replace(/(?<![\dA-Za-z.,])(\d+)\s*\/\s*(\d+)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)/gi, '$1 over $2 millimeters of mercury')
       .replace(/(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)/g, '$1 to $2')
       .replace(/(?<![\dA-Za-z.,])(?<!\d-)-(\d+(?:\.\d+)?)/g, 'minus $1')
       .replace(/(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))/g, '$1 degrees Celsius')
@@ -111,7 +112,9 @@ export function formatTextForSpeech(rawText, lang = null) {
       .replace(/(?<![A-Za-z0-9])BMI(?![A-Za-z0-9])/gi, 'body mass index')
       .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kg\/m(?:\^?2|²)(?![A-Za-z0-9])/gi, '$1 kilograms per square meter')
       .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kg(?![A-Za-z0-9])/gi, '$1 kilograms')
-      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])/gi, '$1 kilocalories');
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])/gi, '$1 kilocalories')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)/gi, '$1 millimeters of mercury')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])cm(?![A-Za-z0-9])|سم(?=\s|$|[.،,؛!?؟]))/gi, '$1 centimeters');
   } else {
     text = text
       .replace(/(?<![A-Za-z0-9])SpO2(?![A-Za-z0-9])/gi, 'تشبع الأكسجين')
@@ -121,6 +124,7 @@ export function formatTextForSpeech(rawText, lang = null) {
       .replace(/(?<![A-Za-z0-9])BMI(?![A-Za-z0-9])/gi, 'مؤشر كتلة الجسم')
       .replace(/(?<![A-Za-z0-9])MLX90614(?![A-Za-z0-9])/gi, 'حساس الحرارة')
       .replace(/(?<![A-Za-z0-9])MAX30100(?![A-Za-z0-9])/gi, 'حساس النبض والأكسجين')
+      .replace(/(?<![\dA-Za-z.,])(\d+)\s*\/\s*(\d+)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)/gi, '$1 على $2 مليمتر زئبق')
       .replace(/(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)/g, 'من $1 إلى $2')
       .replace(/(?<![\dA-Za-z.,])(?<!\d-)-(\d+(?:\.\d+)?)/g, 'سالب $1')
       .replace(/(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))/g, '$1 درجة مئوية')
@@ -130,8 +134,10 @@ export function formatTextForSpeech(rawText, lang = null) {
       .replace(/(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])/g, 'نبضة في الدقيقة')
       .replace(/نبضة\s*\/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])/g, 'نبضة في الدقيقة')
       .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kg\/m(?:\^?2|²)(?![A-Za-z0-9])/gi, '$1 كيلوغرام لكل متر مربع')
-      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:kg|كجم|كغ)(?![A-Za-z0-9])/gi, '$1 كيلوغرام')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])kg(?![A-Za-z0-9])|كجم|كغ)/gi, '$1 كيلوغرام')
       .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])/gi, '$1 سعرة حرارية')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)/gi, '$1 مليمتر زئبق')
+      .replace(/(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])cm(?![A-Za-z0-9])|سم(?=\s|$|[.،,؛!?؟]))/gi, '$1 سنتيمتر')
       .replace(/(?<![A-Za-z0-9])(\d+)\.(\d+)(?![A-Za-z0-9])/g, (_m, whole, frac) => formatArabicDecimalForSpeech(whole, frac));
   }
 

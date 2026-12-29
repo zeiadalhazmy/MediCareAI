@@ -420,7 +420,7 @@ YARAANI_ALWAYS_INLINE int8_t quantizePcm16ToInt8(int16_t sample) {
 // (-8.6 dB quieter than 32 kHz R03) with zero floating-point ops and dead-silent midpoint=8.
 class NoiseShapedDacMapper {
  public:
-  static constexpr int32_t DefaultAlphaNum = 12; // 12/16 = 0.75 (optimal @ 64 kHz for unfiltered LM386)
+  static constexpr int32_t DefaultAlphaNum = 8; // 8/16 = 0.50 (field-verified clearest @ 16kHz -> 64kHz on LM386)
 
   explicit NoiseShapedDacMapper(bool hardwareConditioningVerified = false,
                                 uint8_t conditionedMaxDac = 160,

@@ -162,16 +162,16 @@ void testSafeDacMapperElectricalSafetyAndRingBuffer() {
   assert(shaper.maxLevel() == 16);
   assert(shaper.idleLevel() == 0);
   assert(shaper.activeMidpoint() == 8);
-  assert(shaper.alphaNum() == 12);
+  assert(shaper.alphaNum() == 8);
   for (int i = 0; i < 200; ++i) {
     assert(shaper.mapPcm16(0) == 8);
   }
-  // Runtime alpha switching (0 = control, 12 = R04 64kHz, 15 = R03 32kHz) stays bounded & safe
+  // Runtime alpha switching (0 = control, 8 = R05b field-verified 16k->64k, 12 = R04, 15 = R03) stays bounded & safe
   shaper.setAlphaNum(0);
   assert(shaper.alphaNum() == 0);
   shaper.setAlphaNum(99);
   assert(shaper.alphaNum() == 15);
-  shaper.setAlphaNum(12);
+  shaper.setAlphaNum(8);
   // Full-scale sweep must never exceed [0..16]
   for (int s = -32768; s <= 32767; s += 257) {
     const uint8_t d = shaper.mapPcm16(static_cast<int16_t>(s));

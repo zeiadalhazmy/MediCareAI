@@ -43,20 +43,22 @@ public static class PcmAudioProcessor
     }
 
     /// <summary>
-    /// LM386 vocal clarity conditioning pipeline for bench_limited MAX_DAC=16 playback:
-    /// 1. 300 Hz 2nd-order Butterworth high-pass filter (removes wasted sub-300 Hz rumble that rattles
-    ///    tiny LM386 speakers and consumes limited 0..16 DAC headroom).
-    /// 2. +3.5 dB consonant presence peaking EQ at 2100 Hz (Q=0.85) for crisp Arabic intelligibility.
-    /// 3. Pre-normalization + fast-attack (4 ms) / smooth-release (65 ms) 4:1 dynamic range compressor
-    ///    with smooth silence gate (pure zero in silence) and soft tanh ceiling (no hard clipping).
+    /// LM386 natural Arabic vocal clarity conditioning pipeline for bench_limited MAX_DAC=16 playback:
+    /// 1. Rate-aware 2nd-order Butterworth high-pass filter (280 Hz @ 12/16 kHz, 300 Hz @ 8 kHz)
+    ///    removes wasted sub-bass rumble that rattles small LM386 speakers and consumes 0..16 headroom.
+    /// 2. Rate-aware Arabic consonant presence peaking EQ (+3.5 dB @ 2700 Hz @ 12/16 kHz for crisp
+    ///    س/ش/ص/ف/ت sibilants, or @ 2100 Hz @ 8 kHz; Q=0.80).
+    /// 3. Pre-normalization + natural fast-attack (5 ms) / smooth-release (80 ms) 2.8:1 dynamic range
+    ///    compressor preserving SILMA's natural voice warmth, with smooth silence gate (pure zero)
+    ///    and soft tanh ceiling (zero hard clipping).
     /// </summary>
     public static byte[] NormalizeSpeechForDacPcm16(
         ReadOnlySpan<byte> inputPcm16,
         int sampleRateHz = 8000,
-        double targetPreRms = 10000.0,
+        double targetPreRms = 9500.0,
         double maxPreGain = 8.0,
-        double kneeThreshold = 24000.0,
-        double ceiling = 31600.0)
+        double kneeThreshold = 23500.0,
+        double ceiling = 30800.0)
     {
         var count = inputPcm16.Length / 2;
         if (count <= 0) return [];
@@ -76,13 +78,15 @@ public static class PcmAudioProcessor
             return inputPcm16[..(count * 2)].ToArray();
         }
 
-        // 1. 300 Hz 2nd-order Butterworth High-Pass Filter (Direct Form II Transposed)
-        ApplyBiquadHighPass(buf, fs, cutoffHz: 300.0, q: 0.70710678);
+        // 1. Rate-aware 2nd-order Butterworth High-Pass Filter (Direct Form II Transposed)
+        var hpfCutoff = fs >= 12000 ? 280.0 : 300.0;
+        ApplyBiquadHighPass(buf, fs, cutoffHz: hpfCutoff, q: 0.70710678);
 
-        // 2. +3.5 dB Arabic consonant presence peaking EQ at 2100 Hz (only when Nyquist allows)
+        // 2. Rate-aware +3.5 dB Arabic consonant presence peaking EQ
         if (fs >= 6000)
         {
-            ApplyBiquadPeaking(buf, fs, centerHz: Math.Min(2100.0, fs * 0.35), gainDb: 3.5, q: 0.85);
+            var presenceHz = fs >= 12000 ? Math.Min(2700.0, fs * 0.35) : Math.Min(2100.0, fs * 0.35);
+            ApplyBiquadPeaking(buf, fs, centerHz: presenceHz, gainDb: 3.5, q: 0.80);
         }
 
         // 3. Speech-active pre-normalization
@@ -106,14 +110,14 @@ public static class PcmAudioProcessor
         var activeRms = activeCount > 0 ? Math.Sqrt(activeSumSq / activeCount) : peak * 0.5;
         var preGain = Math.Clamp(targetPreRms / Math.Max(activeRms, 1.0), 0.5, maxPreGain);
 
-        // 4. Fast-attack / smooth-release 4:1 dynamic range compressor + smooth silence gate + soft limiter
-        var att = Math.Exp(-1.0 / (fs * 0.004)); // 4 ms attack
-        var rel = Math.Exp(-1.0 / (fs * 0.065)); // 65 ms release
-        const double compThreshold = 5500.0;
-        const double compRatio = 4.0;
-        const double makeupGain = 2.35;
-        const double maxDynamicGain = 5.0;
-        const double silenceGateFloor = 240.0;
+        // 4. Natural 2.8:1 dynamic range compressor + smooth silence gate + soft limiter
+        var att = Math.Exp(-1.0 / (fs * 0.005)); // 5 ms attack
+        var rel = Math.Exp(-1.0 / (fs * 0.080)); // 80 ms release
+        const double compThreshold = 6000.0;
+        const double compRatio = 2.8;
+        const double makeupGain = 2.05;
+        const double maxDynamicGain = 4.2;
+        const double silenceGateFloor = 220.0;
         var headroom = Math.Max(1000.0, ceiling - kneeThreshold);
 
         var env = 0.0;
@@ -224,11 +228,12 @@ public static class PcmAudioProcessor
 
         if (ratio > 1.0)
         {
-            // Downsampling (e.g. 24 kHz SILMA -> 8 kHz ESP32): 21-tap Hann-windowed sinc anti-aliasing
-            // low-pass FIR filter (fc = 0.425 * outputRateHz) prevents high-frequency sibilant aliasing.
-            const int taps = 21;
+            // Downsampling (e.g. 24 kHz SILMA -> 8 / 12 / 16 kHz ESP32): 25-tap Hann-windowed sinc
+            // anti-aliasing low-pass FIR filter (fc = 0.43 * outputRateHz) preserves Arabic sibilants
+            // cleanly while preventing high-frequency aliasing fold-back.
+            const int taps = 25;
             const int half = taps / 2;
-            var fcNorm = 0.425 * outputRateHz / inputRateHz; // cycles per input sample
+            var fcNorm = 0.43 * outputRateHz / inputRateHz; // cycles per input sample
             Span<double> kernel = stackalloc double[taps];
             double kSum = 0;
             for (var k = 0; k < taps; k++)

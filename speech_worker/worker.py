@@ -221,25 +221,39 @@ def normalize_numbers_for_arabic_tts(text: str, language: str = "ar") -> str:
     out = re.sub(r"(?<![A-Za-z0-9])O2(?![A-Za-z0-9])", "الأكسجين", out, flags=re.IGNORECASE)
     out = re.sub(r"(?<![A-Za-z0-9])HR(?![A-Za-z0-9])", "معدل النبض", out, flags=re.IGNORECASE)
     out = re.sub(r"(?<![A-Za-z0-9])ECG(?![A-Za-z0-9])", "تخطيط القلب", out, flags=re.IGNORECASE)
+    out = re.sub(r"(?<![A-Za-z0-9])BMI(?![A-Za-z0-9])", "مؤشر كتلة الجسم", out, flags=re.IGNORECASE)
     out = re.sub(r"(?<![A-Za-z0-9])MLX90614(?![A-Za-z0-9])", "حساس الحرارة", out, flags=re.IGNORECASE)
     out = re.sub(r"(?<![A-Za-z0-9])MAX30100(?![A-Za-z0-9])", "حساس النبض والأكسجين", out, flags=re.IGNORECASE)
 
-    # 2. Numeric ranges (supporting signed bounds like -5-10°C or -10--2°C, excluding ISO dates like 2026-12-26)
+    # 2. Blood pressure readings (e.g. 120/80 mmHg) BEFORE numeric ranges
+    out = re.sub(
+        r"(?<![\dA-Za-z.,])(\d+)\s*/\s*(\d+)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)",
+        r"\1 على \2 مليمتر زئبق",
+        out,
+        flags=re.IGNORECASE,
+    )
+
+    # 3. Numeric ranges (supporting signed bounds like -5-10°C or -10--2°C, excluding ISO dates like 2026-12-26)
     out = re.sub(
         r"(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)",
         r"من \1 إلى \2",
         out,
     )
-    # 3. Signed negative numbers (including at start of text like -2.05°C)
+    # 4. Signed negative numbers (including at start of text like -2.05°C)
     out = re.sub(r"(?<![\dA-Za-z.,])(?<!\d-)-(\d+(?:\.\d+)?)", r"سالب \1", out)
 
-    # 4. Measurement units
+    # 5. Measurement units
     out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))", r"\1 درجة مئوية", out)
     out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:°\s*[Ff]|℉)", r"\1 درجة فهرنهايت", out)
     out = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 بالمئة", out)
     out = re.sub(r"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])", r"\1 نبضة في الدقيقة", out)
     out = re.sub(r"(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])", "نبضة في الدقيقة", out)
     out = re.sub(r"نبضة\s*/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])", "نبضة في الدقيقة", out)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kg/m(?:\^?2|²)(?![A-Za-z0-9])", r"\1 كيلوغرام لكل متر مربع", out, flags=re.IGNORECASE)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])kg(?![A-Za-z0-9])|كجم|كغ)", r"\1 كيلوغرام", out, flags=re.IGNORECASE)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])", r"\1 سعرة حرارية", out, flags=re.IGNORECASE)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)", r"\1 مليمتر زئبق", out, flags=re.IGNORECASE)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])cm(?![A-Za-z0-9])|سم(?=\s|$|[.،,؛!?؟]))", r"\1 سنتيمتر", out, flags=re.IGNORECASE)
 
     # 5. Decimal numbers of ANY length with exact zero & long-fraction preservation
     def _replace_decimal(m: re.Match) -> str:
@@ -605,9 +619,9 @@ class SpeechEngineState:
                     elif not is_last and gt and gt[-1] not in [".", ",", "،", "؟", "؛", ":", "!", "?", ";"]:
                         gt = gt + " "
                     local_speed = (1.0 / 1.3) if len(gt) < 25 else 1.0
-                    # Add a small safety tail margin (+6 mel frames ~64ms) so dense Arabic words
-                    # and ending syllables are never clipped prematurely.
-                    duration = ref_len + int((ref_len / ref_text_len) * len(gt) / local_speed) + 6
+                    # Add generous safety tail margin (+14 mel frames ~150ms) so dense Arabic words
+                    # and sentence-ending syllables (اليوم؟ / ونصف. / الدقيقة. / بالمئة.) are never clipped.
+                    duration = ref_len + int((ref_len / ref_text_len) * len(gt) / local_speed) + 14
 
                     gen, _ = self.silma.ema_model.sample(
                         cond=ref_mel,
@@ -633,6 +647,8 @@ class SpeechEngineState:
 
             if not waves:
                 raise HTTPException(status_code=500, detail="Generated empty audio")
+            # Append 120 ms clean zero tail so hardware DAC ramp-down NEVER clips the final spoken consonant.
+            waves.append(np.zeros(int(sr * 0.12), dtype=np.float32))
             final_wave = waves[0] if len(waves) == 1 else np.concatenate(waves)
             return _float_audio_to_wav_bytes(final_wave, sr)
 

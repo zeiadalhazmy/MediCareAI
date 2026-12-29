@@ -239,3 +239,9 @@ Owner's physical isolation test proved:
    - Short Arabic replies (≤ 3.5 s) finish Wi-Fi/TLS transfer into the 32 KB SPSC ring BEFORE `DAC2` powers on (`fullBuf=true`), avoiding concurrent Wi-Fi RX bursts on `VDD3P3_RTC` during playback while preserving half-duplex mic protection (`350 ms` tail guard).
 4. **Built-in Live Idle Noise A/B/C Test (`COM13` Serial):**
    - Command `I` cycles automatically through `4 s` of **`DAC=8` (`dac_mid8`)** → `4 s` of **`DAC=0` (`dac_zero`)** → `4 s` of **`DAC OFF + GPIO26=LOW` (`dac_disabled_low`)** (also individually selectable via `8`, `0`, `G`), alongside `2` (Local R05 speech) and live WSS speech.
+
+### R05b Multi-Rate Field Listening Winner (`16 kHz → 64 kHz 4x`, `NS=8/16`, `MAX_DAC=16`)
+After hardware quiet-baseline confirmation (Arduino Due separated power + `DAC OFF + GPIO26=LOW`), live physical listening on `COM13` across `8 kHz`, `12 kHz`, and `16 kHz` (plus `NS=12/16`, `NS=8/16`, `NS=0/16`) and 4-sentence live TLS WSS SILMA playback confirmed **`16 kHz → 64 kHz (4x)` + `Noise Shaping 8/16` + 25-tap anti-alias FIR + natural 2.8:1 Arabic vocal conditioning** as the clearest production configuration:
+- Preserves `+8.6 dB` of Arabic sibilants (`3.4–5.5 kHz`: `س، ش، ص، ف، ت`) while lowering audible hiss (`-22.8 dB`).
+- Verified across 4 repeated local runs (`63,729–63,743 Hz`, `maxTickGapUs=23–26 µs`, `0` underruns, `minDac=0..maxDac=16`) and 4 live end-to-end TLS WSS SILMA sentences (`63,655–63,735 Hz`, `maxTickGapUs=24–26 µs`, `0` underruns, `0..16`, `47–172 ms` API delivery).
+- Added cross-language C#/JS/Python Arabic normalization parity for `BMI`, `kg/m²`, `kg`/`كجم`/`كغ`, `kcal`, `120/80 mmHg`, `mmHg`, and `cm`/`سم`, plus increased SILMA sentence-end safety margin (`+14` mel frames + `120 ms` clean zero tail in `speech_worker/worker.py`) to eliminate any final-syllable clipping.

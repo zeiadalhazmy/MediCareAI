@@ -18,11 +18,15 @@
 #define YARAANI_LM386_CONDITIONING_VERIFIED 0
 #endif
 
-// Verified sample rate on ESP32 Classic GPIO 34 (proven in AudioBench.ino): 8000 Hz.
-// Server automatically resamples 8 kHz <-> 16 kHz for Faster-Whisper and 24 kHz -> 8 kHz for SILMA.
-// Can be raised to 16000 Hz after field stability verification if desired.
+// Verified microphone ADC sample rate on ESP32 Classic GPIO 34: 8000 Hz (99.99% timing).
+// Speaker DAC playback rate is independently configurable (8000 / 12000 / 16000 Hz) so Arabic
+// sibilants (3.4-5.5 kHz) are preserved while keeping MAX4466 ADC capture rock-solid at 8 kHz!
 #ifndef YARAANI_AUDIO_SAMPLE_RATE
 #define YARAANI_AUDIO_SAMPLE_RATE 8000
+#endif
+
+#ifndef YARAANI_PLAYBACK_SAMPLE_RATE
+#define YARAANI_PLAYBACK_SAMPLE_RATE 16000
 #endif
 
 #if __has_include("AudioSecrets.h")
@@ -37,16 +41,25 @@ constexpr uint8_t SpeakerDac = 26; // LM386 Audio IN (DAC2)
 
 constexpr uint32_t SampleRateHz = YARAANI_AUDIO_SAMPLE_RATE;
 constexpr uint32_t SamplePeriodUs = 1000000UL / SampleRateHz;
-// Oversampled ultrasonic DAC clock: 64000 Hz (8x from 8 kHz, 4x from 16 kHz) pushes 4-bit
-// bench_limited noise-shaping energy above human hearing (>16 kHz), cutting audible hiss by -8.6 dB
-// while raising 300-3400 Hz speech SQNR to ~28.9 dB strictly inside MAX_DAC=16!
-constexpr uint32_t DacOversampleShift = (SampleRateHz <= 8000) ? 3u : 2u; // 8x @ 8kHz, 4x @ 16kHz
-constexpr uint32_t DacOversampleFactor = 1u << DacOversampleShift;
-constexpr uint32_t DacOutputRateHz = SampleRateHz * DacOversampleFactor;
+constexpr uint32_t DefaultPlaybackRateHz = YARAANI_PLAYBACK_SAMPLE_RATE;
 constexpr uint32_t DacTimerClockHz = 40000000UL; // 80 MHz APB / prescaler 2 => exact integer ticks
-constexpr uint32_t DacTimerTicks = DacTimerClockHz / DacOutputRateHz; // 625 ticks @ 64000.000 Hz!
 constexpr size_t FrameSamples = SampleRateHz / 25; // 40 ms frame (320 @ 8kHz, 640 @ 16kHz)
 constexpr size_t PreRollFrames = 6;                // 240 ms pre-roll preserves start of utterance
+
+static uint8_t wssPreferredOsrShift = 2u; // 4x @ 12k (48kHz) or 16k (64kHz); auto-3 (8x=64kHz) @ 8k
+static int32_t wssPreferredAlphaNum = AudioDsp::NoiseShapedDacMapper::DefaultAlphaNum;
+static int16_t wssPreferredScaleNum = 16; // 16 = 100% of 0..16, 12 = 75% gentle LM386 drive
+
+inline uint8_t resolveOsrShiftForRate(uint32_t rateHz) {
+  if (rateHz <= 8000) return 3u;  // 8x => 64,000 Hz
+  if (rateHz == 12000) return wssPreferredOsrShift >= 3u ? 3u : 2u; // 4x => 48kHz or 8x => 96kHz
+  return 2u; // 16kHz * 4x => 64,000 Hz
+}
+
+inline uint32_t resolveTimerTicks(uint32_t inputRateHz, uint8_t osrShift) {
+  const uint32_t dacHz = inputRateHz * (1u << osrShift);
+  return (DacTimerClockHz + (dacHz / 2u)) / dacHz;
+}
 
 static uint16_t rawAdcFrame[FrameSamples]{};
 static int16_t pcmFrame[FrameSamples]{};
@@ -69,8 +82,8 @@ static volatile bool isrLocalFeedEnded = true;
 static volatile bool isrPlaybackRunning = false;
 static volatile bool isrPlaybackDone = false;
 static volatile uint8_t isrFadeOutRemaining = 0;
-static volatile uint8_t isrOsrShift = static_cast<uint8_t>(DacOversampleShift);
-static volatile uint8_t isrOsrFactor = static_cast<uint8_t>(DacOversampleFactor);
+static volatile uint8_t isrOsrShift = 2u;
+static volatile uint8_t isrOsrFactor = 4u;
 static volatile int16_t isrScaleNum = 16; // 16 = 100%, 11 = ~-3 dB gentle LM386 headroom test
 static volatile uint8_t isrLastDacLevel = 0;
 static volatile uint8_t isrMinDacObserved = 255;
@@ -323,15 +336,16 @@ void resetIsrTelemetry(bool useLocal, uint8_t osrShift, int32_t alphaNum, int16_
 }
 
 // Local direct-from-Flash Arabic speech benchmark (zero Wi-Fi/WSS, strictly MAX_DAC=16) for
-// objective R03 vs R04 and Direct vs WSS A/B comparison on the physical LM386 speaker.
+// objective 8 / 12 / 16 kHz, Noise Shaping, and Direct vs WSS A/B/C listening on LM386.
 void runLocalBenchClip(const char* modeName,
                        const int8_t* progmemClip,
                        size_t clipLen,
+                       uint32_t clipRateHz,
                        uint8_t osrShift,
                        int32_t alphaNum,
                        int16_t scaleNum) {
-  const uint32_t targetDacHz = LocalSpeechClipRateHz * (1u << osrShift);
-  const uint32_t ticksPerSample = DacTimerClockHz / targetDacHz;
+  const uint32_t targetDacHz = clipRateHz * (1u << osrShift);
+  const uint32_t ticksPerSample = resolveTimerTicks(clipRateHz, osrShift);
 
   halfDuplex.setPlaying(true, millis());
 #ifdef YARAANI_AUDIO_LAN_ENABLED
@@ -343,7 +357,7 @@ void runLocalBenchClip(const char* modeName,
   localBenchRing.clear();
   resetIsrTelemetry(true, osrShift, alphaNum, scaleNum);
 
-  // Pre-fill 2048 samples (~256 ms) from PROGMEM into RAM ring before starting hardware timer
+  // Pre-fill 2048 samples from PROGMEM into RAM ring before starting hardware timer
   size_t fed = 0;
   int8_t stage[256];
   while (fed < clipLen && localBenchRing.freeSpace() >= sizeof(stage)) {
@@ -354,8 +368,9 @@ void runLocalBenchClip(const char* modeName,
   if (fed >= clipLen) isrLocalFeedEnded = true;
 
   beginDacOutputForPlayback();
-  Serial.printf("[DAC] playback_start src=%s targetDacHz=%lu osr=%ux nsAlpha=%d/16 scale=%d/16 safety=%s maxDac=%u\n",
+  Serial.printf("[DAC] playback_start src=%s inRateHz=%lu targetDacHz=%lu osr=%ux nsAlpha=%d/16 scale=%d/16 safety=%s maxDac=%u\n",
                 modeName,
+                (unsigned long)clipRateHz,
                 (unsigned long)targetDacHz,
                 (unsigned)(1u << osrShift),
                 (int)alphaNum,
@@ -385,14 +400,13 @@ void runLocalBenchClip(const char* modeName,
   // Pop-free ramp down + disable DAC2 + clamp GPIO26 OUTPUT LOW (or active diagnostic idle mode)
   applyDacIdleMode(activeIdleMode, false);
 
-  // Restore default WSS timer rate & R04 alpha
-  timerAlarmWrite(dacTimer, DacTimerTicks, true);
-  dacShaper.setAlphaNum(AudioDsp::NoiseShapedDacMapper::DefaultAlphaNum);
+  dacShaper.setAlphaNum(wssPreferredAlphaNum);
 
   const uint32_t ticks = isrDacTicksPlayed;
   const uint32_t actualDacHz = elapsedUs > 1000 ? static_cast<uint32_t>((uint64_t)ticks * 1000000ULL / elapsedUs) : 0;
-  Serial.printf("[DAC] playback_end src=%s targetDacHz=%lu actualDacHz=%lu maxTickGapUs=%lu inSamples=%lu dacTicks=%lu underruns=%lu minDac=%u maxDac=%u\n",
+  Serial.printf("[DAC] playback_end src=%s inRateHz=%lu targetDacHz=%lu actualDacHz=%lu maxTickGapUs=%lu inSamples=%lu dacTicks=%lu underruns=%lu minDac=%u maxDac=%u\n",
                 modeName,
+                (unsigned long)clipRateHz,
                 (unsigned long)targetDacHz,
                 (unsigned long)actualDacHz,
                 (unsigned long)isrMaxTickGapUs,
@@ -406,15 +420,17 @@ void runLocalBenchClip(const char* modeName,
 }
 
 void printBenchMenu() {
-  Serial.println("=== Yaraani LM386 R05 Silence & Speech Clarity Benchmark (MAX_DAC=16 STRICT) ===");
-  Serial.println("  Send 'I': Idle Noise A/B/C Test (4s DAC=8 -> 4s DAC=0 -> 4s DAC-OFF+GPIO26=LOW)");
-  Serial.println("  Send '8': Hold Idle DAC=8 (timer OFF) | '0': Hold Idle DAC=0 | 'G': DAC-OFF + GPIO26=LOW");
-  Serial.println("  Send '1': Local Direct R03 Baseline   (32 kHz 4x, NS 15/16, StaticDRC)");
-  Serial.println("  Send '2': Local Direct R05 Production (64 kHz 8x, NS 12/16, VocalBP+AGC + Soft Ramp)");
-  Serial.println("  Send '3': Local Direct R05 Control    (64 kHz 8x, NS 0/16,  No Noise Shaping)");
-  Serial.println("  Send '4': Local Direct R05 Gentle-3dB (64 kHz 8x, NS 12/16, 70% drive inside 0..16)");
-  Serial.println("  Send 'A': Back-to-Back A/B Compare    (Plays R03 -> silent clamp -> R05)");
-  Serial.println("  Send '?': Print this menu");
+  Serial.println("=== Yaraani LM386 R05 Multi-Rate (8/12/16 kHz) Clarity Benchmark (MAX_DAC=16) ===");
+  Serial.println("  '1': Local 8kHz  -> 64kHz (8x) NS=12/16");
+  Serial.println("  '2': Local 12kHz -> 48kHz (4x) NS=12/16  (exact 24k/2)");
+  Serial.println("  '3': Local 12kHz -> 96kHz (8x) NS=12/16  (ultrasonic 8x test)");
+  Serial.println("  '4': Local 16kHz -> 64kHz (4x) NS=12/16");
+  Serial.println("  '5': Local 16kHz -> 64kHz (4x) NS=8/16   (gentler NS)");
+  Serial.println("  '6': Local 16kHz -> 64kHz (4x) NS=0/16   (No Noise Shaping)");
+  Serial.println("  '7': Local 16kHz -> 64kHz (4x) NS=12/16  (-3dB gentle LM386 drive)");
+  Serial.println("  'e'/'t'/'s': Live WSS playback rate -> 8kHz / 12kHz / 16kHz");
+  Serial.println("  'n'/'m'/'o': Live WSS NS alpha -> 12/16 / 8/16 / 0/16");
+  Serial.println("  'I': Idle silence A/B/C (DAC=8 -> DAC=0 -> DAC-OFF+GPIO26=LOW) | '?': Menu");
 }
 
 void pollSerialBenchCommands() {
@@ -432,20 +448,43 @@ void pollSerialBenchCommands() {
   } else if (ch == 'G' || ch == 'g') {
     applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, true);
   } else if (ch == '1') {
-    runLocalBenchClip("local_r03", LocalSpeechClipR03, LocalSpeechClipSamples, 2, 15, 16);
+    runLocalBenchClip("local_8k_64k_ns12", LocalClip8k, LocalClip8kSamples, 8000, 3, 12, 16);
   } else if (ch == '2') {
-    runLocalBenchClip("local_r05", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 16);
+    runLocalBenchClip("local_12k_48k_ns12", LocalClip12k, LocalClip12kSamples, 12000, 2, 12, 16);
   } else if (ch == '3') {
-    runLocalBenchClip("local_r05_nons", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 0, 16);
+    runLocalBenchClip("local_12k_96k_ns12", LocalClip12k, LocalClip12kSamples, 12000, 3, 12, 16);
   } else if (ch == '4') {
-    runLocalBenchClip("local_r05_gentle", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 11);
-  } else if (ch == 'A' || ch == 'a') {
-    Serial.println("[BENCH] A/B START: Playing [A] R03 (32kHz NS15) first...");
-    runLocalBenchClip("local_r03", LocalSpeechClipR03, LocalSpeechClipSamples, 2, 15, 16);
-    delay(700);
-    Serial.println("[BENCH] A/B NEXT: Playing [B] R05 (64kHz VocalBP+AGC+NS12 + Soft Ramp)...");
-    runLocalBenchClip("local_r05", LocalSpeechClipR04, LocalSpeechClipSamples, 3, 12, 16);
-    Serial.println("[BENCH] A/B DONE");
+    runLocalBenchClip("local_16k_64k_ns12", LocalClip16k, LocalClip16kSamples, 16000, 2, 12, 16);
+  } else if (ch == '5') {
+    runLocalBenchClip("local_16k_64k_ns8", LocalClip16k, LocalClip16kSamples, 16000, 2, 8, 16);
+  } else if (ch == '6') {
+    runLocalBenchClip("local_16k_64k_ns0", LocalClip16k, LocalClip16kSamples, 16000, 2, 0, 16);
+  } else if (ch == '7') {
+    runLocalBenchClip("local_16k_64k_gentle", LocalClip16k, LocalClip16kSamples, 16000, 2, 12, 12);
+  } else if (ch == 'e' || ch == 'E') {
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+    AudioLan::setPlaybackRateHz(8000);
+#endif
+    Serial.println("[WSS-CFG] Playback rate set to 8000 Hz (64 kHz 8x DAC)");
+  } else if (ch == 't' || ch == 'T') {
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+    AudioLan::setPlaybackRateHz(12000);
+#endif
+    Serial.println("[WSS-CFG] Playback rate set to 12000 Hz (48 kHz 4x DAC)");
+  } else if (ch == 's' || ch == 'S') {
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+    AudioLan::setPlaybackRateHz(16000);
+#endif
+    Serial.println("[WSS-CFG] Playback rate set to 16000 Hz (64 kHz 4x DAC)");
+  } else if (ch == 'n' || ch == 'N') {
+    wssPreferredAlphaNum = 12;
+    Serial.println("[WSS-CFG] Noise shaping alpha set to 12/16");
+  } else if (ch == 'm' || ch == 'M') {
+    wssPreferredAlphaNum = 8;
+    Serial.println("[WSS-CFG] Noise shaping alpha set to 8/16");
+  } else if (ch == 'o' || ch == 'O') {
+    wssPreferredAlphaNum = 0;
+    Serial.println("[WSS-CFG] Noise shaping disabled (0/16)");
   } else if (ch == '?') {
     printBenchMenu();
   }
@@ -467,16 +506,18 @@ void setup() {
   halfDuplex.reset();
   clearPreRoll();
 
-  dacTimer = timerBegin(0, 2, true); // 40 MHz tick -> exact 64000.000 Hz alarm (625 ticks)
+  const uint8_t initShift = resolveOsrShiftForRate(DefaultPlaybackRateHz);
+  dacTimer = timerBegin(0, 2, true); // 40 MHz tick
   timerAttachInterrupt(dacTimer, &onDacTimerIsr, true);
-  timerAlarmWrite(dacTimer, DacTimerTicks, true);
+  timerAlarmWrite(dacTimer, resolveTimerTicks(DefaultPlaybackRateHz, initShift), true);
   timerAlarmDisable(dacTimer);
 
-  Serial.printf("Yaraani Audio Node (yaraani-audio-01) ver=0.14.5-r05 rate=%uHz dacRate=%uHz(%ux) nsAlpha=%d/16 idle=%s frame=%u gain=%.1f safety=%s maxDac=%u\n",
+  Serial.printf("Yaraani Audio Node (yaraani-audio-01) ver=0.14.6-r05b mic=%uHz play=%uHz dacRate=%uHz(%ux) nsAlpha=%d/16 idle=%s frame=%u gain=%.1f safety=%s maxDac=%u\n",
                 (unsigned)SampleRateHz,
-                (unsigned)DacOutputRateHz,
-                (unsigned)DacOversampleFactor,
-                (int)dacShaper.alphaNum(),
+                (unsigned)DefaultPlaybackRateHz,
+                (unsigned)(DefaultPlaybackRateHz * (1u << initShift)),
+                (unsigned)(1u << initShift),
+                (int)wssPreferredAlphaNum,
                 AudioDsp::dacIdleModeName(activeIdleMode),
                 (unsigned)FrameSamples,
                 micProcessor.gain(),
@@ -485,7 +526,7 @@ void setup() {
   printBenchMenu();
 
 #ifdef YARAANI_AUDIO_LAN_ENABLED
-  AudioLan::begin(SampleRateHz, YARAANI_LM386_CONDITIONING_VERIFIED != 0);
+  AudioLan::begin(SampleRateHz, YARAANI_LM386_CONDITIONING_VERIFIED != 0, DefaultPlaybackRateHz);
 #else
   Serial.println("AudioSecrets.h not found: running in local bench-safe diagnostic mode (no Wi-Fi).");
 #endif
@@ -495,10 +536,13 @@ void runPlaybackStep() {
 #ifdef YARAANI_AUDIO_LAN_ENABLED
   if (!AudioLan::isPlaybackActive()) return;
 
-  // Smart pre-buffer: wait up to 450 ms OR until stream ends OR >= 2.0 s buffered.
-  // Short replies (<= 3.5 s) finish Wi-Fi/TLS transfer completely BEFORE DAC2 powers on,
-  // eliminating concurrent Wi-Fi TX/RX burst noise on VDD3P3_RTC during speech playback!
-  const size_t deepPrebuffer = SampleRateHz * 2;
+  const uint32_t streamRateHz = AudioLan::currentPlaybackRateHz();
+  const uint8_t osrShift = resolveOsrShiftForRate(streamRateHz);
+  const uint32_t targetDacHz = streamRateHz * (1u << osrShift);
+  const uint32_t ticksPerSample = resolveTimerTicks(streamRateHz, osrShift);
+
+  // Smart pre-buffer: wait up to 450 ms OR until stream ends OR >= 1.5 s buffered.
+  const size_t deepPrebuffer = (streamRateHz * 3u) / 2u;
   const uint32_t prebufWaitStart = millis();
   while (AudioLan::isPlaybackActive() &&
          !AudioLan::isPlaybackAbortRequested() &&
@@ -507,8 +551,7 @@ void runPlaybackStep() {
          !AudioDsp::elapsedMs(millis(), prebufWaitStart, 450)) {
     delay(5);
   }
-  // Ensure at least minimal jitter cushion (200 ms) if stream is still arriving slowly
-  const size_t minPrebuffer = SampleRateHz / 5;
+  const size_t minPrebuffer = streamRateHz / 5u;
   while (AudioLan::isPlaybackActive() &&
          !AudioLan::isPlaybackAbortRequested() &&
          AudioLan::playbackBufferedSamples() < minPrebuffer &&
@@ -532,8 +575,8 @@ void runPlaybackStep() {
   vad.resetTurnPreserveNoise();
   clearPreRoll();
 
-  resetIsrTelemetry(false, static_cast<uint8_t>(DacOversampleShift), AudioDsp::NoiseShapedDacMapper::DefaultAlphaNum, 16);
-  timerAlarmWrite(dacTimer, DacTimerTicks, true);
+  resetIsrTelemetry(false, osrShift, wssPreferredAlphaNum, wssPreferredScaleNum);
+  timerAlarmWrite(dacTimer, ticksPerSample, true);
 
   beginDacOutputForPlayback();
 
@@ -542,13 +585,15 @@ void runPlaybackStep() {
   ev.turnId = turnId;
   AudioLan::enqueueUplink(ev, 10);
 
-  Serial.printf("[DAC] playback_start src=wss turn=%lu buffered=%u fullBuf=%s targetDacHz=%u osr=%ux nsAlpha=%d/16 safety=%s maxDac=%u\n",
+  Serial.printf("[DAC] playback_start src=wss turn=%lu inRateHz=%lu buffered=%u fullBuf=%s targetDacHz=%lu osr=%ux nsAlpha=%d/16 scale=%d/16 safety=%s maxDac=%u\n",
                 (unsigned long)turnId,
+                (unsigned long)streamRateHz,
                 (unsigned)initialBuffered,
                 fullyBufferedBeforeStart ? "true" : "false",
-                (unsigned)DacOutputRateHz,
-                (unsigned)DacOversampleFactor,
-                (int)dacShaper.alphaNum(),
+                (unsigned long)targetDacHz,
+                (unsigned)(1u << osrShift),
+                (int)wssPreferredAlphaNum,
+                (int)wssPreferredScaleNum,
                 dacShaper.safetyModeName(),
                 (unsigned)dacShaper.maxLevel());
 
@@ -556,7 +601,6 @@ void runPlaybackStep() {
   isrPlaybackRunning = true;
   timerAlarmEnable(dacTimer);
 
-  // Cooperative wait while hardware timer ISR clocks exact 64 kHz samples to GPIO 26!
   while (!isrPlaybackDone && AudioLan::isPlaybackActive() && !AudioLan::isPlaybackAbortRequested()) {
     delay(5);
   }
@@ -574,9 +618,10 @@ void runPlaybackStep() {
   diagTotalUnderruns += underruns;
   const uint32_t actualDacHz = elapsedUs > 1000 ? static_cast<uint32_t>((uint64_t)ticks * 1000000ULL / elapsedUs) : 0;
 
-  Serial.printf("[DAC] playback_end src=wss turn=%lu targetDacHz=%u actualDacHz=%lu maxTickGapUs=%lu inSamples=%lu dacTicks=%lu underruns=%lu minDac=%u maxDac=%u\n",
+  Serial.printf("[DAC] playback_end src=wss turn=%lu inRateHz=%lu targetDacHz=%lu actualDacHz=%lu maxTickGapUs=%lu inSamples=%lu dacTicks=%lu underruns=%lu minDac=%u maxDac=%u\n",
                 (unsigned long)turnId,
-                (unsigned)DacOutputRateHz,
+                (unsigned long)streamRateHz,
+                (unsigned long)targetDacHz,
                 (unsigned long)actualDacHz,
                 (unsigned long)isrMaxTickGapUs,
                 (unsigned long)inSamples,

@@ -59,6 +59,7 @@ public static partial class SpeechTextFormatter
             text = EcgAbbrevRegex().Replace(text, "electrocardiogram");
             text = SensorNamesRegex().Replace(text, m =>
                 m.Value.StartsWith("MLX", StringComparison.OrdinalIgnoreCase) ? "temperature sensor" : "pulse oximeter sensor");
+            text = BpSlashRegex().Replace(text, "$1 over $2 millimeters of mercury");
             text = NumericRangeRegex().Replace(text, "$1 to $2");
             text = NegativeNumberRegex().Replace(text, "minus $1");
             text = CelsiusRegex().Replace(text, "$1 degrees Celsius");
@@ -71,6 +72,8 @@ public static partial class SpeechTextFormatter
             text = KgPerSqmRegex().Replace(text, "$1 kilograms per square meter");
             text = KilogramUnitRegex().Replace(text, "$1 kilograms");
             text = KcalUnitRegex().Replace(text, "$1 kilocalories");
+            text = MmhgUnitRegex().Replace(text, "$1 millimeters of mercury");
+            text = CmUnitRegex().Replace(text, "$1 centimeters");
         }
         else
         {
@@ -82,6 +85,8 @@ public static partial class SpeechTextFormatter
             text = SensorNamesRegex().Replace(text, m =>
                 m.Value.StartsWith("MLX", StringComparison.OrdinalIgnoreCase) ? "حساس الحرارة" : "حساس النبض والأكسجين");
 
+            // Blood pressure readings (e.g. 120/80 mmHg) BEFORE numeric ranges
+            text = BpSlashRegex().Replace(text, "$1 على $2 مليمتر زئبق");
             // Numeric ranges (including signed bounds like -5-10°C or -10--2°C, excluding ISO dates like 2026-12-26)
             text = NumericRangeRegex().Replace(text, "من $1 إلى $2");
             // Explicit unary negative sign (including at start of text like -2.05°C) BEFORE unit/punctuation cleanup
@@ -95,6 +100,8 @@ public static partial class SpeechTextFormatter
             text = KgPerSqmRegex().Replace(text, "$1 كيلوغرام لكل متر مربع");
             text = KilogramUnitRegex().Replace(text, "$1 كيلوغرام");
             text = KcalUnitRegex().Replace(text, "$1 سعرة حرارية");
+            text = MmhgUnitRegex().Replace(text, "$1 مليمتر زئبق");
+            text = CmUnitRegex().Replace(text, "$1 سنتيمتر");
 
             // Preserve significant leading zeros and long fractional parts without dropping/corrupting digits.
             text = DecimalRegex().Replace(text, m => FormatArabicDecimalForSpeech(m.Groups[1].Value, m.Groups[2].Value));
@@ -258,6 +265,15 @@ public static partial class SpeechTextFormatter
 
     [GeneratedRegex(@"(?<![A-Za-z0-9])(?:bpm|BPM)(?![A-Za-z0-9])")]
     private static partial Regex StandaloneBpmRegex();
+
+    [GeneratedRegex(@"(?<![\dA-Za-z.,])(\d+)\s*/\s*(\d+)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)", RegexOptions.IgnoreCase)]
+    private static partial Regex BpSlashRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)", RegexOptions.IgnoreCase)]
+    private static partial Regex MmhgUnitRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])cm(?![A-Za-z0-9])|سم(?=\s|$|[.،,؛!?؟]))", RegexOptions.IgnoreCase)]
+    private static partial Regex CmUnitRegex();
 
     [GeneratedRegex(@"نبضة\s*/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])")]
     private static partial Regex ArabicBpmSlashRegex();
