@@ -37,7 +37,8 @@ internal static class Program
             TestP27B06UnifiedFullExamination(Path.Combine(tempDir, "p27-b06-full-exam.db"));
             TestP27B07DistanceAndPositioning(Path.Combine(tempDir, "p27-b07-distance.db"));
             TestP27B09ConversationContextAndMemory(Path.Combine(tempDir, "p27-b09-conv.db"));
-            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, HC-SR04 Intelligent Positioning, P27-B09 Arabic/Yemeni Conversation Memory, SQLite restart, and G0 backend fixture tests verified");
+            TestP27B10NaturalArabicSpeechAndProgressiveSegments();
+            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, HC-SR04 Intelligent Positioning, P27-B09 Arabic/Yemeni Conversation Memory, P27-B10 Progressive Speech, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -1042,5 +1043,33 @@ internal static class Program
         Assert(optOut is null, "Opt-out user must persist zero conversation summaries");
 
         Console.WriteLine("[PASS] P27-B09 Yemeni/Arabic historical weight recall, BMI linking, cross-user isolation, relevance gating, and privacy opt-out verified");
+    }
+
+    private static void TestP27B10NaturalArabicSpeechAndProgressiveSegments()
+    {
+        // 1. Time (HH:MM) & meter height formatting without breaking P18-R01 decimal/unit parity
+        var formatted = SpeechTextFormatter.FormatForSpeech(
+            "موعد الفحص الساعة 08:30، والطول 1.70 m، والحرارة 33.5 °C، والنبض 68 bpm، والأكسجين 96%، والوزن 59.30 kg.",
+            "ar");
+        Assert(formatted.Contains("8 و30 دقيقة", StringComparison.Ordinal), $"Expected natural time in '{formatted}'");
+        Assert(formatted.Contains("1 فاصلة 70 متر", StringComparison.Ordinal), $"Expected meters in '{formatted}'");
+        Assert(formatted.Contains("33 فاصلة 5 درجة مئوية", StringComparison.Ordinal), $"Expected temp in '{formatted}'");
+        Assert(formatted.Contains("68 نبضة في الدقيقة", StringComparison.Ordinal), $"Expected bpm in '{formatted}'");
+        Assert(formatted.Contains("96 بالمئة", StringComparison.Ordinal), $"Expected pct in '{formatted}'");
+        Assert(formatted.Contains("59 فاصلة 30 كيلوغرام", StringComparison.Ordinal), $"Expected kg in '{formatted}'");
+
+        // 2. Progressive segmenter splits multi-sentence exam summaries safely without breaking number-unit pairs or decimals
+        var segs = SpeechTextFormatter.SplitProgressiveSegments(formatted, firstMaxChars: 85, maxSegmentChars: 135);
+        Assert(segs.Count >= 2, $"Expected >=2 progressive segments for long exam summary, got {segs.Count}");
+        Assert(segs[0].Length <= 90, $"Segment 0 must stay compact for low TTFA, got {segs[0].Length}");
+        foreach (var seg in segs)
+        {
+            Assert(!seg.TrimEnd().EndsWith("فاصلة", StringComparison.Ordinal), $"Segment must never end on 'فاصلة': '{seg}'");
+            Assert(!char.IsDigit(seg.TrimEnd()[^1]), $"Segment must never split number from its unit: '{seg}'");
+        }
+        var joined = string.Join(" ", segs);
+        Assert(joined.Contains("59 فاصلة 30 كيلوغرام", StringComparison.Ordinal), "No trailing measurement may be lost across segments");
+
+        Console.WriteLine("[PASS] P27-B10 Arabic time/meter formatting and progressive segment integrity verified");
     }
 }

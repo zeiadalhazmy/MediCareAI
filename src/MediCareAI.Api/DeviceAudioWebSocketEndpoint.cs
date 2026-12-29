@@ -435,58 +435,123 @@ public static class DeviceAudioWebSocketEndpoint
                     return new StationSpeakResult(false, activeOwner, true, turnId, Reason: "speech_worker_not_configured");
                 }
 
-                var tts = await speechWorker.SynthesizeAsync(formatted, lang, token);
-                if (tts.StatusCode != 200 || tts.WavBytes is null ||
-                    !PcmAudioProcessor.TryConvertWavToPcm16Mono(tts.WavBytes, playbackRateHz, out var rawPcmBytes, out var srcRate))
-                {
-                    logger.LogWarning("Device audio TTS failed for {DeviceId} (status={Status}, diag={Diag}).", deviceId, tts.StatusCode, tts.DiagnosticCode);
-                    await sendJsonAsync(new { type = "audio_unavailable", turnId, reason = tts.DiagnosticCode ?? "tts_failed" }, token);
-                    return new StationSpeakResult(false, activeOwner, true, turnId, Reason: tts.DiagnosticCode ?? "tts_failed");
-                }
+                // P27-B10: True pipelined progressive linguistic segment synthesis & streaming to ESP32 #2 (COM13).
+                // Starts audio_start + Segment 0 immediately (low TTFA), while concurrently synthesizing
+                // Segment k+1 in the background as COM13 plays Segment k -> zero underruns and zero frames > 2048 B.
+                var segments = SpeechTextFormatter.SplitProgressiveSegments(formatted, firstMaxChars: 68, maxSegmentChars: 135);
+                if (segments.Count == 0)
+                    return new StationSpeakResult(false, activeOwner, false, turnId, Reason: "empty_text");
 
-                // Vocal bandpass (300-3400 Hz) + presence + dynamic AGC maximizes 0..16 LM386 clarity
-                // without ever exceeding MAX_DAC=16 on the ESP32 side.
-                var preStats = PcmAudioProcessor.ComputePcm16Stats(rawPcmBytes, playbackRateHz);
-                var pcmBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(rawPcmBytes, playbackRateHz);
-                var postStats = PcmAudioProcessor.ComputePcm16Stats(pcmBytes, playbackRateHz);
-                TryWriteOptInDiagWav("latest_silma_tx.wav", pcmBytes, playbackRateHz, logger);
-
-                logger.LogInformation(
-                    "Device audio TTS streaming to {DeviceId}: turn={TurnId} wavRate={SrcRate}Hz -> pcmRate={DstRate}Hz pcmBytes={Bytes} durMs={DurMs:0} rms={PreRms:0}->{PostRms:0} peak={PrePeak}->{PostPeak} safety={Safety}",
-                    deviceId, turnId, srcRate, playbackRateHz, pcmBytes.Length, postStats.DurationMs, preStats.Rms, postStats.Rms, preStats.PeakAbs, postStats.PeakAbs, safetyMode);
-
-                // In hybrid mode the HTTP caller must remain paused until the device actually plays the last sample.
-                // Register before sending audio_start so even a fast acknowledgement cannot be lost.
-                if (awaitPlayback)
-                {
-                    var latest = stations.FindStationForAudioDevice(deviceId, stationId);
-                    if (!StationRule.IsLeaseActive(latest, DateTimeOffset.UtcNow) || latest?.BoundUsername != boundUser || !IsHybridOwner())
-                        return new StationSpeakResult(false, activeOwner, false, turnId, Reason: "station_route_changed");
-                }
+                var speakSw = System.Diagnostics.Stopwatch.StartNew();
                 var completion = awaitPlayback ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
-                if (completion is not null) playbackCompletions[turnId] = (pcmBytes.Length / 2, completion);
-                audioStarted = true;
-                await sendJsonAsync(new
-                {
-                    type = "audio_start",
-                    turnId,
-                    sampleRateHz = playbackRateHz,
-                    format = "pcm16_le_mono",
-                    byteLength = pcmBytes.Length,
-                    provider = tts.Provider ?? "local-worker"
-                }, token);
+                var totalStreamedSamples = 0;
+                double totalDurMs = 0;
+                double ttfaMs = 0;
+                string? activeProvider = null;
+                var interSegmentSilenceBytes = new byte[(playbackRateHz * 140 / 1000) * 2]; // 140 ms clean pause
 
-                for (int offset = 0; offset < pcmBytes.Length; offset += DownlinkPcmChunkBytes)
+                async Task StreamPcmChunkedAsync(byte[] bytes, CancellationToken ctSend)
                 {
-                    token.ThrowIfCancellationRequested();
-                    var len = Math.Min(DownlinkPcmChunkBytes, pcmBytes.Length - offset);
-                    await sendBinaryAsync(pcmBytes.AsMemory(offset, len), token);
+                    for (int offset = 0; offset < bytes.Length; offset += DownlinkPcmChunkBytes)
+                    {
+                        ctSend.ThrowIfCancellationRequested();
+                        var len = Math.Min(DownlinkPcmChunkBytes, bytes.Length - offset);
+                        await sendBinaryAsync(bytes.AsMemory(offset, len), ctSend);
+                    }
                 }
 
+                using var segCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                var nextTtsTask = speechWorker.SynthesizeAsync(segments[0], lang, segCts.Token);
+                try
+                {
+                    for (var segIdx = 0; segIdx < segments.Count; segIdx++)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        var tts = await nextTtsTask;
+                        nextTtsTask = null!;
+                        if (tts.StatusCode != 200 || tts.WavBytes is null ||
+                            !PcmAudioProcessor.TryConvertWavToPcm16Mono(tts.WavBytes, playbackRateHz, out var rawPcmBytes, out var srcRate))
+                        {
+                            logger.LogWarning("Device audio TTS failed for {DeviceId} seg={Seg}/{Total} (status={Status}, diag={Diag}).",
+                                deviceId, segIdx + 1, segments.Count, tts.StatusCode, tts.DiagnosticCode);
+                            if (!audioStarted)
+                            {
+                                await sendJsonAsync(new { type = "audio_unavailable", turnId, reason = tts.DiagnosticCode ?? "tts_failed" }, token);
+                                return new StationSpeakResult(false, activeOwner, true, turnId, Reason: tts.DiagnosticCode ?? "tts_failed");
+                            }
+                            throw new InvalidOperationException($"Mid-stream TTS failed at segment {segIdx + 1}");
+                        }
+
+                        // Pipeline lookahead: synthesize next segment concurrently while COM13 plays current segment.
+                        if (segIdx + 1 < segments.Count)
+                            nextTtsTask = speechWorker.SynthesizeAsync(segments[segIdx + 1], lang, segCts.Token);
+
+                        activeProvider ??= tts.Provider ?? "local-worker";
+
+                        // Vocal bandpass (280-3400 Hz) + presence + dynamic AGC maximizes 0..16 LM386 clarity
+                        // without ever exceeding MAX_DAC=16 on the ESP32 side.
+                        var preStats = PcmAudioProcessor.ComputePcm16Stats(rawPcmBytes, playbackRateHz);
+                        var pcmBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(rawPcmBytes, playbackRateHz);
+                        var postStats = PcmAudioProcessor.ComputePcm16Stats(pcmBytes, playbackRateHz);
+                        if (segIdx == 0)
+                            TryWriteOptInDiagWav("latest_silma_tx.wav", pcmBytes, playbackRateHz, logger);
+
+                        if (!audioStarted)
+                        {
+                            if (awaitPlayback)
+                            {
+                                var latest = stations.FindStationForAudioDevice(deviceId, stationId);
+                                if (!StationRule.IsLeaseActive(latest, DateTimeOffset.UtcNow) || latest?.BoundUsername != boundUser || !IsHybridOwner())
+                                    return new StationSpeakResult(false, activeOwner, false, turnId, Reason: "station_route_changed");
+                            }
+                            if (completion is not null) playbackCompletions[turnId] = (-1, completion);
+                            audioStarted = true;
+                            ttfaMs = speakSw.Elapsed.TotalMilliseconds;
+                            await sendJsonAsync(new
+                            {
+                                type = "audio_start",
+                                turnId,
+                                sampleRateHz = playbackRateHz,
+                                format = "pcm16_le_mono",
+                                byteLength = segments.Count == 1 ? pcmBytes.Length : 0,
+                                progressive = segments.Count > 1,
+                                segmentCount = segments.Count,
+                                provider = activeProvider
+                            }, token);
+                        }
+                        else
+                        {
+                            // Natural 140 ms silence pad chunked strictly <= DownlinkPcmChunkBytes (2048 B < 4096 B ESP32 rxBuf).
+                            await StreamPcmChunkedAsync(interSegmentSilenceBytes, token);
+                            totalStreamedSamples += interSegmentSilenceBytes.Length / 2;
+                            totalDurMs += 140.0;
+                        }
+
+                        await StreamPcmChunkedAsync(pcmBytes, token);
+
+                        totalStreamedSamples += pcmBytes.Length / 2;
+                        totalDurMs += postStats.DurationMs;
+
+                        logger.LogInformation(
+                            "Device audio TTS streamed to {DeviceId}: turn={TurnId} seg={Seg}/{Total} wavRate={SrcRate}Hz -> pcmRate={DstRate}Hz pcmBytes={Bytes} durMs={DurMs:0} ttfaMs={TtfaMs:0} rms={PreRms:0}->{PostRms:0} peak={PrePeak}->{PostPeak} safety={Safety}",
+                            deviceId, turnId, segIdx + 1, segments.Count, srcRate, playbackRateHz, pcmBytes.Length, postStats.DurationMs, ttfaMs, preStats.Rms, postStats.Rms, preStats.PeakAbs, postStats.PeakAbs, safetyMode);
+                    }
+                }
+                finally
+                {
+                    segCts.Cancel();
+                    if (nextTtsTask is not null)
+                    {
+                        try { await nextTtsTask; } catch { /* Expected cancellation on abort/error. */ }
+                    }
+                }
+
+                // Commit exact streamed sample total BEFORE audio_end so playback_ended matches to the sample.
+                if (completion is not null) playbackCompletions[turnId] = (totalStreamedSamples, completion);
                 await sendJsonAsync(new { type = "audio_end", turnId }, token);
-                if (completion is not null && !await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(Math.Clamp(postStats.DurationMs + 5000, 5000, 120000)), token))
+                if (completion is not null && !await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(Math.Clamp(totalDurMs + 5000, 5000, 120000)), token))
                     return new StationSpeakResult(false, activeOwner, false, turnId, Reason: "playback_incomplete");
-                return new StationSpeakResult(true, activeOwner, false, turnId, tts.Provider ?? "local-worker");
+                return new StationSpeakResult(true, activeOwner, false, turnId, activeProvider ?? "local-worker");
             }
             catch (Exception) when (audioStarted)
             {

@@ -178,6 +178,7 @@ async def recv_until(ws, target_types, timeout=6.0):
         rem = max(0.1, deadline - time.monotonic())
         msg = await asyncio.wait_for(ws.recv(), timeout=rem)
         if isinstance(msg, bytes):
+            assert len(msg) <= 2048, f"ESP32 rxBuf guard violated: binary WS frame {len(msg)}B > 2048B"
             binary_bytes += len(msg)
         else:
             ev = json.loads(msg)
@@ -266,8 +267,14 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
         evs, pcm_bytes = await recv_until(ws, {"audio_end"})
         captions = [e["text"] for e in evs if e.get("type") == "reply_caption"]
         assert any("الطوارئ" in c for c in captions), f"Expected Arabic emergency caption, got {captions}"
-        # 120 ms @ 8 kHz 16-bit mono = 1920 bytes (decimated from 24 kHz mock WAV)
-        assert pcm_bytes == 1920, f"Expected 1920 resampled 8kHz PCM bytes, got {pcm_bytes}"
+        # P27-B10: Multi-sentence emergency reply streams progressively in clean linguistic segments
+        # (120 ms @ 8 kHz = 1920 B per mock segment + 140 ms @ 8 kHz = 2240 B inter-segment pause)
+        audio_starts = [e for e in evs if e.get("type") == "audio_start"]
+        assert len(audio_starts) == 1, f"Expected single audio_start frame, got {audio_starts}"
+        seg_count = int(audio_starts[0].get("segmentCount") or 1)
+        expected_pcm = seg_count * 1920 + max(0, seg_count - 1) * 2240
+        assert seg_count >= 2 and audio_starts[0].get("progressive") is True, f"Expected progressive multi-segment emergency stream, got {audio_starts[0]}"
+        assert pcm_bytes == expected_pcm, f"Expected {expected_pcm} resampled 8kHz progressive PCM bytes ({seg_count} segs), got {pcm_bytes}"
 
         # 3b. Unbound personal query must NOT reveal any user data
         await ws.send(json.dumps({"type": "text_turn", "text": "كيف كانت نتيجة الفحص؟"}))
@@ -311,7 +318,11 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
         await ws.send(json.dumps({"type": "speech_end"}))
         evs, pcm_bytes = await recv_until(ws, {"audio_end"})
         assert speech_state.stt_payload_sizes[-1] == 6400, f"Expected 16 kHz resampled 6400B STT input, got {speech_state.stt_payload_sizes[-1]}"
-        assert pcm_bytes == 1920, f"Expected 1920B resampled 8 kHz downlink PCM, got {pcm_bytes}"
+        audio_starts_5 = [e for e in evs if e.get("type") == "audio_start"]
+        assert len(audio_starts_5) == 1
+        seg_count_5 = int(audio_starts_5[0].get("segmentCount") or 1)
+        expected_pcm_5 = seg_count_5 * 1920 + max(0, seg_count_5 - 1) * 2240
+        assert pcm_bytes == expected_pcm_5, f"Expected {expected_pcm_5}B resampled 8 kHz downlink PCM ({seg_count_5} segs), got {pcm_bytes}"
 
         # 6. Voice exam command starts owned temperature exam on yaraani-sensor-01 + sends suspend_mic!
         await ws.send(json.dumps({"type": "text_turn", "text": "اشتي أقيس حرارتي"}))

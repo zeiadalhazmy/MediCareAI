@@ -57,6 +57,13 @@ function formatArabicDecimalForSpeech(whole, frac) {
   return `${whole} فاصلة ${frac}`;
 }
 
+function formatArabicTimeForSpeech(hourStr, minStr) {
+  const h = Number.parseInt(hourStr, 10);
+  const m = Number.parseInt(minStr, 10);
+  if (h < 0 || h > 23 || m < 0 || m > 59) return `${hourStr}:${minStr}`;
+  return m === 0 ? `${h} تمامًا` : `${h} و${m} دقيقة`;
+}
+
 export function detectSpokenLang(text) {
   const s = String(text ?? '');
   if (ARABIC_CHAR_RE.test(s)) return 'ar-SA';
@@ -125,6 +132,7 @@ export function formatTextForSpeech(rawText, lang = null) {
       .replace(/(?<![A-Za-z0-9])MLX90614(?![A-Za-z0-9])/gi, 'حساس الحرارة')
       .replace(/(?<![A-Za-z0-9])MAX30100(?![A-Za-z0-9])/gi, 'حساس النبض والأكسجين')
       .replace(/(?<![\dA-Za-z.,])(\d+)\s*\/\s*(\d+)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)/gi, '$1 على $2 مليمتر زئبق')
+      .replace(/(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)/g, (_m, h, mi) => formatArabicTimeForSpeech(h, mi))
       .replace(/(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)/g, 'من $1 إلى $2')
       .replace(/(?<![\dA-Za-z.,])(?<!\d-)-(\d+(?:\.\d+)?)/g, 'سالب $1')
       .replace(/(\d+(?:\.\d+)?)\s*(?:°\s*[Cc]|℃|م°|(?<![A-Za-z])C(?![A-Za-z0-9]))/g, '$1 درجة مئوية')
@@ -138,6 +146,7 @@ export function formatTextForSpeech(rawText, lang = null) {
       .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])/gi, '$1 سعرة حرارية')
       .replace(/(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)/gi, '$1 مليمتر زئبق')
       .replace(/(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])cm(?![A-Za-z0-9])|سم(?=\s|$|[.،,؛!?؟]))/gi, '$1 سنتيمتر')
+      .replace(/(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9/])m(?![A-Za-z0-9/²^])/g, '$1 متر')
       .replace(/(?<![A-Za-z0-9])(\d+)\.(\d+)(?![A-Za-z0-9])/g, (_m, whole, frac) => formatArabicDecimalForSpeech(whole, frac));
   }
 

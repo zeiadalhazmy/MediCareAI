@@ -87,6 +87,8 @@ public static partial class SpeechTextFormatter
 
             // Blood pressure readings (e.g. 120/80 mmHg) BEFORE numeric ranges
             text = BpSlashRegex().Replace(text, "$1 على $2 مليمتر زئبق");
+            // Clock Times (HH:MM, e.g. 08:30) BEFORE numeric ranges (ISO dates kept intact for P18-R01 parity)
+            text = ClockTimeRegex().Replace(text, m => FormatArabicTimeForSpeech(m.Groups[1].Value, m.Groups[2].Value));
             // Numeric ranges (including signed bounds like -5-10°C or -10--2°C, excluding ISO dates like 2026-12-26)
             text = NumericRangeRegex().Replace(text, "من $1 إلى $2");
             // Explicit unary negative sign (including at start of text like -2.05°C) BEFORE unit/punctuation cleanup
@@ -102,6 +104,7 @@ public static partial class SpeechTextFormatter
             text = KcalUnitRegex().Replace(text, "$1 سعرة حرارية");
             text = MmhgUnitRegex().Replace(text, "$1 مليمتر زئبق");
             text = CmUnitRegex().Replace(text, "$1 سنتيمتر");
+            text = MeterUnitRegex().Replace(text, "$1 متر");
 
             // Preserve significant leading zeros and long fractional parts without dropping/corrupting digits.
             text = DecimalRegex().Replace(text, m => FormatArabicDecimalForSpeech(m.Groups[1].Value, m.Groups[2].Value));
@@ -188,6 +191,121 @@ public static partial class SpeechTextFormatter
         return $"{whole} فاصلة {frac}";
     }
 
+    private static string FormatArabicTimeForSpeech(string hourStr, string minStr)
+    {
+        if (!int.TryParse(hourStr, out var h) || h is < 0 or > 23 || !int.TryParse(minStr, out var m) || m is < 0 or > 59)
+            return $"{hourStr}:{minStr}";
+        return m == 0 ? $"{h} تمامًا" : $"{h} و{m} دقيقة";
+    }
+
+    /// <summary>
+    /// Splits speech-formatted text into natural, complete linguistic segments suitable for
+    /// progressive TTS synthesis and playback without cutting words, decimals, or number-unit pairs.
+    /// </summary>
+    public static IReadOnlyList<string> SplitProgressiveSegments(
+        string formattedText,
+        int firstMaxChars = 90,
+        int maxSegmentChars = 145)
+    {
+        if (string.IsNullOrWhiteSpace(formattedText)) return [];
+        var trimmed = formattedText.Trim();
+        if (trimmed.Length <= firstMaxChars) return [trimmed];
+
+        var rawSentences = new List<string>();
+        var sb = new StringBuilder();
+        for (var i = 0; i < trimmed.Length; i++)
+        {
+            var c = trimmed[i];
+            sb.Append(c);
+            var isEnd = c is '.' or '!' or '?' or '؟' or '؛' or '\n';
+            if (c == '.' && i > 0 && i + 1 < trimmed.Length && char.IsDigit(trimmed[i - 1]) && char.IsDigit(trimmed[i + 1]))
+                isEnd = false;
+            if (isEnd)
+            {
+                var s = sb.ToString().Trim();
+                if (s.Length > 0) rawSentences.Add(s);
+                sb.Clear();
+            }
+        }
+        var tail = sb.ToString().Trim();
+        if (tail.Length > 0) rawSentences.Add(tail);
+
+        var result = new List<string>();
+        foreach (var sentence in rawSentences)
+        {
+            var limit = result.Count == 0 ? firstMaxChars : maxSegmentChars;
+            if (sentence.Length <= limit)
+            {
+                // Merge tiny trailing fragments (< 24 chars) so SILMA never synthesizes a rushed mini-clip,
+                // EXCEPT keep Segment 0 compact so Time-To-First-Audio stays low.
+                if (result.Count > 1 && sentence.Length < 24 && result[^1].Length + 1 + sentence.Length <= maxSegmentChars)
+                    result[^1] = result[^1] + " " + sentence;
+                else
+                    result.Add(sentence);
+                continue;
+            }
+
+            var remaining = sentence;
+            while (remaining.Length > limit)
+            {
+                var slice = remaining[..limit];
+                var cut = -1;
+                // Prefer natural Arabic clause boundaries (، / , / :) while protecting numbers & "فاصلة"
+                for (var i = slice.Length - 1; i >= Math.Max(22, limit / 3); i--)
+                {
+                    var ch = slice[i];
+                    if (ch is not ('،' or ',' or ':')) continue;
+                    if (ch == ',' && i > 0 && char.IsDigit(slice[i - 1]) && i + 1 < remaining.Length && char.IsDigit(remaining[i + 1]))
+                        continue;
+                    if (EndsWithIncompleteNumericPhrase(slice.AsSpan(0, i)))
+                        continue;
+                    cut = i + 1;
+                    break;
+                }
+                if (cut < 0)
+                {
+                    for (var i = slice.Length - 1; i >= Math.Max(22, limit / 3); i--)
+                    {
+                        if (!char.IsWhiteSpace(slice[i])) continue;
+                        if (EndsWithIncompleteNumericPhrase(slice.AsSpan(0, i)))
+                            continue;
+                        cut = i;
+                        break;
+                    }
+                }
+                if (cut < 12) cut = limit;
+                var piece = remaining[..cut].Trim();
+                if (piece.Length > 0) result.Add(piece);
+                remaining = remaining[cut..].TrimStart(' ', '،', ',', ':');
+                limit = maxSegmentChars;
+            }
+            if (remaining.Length > 0)
+            {
+                if (result.Count > 0 && remaining.Length < 24 && result[^1].Length + 1 + remaining.Length <= maxSegmentChars + 24)
+                    result[^1] = result[^1] + " " + remaining;
+                else
+                    result.Add(remaining);
+            }
+        }
+
+        result.RemoveAll(s => !s.Any(char.IsLetterOrDigit));
+        return result;
+    }
+
+    private static bool EndsWithIncompleteNumericPhrase(ReadOnlySpan<char> span)
+    {
+        var t = span.TrimEnd();
+        if (t.Length == 0) return true;
+        var last = t[^1];
+        if (char.IsDigit(last) || last is '°' or '%' or '/' or '-' or '.')
+            return true;
+        return t.EndsWith("فاصلة", StringComparison.Ordinal)
+            || t.EndsWith("سالب", StringComparison.Ordinal)
+            || t.EndsWith("صفر", StringComparison.Ordinal)
+            || t.EndsWith("من", StringComparison.Ordinal)
+            || t.EndsWith("إلى", StringComparison.Ordinal);
+    }
+
     [GeneratedRegex(@"<think>[\s\S]*?</think>", RegexOptions.IgnoreCase)]
     private static partial Regex ThinkRegex();
 
@@ -272,8 +390,14 @@ public static partial class SpeechTextFormatter
     [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)", RegexOptions.IgnoreCase)]
     private static partial Regex MmhgUnitRegex();
 
+    [GeneratedRegex(@"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)")]
+    private static partial Regex ClockTimeRegex();
+
     [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])cm(?![A-Za-z0-9])|سم(?=\s|$|[.،,؛!?؟]))", RegexOptions.IgnoreCase)]
     private static partial Regex CmUnitRegex();
+
+    [GeneratedRegex(@"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9/])m(?![A-Za-z0-9/²^])")]
+    private static partial Regex MeterUnitRegex();
 
     [GeneratedRegex(@"نبضة\s*/\s*(?:دقيقة|د)(?=\s|$|[.،,؛!?؟])")]
     private static partial Regex ArabicBpmSlashRegex();

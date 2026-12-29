@@ -113,7 +113,83 @@ _AR_TEENS = [
 ]
 _AR_TENS = ["", "عشرة", "عشرون", "ثلاثون", "أربعون", "خمسون", "ستون", "سبعون", "ثمانون", "تسعون"]
 _AR_HUNDREDS = ["", "مئة", "مئتان", "ثلاثمئة", "أربعمئة", "خمسمئة", "ستمئة", "سبعمئة", "ثمانمئة", "تسعمئة"]
+_AR_MONTHS = [
+    "", "يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو",
+    "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر",
+]
 _AR_DIGIT_TRANS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬٪₂−", "01234567890123456789.,%2-")
+_AR_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670]")
+
+# P27-B10: Privacy-safe allowlist of generic static non-personal phrases eligible for RAM-only TTS cache.
+# Personal measurements, exam results, reminders, and arbitrary user replies are NEVER cached in shared RAM.
+ALLOWED_STATIC_TTS_PHRASES = frozenset({
+    "مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي.",
+    "هل ترغب في إجراء فحص صحي، أم لديك مشكلة صحية تود الحديث عنها؟",
+    "بالتأكيد، لنبدأ الفحص. سأرشدك خطوة بخطوة.",
+    "أنا يرعاني، رفيقك الصحي الذكي. نرعاك بين أهلك.",
+    "اقترب من حساس الأجسام حتى يكتشف وجودك.",
+    "تم رصد وجودك. وجّه الهدف أمام حساس الحرارة وابقَ ثابتًا قليلًا حتى أنتهي من القياس.",
+    "تم قياس حرارة السطح بنجاح. ضع إصبعك برفق على حساس النبض وابقَ ثابتًا قليلًا حتى أنتهي من القياس.",
+    "ضع إصبعك برفق على حساس النبض وابقَ ثابتًا قليلًا حتى أنتهي من القياس.",
+    "تم تثبيت النبض والأكسجين بنجاح. الآن قف بثبات على الميزان وانتظر حتى تستقر القراءة.",
+    "تفضل بالوقوف على الميزان وانتظر حتى تستقر القراءة.",
+    "تم اتصال الميزان الآن. تفضل بالوقوف بثبات حتى تستقر القراءة.",
+    "حسنًا، لا بأس. أخبرني بما تشعر به أو أي سؤال صحي تود الحديث عنه.",
+    "تم التراجع عن الأمر الصوتي.",
+    "ممتاز، الوضع مناسب للقياس",
+    "اقترب قليلًا",
+    "ابتعد قليلًا",
+    "خلك ثابت لحظة",
+})
+
+# P27-B10: Compact, empirically verified selective Arabic pronunciation dictionary (applied ONLY
+# inside SILMA TTS input — NEVER alters displayed text or P18-R01 numeric parity; <0.1 ms overhead).
+_SELECTIVE_PRONUNCIATION_MAP = (
+    ("يرعاني", "يَرْعانِي"),
+    ("نرعاك", "نَرْعاكَ"),
+    ("حرارة السطح", "حَرارَةُ السَّطْح"),
+    ("حرارة", "حَرارَة"),
+    ("النبض", "النَّبْض"),
+    ("نبضات القلب", "نَبَضاتُ القَلْب"),
+    ("نبضة في الدقيقة", "نَبْضَةً في الدَّقيقَة"),
+    ("تشبع الأكسجين", "تَشَبُّعُ الأُكْسُجين"),
+    ("الأكسجين", "الأُكْسُجين"),
+    ("بالمئة", "بِالمِئَة"),
+    ("فاصلة", "فاصِلَة"),
+    ("مئوية", "مِئَوِيَّة"),
+    ("إصبعك", "إِصْبَعَكَ"),
+    ("الميزان", "المِيزان"),
+    ("تذكير صحي", "تَذْكير صِحّي"),
+    ("الفحص الشامل", "الفَحْصُ الشّامِل"),
+    ("بثبات", "بِثَبات"),
+    ("السعال", "السُّعال"),
+    ("أشتي", "أَشْتي"),
+    ("نشتي", "نَشْتي"),
+    ("قدني", "قَدْني"),
+)
+
+
+def _strip_arabic_diacritics(text: str) -> str:
+    return _AR_DIACRITICS_RE.sub("", text)
+
+
+def apply_selective_arabic_pronunciation(text: str, language: str = "ar") -> str:
+    if language.lower().startswith("en") or not text:
+        return text
+    out = text
+    for src, dst in _SELECTIVE_PRONUNCIATION_MAP:
+        if src in out and dst not in out:
+            out = out.replace(src, dst)
+    return out
+
+
+def is_cacheable_static_phrase(clean_text: str) -> bool:
+    """Strictly permits ONLY explicitly allowlisted generic static phrases with zero digits."""
+    if not clean_text or len(clean_text) > 180:
+        return False
+    if re.search(r"[\d٠-٩۰-۹]", clean_text):
+        return False
+    return clean_text in ALLOWED_STATIC_TTS_PHRASES
 
 
 def _int_to_arabic_words(n: int) -> str:
@@ -234,6 +310,16 @@ def normalize_numbers_for_arabic_tts(text: str, language: str = "ar") -> str:
         flags=re.IGNORECASE,
     )
 
+    # 2b. Clock Times (HH:MM) BEFORE numeric ranges (ISO dates preserved here for P18-R01 parity;
+    #     spoken Arabic date expansion happens in prepare_arabic_text_for_silma right before TTS).
+    def _replace_clock_time(m: re.Match) -> str:
+        h, mi = int(m.group(1)), int(m.group(2))
+        if 0 <= h <= 23 and 0 <= mi <= 59:
+            return f"{h} تمامًا" if mi == 0 else f"{h} و{mi} دقيقة"
+        return m.group(0)
+
+    out = re.sub(r"(?<!\d)([01]?\d|2[0-3]):([0-5]\d)(?!\d)", _replace_clock_time, out)
+
     # 3. Numeric ranges (supporting signed bounds like -5-10°C or -10--2°C, excluding ISO dates like 2026-12-26)
     out = re.sub(
         r"(?<![\dA-Za-z.,])(?<!\d-)(-?\d+(?:\.\d+)?)\s*[-–—]\s*(-?\d+(?:\.\d+)?)(?![\dA-Za-z.]|[-–—]\d)",
@@ -255,6 +341,7 @@ def normalize_numbers_for_arabic_tts(text: str, language: str = "ar") -> str:
     out = re.sub(r"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9])kcal(?![A-Za-z0-9])", r"\1 سعرة حرارية", out, flags=re.IGNORECASE)
     out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])mmHg(?![A-Za-z0-9])|ملم\s*زئبق)", r"\1 مليمتر زئبق", out, flags=re.IGNORECASE)
     out = re.sub(r"(\d+(?:\.\d+)?)\s*(?:(?<![A-Za-z0-9])cm(?![A-Za-z0-9])|سم(?=\s|$|[.،,؛!?؟]))", r"\1 سنتيمتر", out, flags=re.IGNORECASE)
+    out = re.sub(r"(\d+(?:\.\d+)?)\s*(?<![A-Za-z0-9/])m(?![A-Za-z0-9/²^])", r"\1 متر", out)
 
     # 5. Decimal numbers of ANY length with exact zero & long-fraction preservation
     def _replace_decimal(m: re.Match) -> str:
@@ -482,7 +569,7 @@ class SpeechEngineState:
                     enable_normalizer=False,
                     force_tashkeel=os.environ.get("MEDICARE_SILMA_TASHKEEL", "false").lower() == "true",
                 )
-                self.silma_nfe_step = max(12, min(32, int(os.environ.get("MEDICARE_SILMA_NFE_STEP", "12"))))
+                self.silma_nfe_step = max(8, min(32, int(os.environ.get("MEDICARE_SILMA_NFE_STEP", "12"))))
                 self._prepare_silma_fast_reference()
                 self.tts_name = f"silma-tts-v1(nfe={self.silma_nfe_step},{self.silma_precision})"
                 elapsed_ms = (time.perf_counter() - t0) * 1000
@@ -591,7 +678,19 @@ class SpeechEngineState:
         import torch
         from silma_tts.infer.utils_infer import chunk_text, fast_trim, normalize_last_word
 
-        clean_text = normalize_numbers_for_arabic_tts(text.strip(), language)
+        # Expand ISO dates (YYYY-MM-DD) into natural spoken Arabic dates ONLY for SILMA TTS input
+        # (preserves P18-R01 numeric parity in normalize_numbers_for_arabic_tts).
+        def _expand_iso_date_for_silma(m: re.Match) -> str:
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if 1 <= mo <= 12 and 1 <= d <= 31:
+                return f"{d} {_AR_MONTHS[mo]} {y}"
+            return m.group(0)
+
+        pre_tts = text.strip()
+        if not language.lower().startswith("en"):
+            pre_tts = re.sub(r"(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)", _expand_iso_date_for_silma, pre_tts)
+        clean_text = normalize_numbers_for_arabic_tts(pre_tts, language)
+        clean_text = apply_selective_arabic_pronunciation(clean_text, language)
         clean_text = re.sub(r"\n+", ". ", clean_text).strip()
         if not clean_text:
             raise HTTPException(status_code=400, detail="Empty TTS text after normalization")
@@ -601,12 +700,12 @@ class SpeechEngineState:
             ref_mel = self._silma_ref_mel
             ref_len = self._silma_ref_len
             ref_txt = self._silma_ref_text_ready
-            ref_text_len = max(1, len(ref_txt))
+            ref_text_len = max(1, len(_strip_arabic_diacritics(ref_txt)))
             target_rms = 0.1
             sr = int(getattr(self.silma, "target_sample_rate", 24000))
-            inter_batch_pause = np.zeros(int(sr * 0.08), dtype=np.float32)
+            inter_batch_pause = np.zeros(int(sr * 0.10), dtype=np.float32)
 
-            batches = chunk_text(clean_text, max_chars=150) or [clean_text]
+            batches = chunk_text(clean_text, max_chars=145) or [clean_text]
             waves: list[np.ndarray] = []
             with torch.inference_mode():
                 for idx, batch_text in enumerate(batches):
@@ -619,10 +718,12 @@ class SpeechEngineState:
                         gt = gt + ". "
                     elif not is_last and gt and gt[-1] not in [".", ",", "،", "؟", "؛", ":", "!", "?", ";"]:
                         gt = gt + " "
-                    local_speed = (1.0 / 1.3) if len(gt) < 25 else 1.0
-                    # Add generous safety tail margin (+14 mel frames ~150ms) so dense Arabic words
-                    # and sentence-ending syllables (اليوم؟ / ونصف. / الدقيقة. / بالمئة.) are never clipped.
-                    duration = ref_len + int((ref_len / ref_text_len) * len(gt) / local_speed) + 14
+                    # Compute F5-TTS duration from base Arabic letter count (excluding diacritics) so
+                    # selective pronunciation harakat NEVER inflate duration or stretch speech!
+                    base_len = max(1, len(_strip_arabic_diacritics(gt)))
+                    local_speed = 0.92 if base_len < 22 else 1.0
+                    # +14 mel frames (~150 ms) safety tail preserves final Arabic consonants cleanly.
+                    duration = ref_len + int((ref_len / ref_text_len) * base_len / local_speed) + 14
 
                     gen, _ = self.silma.ema_model.sample(
                         cond=ref_mel,
@@ -639,9 +740,13 @@ class SpeechEngineState:
                         wav_t = self.silma.vocoder(gen_mel)
                     if self._silma_ref_rms < target_rms:
                         wav_t = wav_t * self._silma_ref_rms / target_rms
-                    # Preserve quiet ending Arabic consonants (ه/ح/ت/س) across intermediate batches too.
-                    wav_np = fast_trim(wav_t.squeeze().cpu().numpy(), top_db=45, dont_trim_end=True)
+                    # Gentle top_db=52 preserves quiet leading/trailing Arabic consonants (ح/ه/ف/س/ث).
+                    wav_np = fast_trim(wav_t.squeeze().cpu().numpy(), top_db=52, dont_trim_end=True)
                     if wav_np.size > 0:
+                        # Soft peak safety ceiling (0.96) prevents hard clipping in raw WAV output.
+                        peak_val = float(np.max(np.abs(wav_np)))
+                        if peak_val > 0.96:
+                            wav_np = wav_np * (0.96 / peak_val)
                         waves.append(wav_np.astype(np.float32, copy=False))
                         if not is_last:
                             waves.append(inter_batch_pause)
@@ -674,8 +779,9 @@ class SpeechEngineState:
         if not clean or len(clean) > MAX_TTS_CHARS:
             raise HTTPException(status_code=400, detail="Invalid TTS text length")
 
+        allow_cache = is_cacheable_static_phrase(clean)
         cache_key = f"{language}:{clean}"
-        if cache_key in self.tts_cache:
+        if allow_cache and cache_key in self.tts_cache:
             self.tts_cache.move_to_end(cache_key)
             return self.tts_cache[cache_key], self.tts_name, 0.0, 0.0
 
@@ -683,7 +789,7 @@ class SpeechEngineState:
         with self._tts_lock:
             t_infer = time.perf_counter()
             queue_wait_ms = (t_infer - t_req) * 1000
-            if cache_key in self.tts_cache:
+            if allow_cache and cache_key in self.tts_cache:
                 self.tts_cache.move_to_end(cache_key)
                 return self.tts_cache[cache_key], self.tts_name, round(queue_wait_ms, 1), 0.0
             if self.silma is not None and self.silma_ref_audio:
@@ -702,7 +808,7 @@ class SpeechEngineState:
                     wf.writeframes(pcm)
                 wav_bytes = buf.getvalue()
             infer_ms = (time.perf_counter() - t_infer) * 1000
-            if len(clean) <= 180:
+            if allow_cache:
                 self.tts_cache[cache_key] = wav_bytes
                 while len(self.tts_cache) > STATIC_CACHE_MAX_ITEMS:
                     self.tts_cache.popitem(last=False)

@@ -4448,3 +4448,13 @@ test('P27-B09: Arabic/Yemeni context-aware intent routing, repeat/clarify/correc
   assert.equal(isLikelyRobotEcho('أشتي أفحص', greeting), false);
   assert.equal(isLikelyRobotEcho('كم وزني', greeting), false);
 });
+
+test('P27-B10: Arabic time & meter speech formatting preserves P18-R01 numeric parity', async () => {
+  const { formatTextForSpeech } = await import('../../src/MediCareAI.Api/wwwroot/js/speechFormat.js');
+  const out = formatTextForSpeech('موعدك الساعة 08:30 و14:00 والطول 1.70 m والوزن 59.30 kg و36.05°C', 'ar');
+  assert.match(out, /8 و30 دقيقة/);
+  assert.match(out, /14 تمامًا/);
+  assert.match(out, /1 فاصلة 70 متر/);
+  assert.match(out, /59 فاصلة 30 كيلوغرام/);
+  assert.match(out, /36 فاصلة صفر 5 درجة مئوية/);
+});
