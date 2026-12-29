@@ -791,8 +791,11 @@ try {
         $env:MEDICARE_ADMIN_PASSWORD = $plainAdmin
         $env:MEDICARE_DB_PATH = $dbPath
 
+        $releaseExe = Join-Path $repoRoot 'src\MediCareAI.Api\bin\Release\net10.0\MediCareAI.Api.exe'
         $releaseDll = Join-Path $repoRoot 'src\MediCareAI.Api\bin\Release\net10.0\MediCareAI.Api.dll'
-        $backendCmd = if (Test-Path -LiteralPath $releaseDll) {
+        $backendCmd = if (Test-Path -LiteralPath $releaseExe) {
+            "& `"$releaseExe`" --urls `"$httpsOrigin`""
+        } elseif (Test-Path -LiteralPath $releaseDll) {
             "dotnet `"$releaseDll`" --urls `"$httpsOrigin`""
         } else {
             "dotnet run --no-launch-profile --project src/MediCareAI.Api -- --urls `"$httpsOrigin`""

@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include <esp32-hal-bt.h>
 #include <Preferences.h>
 #include <atomic>
 #include <string.h>
@@ -32,8 +33,10 @@ struct Snapshot {
   bool bleInitialized = false;
   bool connected = false;
   bool scanning = false;
+  bool isMidConnectionSetup = false;
   bool selectionRequired = false;
   uint8_t candidateCount = 0;
+  char deviceName[24]{};
   BleScale::ConnectionPhase phase = BleScale::ConnectionPhase::Idle;
   BleScale::ScaleLifecycleState lifecycleState = BleScale::ScaleLifecycleState::Disconnected;
   BleScale::ProtocolKind protocol = BleScale::ProtocolKind::Unknown;
@@ -90,6 +93,7 @@ static esp_gatt_if_t gGattcIf = ESP_GATT_IF_NONE;
 static uint16_t gConnId = 0xFFFF;
 static BleScale::PeerAddress gPendingConnect{};
 static BleScale::PeerAddress gActivePeer{};
+static char gBoundName[24]{};
 static uint32_t gLastScanStartMs = 0;
 static uint32_t gLastActivityOrBootMs = 0;
 static uint32_t gLastAdvDetectedAtMs = 0;
@@ -146,12 +150,18 @@ inline void loadBoundPeerFromNvs() {
     uint8_t mac[6]{};
     prefs.getBytes("mac", mac, 6);
     const uint8_t addrType = prefs.getUChar("type", static_cast<uint8_t>(BLE_ADDR_TYPE_PUBLIC));
+    String savedName = prefs.getString("name", "");
     portENTER_CRITICAL(&gMux);
     gSelector.loadBound(mac, addrType);
+    if (savedName.length() > 0) {
+      strncpy(gBoundName, savedName.c_str(), sizeof(gBoundName) - 1);
+      gBoundName[sizeof(gBoundName) - 1] = '\0';
+    }
     portEXIT_CRITICAL(&gMux);
     char macStr[18];
     formatMac(mac, macStr);
-    Serial.printf("BLE scale: loaded bound peer %s (type=%u)\n", macStr, static_cast<unsigned>(addrType));
+    Serial.printf("BLE scale: loaded bound peer %s name=\"%s\" (type=%u)\n",
+                  macStr, savedName.length() ? savedName.c_str() : "", static_cast<unsigned>(addrType));
   }
   prefs.end();
 }
@@ -193,14 +203,20 @@ inline void persistBoundPeerIfPending() {
     Serial.println("BLE scale: cleared saved scale binding in NVS");
   }
   if (doSave && toSave.valid) {
+    char nameCopy[24]{};
+    portENTER_CRITICAL(&gMux);
+    strncpy(nameCopy, gBoundName, sizeof(nameCopy) - 1);
+    nameCopy[sizeof(nameCopy) - 1] = '\0';
+    portEXIT_CRITICAL(&gMux);
     Preferences prefs;
     if (prefs.begin("yaraani-scale", false)) {
       prefs.putBytes("mac", toSave.mac, 6);
       prefs.putUChar("type", toSave.addrType);
+      if (nameCopy[0]) prefs.putString("name", nameCopy);
       prefs.end();
       char macStr[18];
       formatMac(toSave.mac, macStr);
-      Serial.printf("BLE scale: persisted verified scale binding %s\n", macStr);
+      Serial.printf("BLE scale: persisted verified scale binding %s name=\"%s\"\n", macStr, nameCopy);
     }
   }
   if (logMulti && candCount >= 2) {
@@ -451,10 +467,22 @@ inline void gapCallback(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t* pa
       uint32_t detectedScanToAdvMs = 0;
       portENTER_CRITICAL(&gMux);
       if (gWatchdog.phase() == BleScale::ConnectionPhase::Scanning) {
+        if (info.name[0] && gSelector.bound().valid &&
+            memcmp(gSelector.bound().mac, rst.bda, 6) == 0 &&
+            gBoundName[0] == '\0') {
+          strncpy(gBoundName, info.name, sizeof(gBoundName) - 1);
+          gBoundName[sizeof(gBoundName) - 1] = '\0';
+          gSaveBoundCopy = gSelector.bound();
+          gPendingSaveBound = true;
+        }
         if (gSelector.onAdvertisement(rst.bda, static_cast<uint8_t>(rst.ble_addr_type), rst.rssi, info)) {
           BleScale::PeerAddress target{};
           const auto dec = gSelector.finishScan(target);
           if (dec == BleScale::ScanDecision::ConnectBound || dec == BleScale::ScanDecision::ConnectSelected) {
+            if (info.name[0]) {
+              strncpy(gBoundName, info.name, sizeof(gBoundName) - 1);
+              gBoundName[sizeof(gBoundName) - 1] = '\0';
+            }
             gPendingConnect = target;
             gLastAdvDetectedAtMs = nowMs;
             gLastActivityOrBootMs = nowMs;
@@ -721,14 +749,27 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
 
       if (decoded.valid || decoded.isZeroUnload) {
         bool newlyStable = false;
+        bool newlyPassiveStable = false;
         float acceptedKg = NAN;
+        float passiveStableKg = NAN;
         BleScale::ProtocolKind acceptedProto = BleScale::ProtocolKind::Unknown;
         uint32_t acceptedCycle = 0;
         portENTER_CRITICAL(&gMux);
+        const bool wasPassive = gTracker.state().hasPassiveStable;
+        const float prevPassiveKg = gTracker.state().passiveStableWeightKg;
+        const uint32_t prevPassiveAt = gTracker.state().passiveStableAtMs;
         if (gTracker.observe(decoded, nowMs, newlyStable)) {
           acceptedKg = gTracker.state().stableWeightKg;
           acceptedProto = gTracker.state().protocol;
           acceptedCycle = gTracker.state().stableCycleId;
+        } else if (!gTracker.state().examActive &&
+                   gTracker.state().hasPassiveStable &&
+                   decoded.isStable && decoded.hasWeight &&
+                   (!wasPassive ||
+                    fabsf(gTracker.state().passiveStableWeightKg - prevPassiveKg) >= 0.05f ||
+                    BleScale::elapsedMs(nowMs, prevPassiveAt, 4000))) {
+          newlyPassiveStable = true;
+          passiveStableKg = gTracker.state().passiveStableWeightKg;
         }
         portEXIT_CRITICAL(&gMux);
         if (newlyStable && BleScale::plausibleWeight(acceptedKg)) {
@@ -736,6 +777,9 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
                         acceptedKg,
                         static_cast<unsigned long>(acceptedCycle),
                         BleScale::protocolName(acceptedProto));
+        } else if (newlyPassiveStable && BleScale::plausibleWeight(passiveStableKg)) {
+          Serial.printf("BLE scale: passive stable weight=%.2f kg (outside exam, not persisted)\n",
+                        passiveStableKg);
         }
       }
       break;
@@ -781,24 +825,31 @@ inline bool begin() {
 
   loadBoundPeerFromNvs();
 
-  // Release Classic BT memory (~35 KB DRAM) so Wi-Fi + mbedTLS + BLE coexist safely.
-  esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
+  // Reference btStarted() so ESP32 Arduino Core 2.0.17 links esp32-hal-bt.c (strong btInUse()==true),
+  // preventing initArduino() from freeing ALL BT/BLE controller RAM (ESP_BT_MODE_BTDM) before setup()!
+  // Then release Classic BT memory ONLY (~35 KB DRAM) so Wi-Fi + mbedTLS + BLE coexist safely.
+  if (!btStarted()) {
+    esp_bt_controller_mem_release(ESP_BT_MODE_CLASSIC_BT);
 
-  esp_bt_controller_config_t btCfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
-  if (esp_bt_controller_init(&btCfg) != ESP_OK) {
-    Serial.println("BLE scale: controller init failed");
-    return false;
-  }
-  if (esp_bt_controller_enable(ESP_BT_MODE_BLE) != ESP_OK) {
-    Serial.println("BLE scale: controller enable failed");
-    return false;
+    esp_bt_controller_config_t btCfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    btCfg.mode = ESP_BT_MODE_BLE;
+    const esp_err_t initErr = esp_bt_controller_init(&btCfg);
+    if (initErr != ESP_OK) {
+      Serial.printf("BLE scale: controller init failed err=0x%x\n", static_cast<unsigned>(initErr));
+      return false;
+    }
+    const esp_err_t enErr = esp_bt_controller_enable(ESP_BT_MODE_BLE);
+    if (enErr != ESP_OK) {
+      Serial.printf("BLE scale: controller enable failed err=0x%x\n", static_cast<unsigned>(enErr));
+      return false;
+    }
   }
   if (esp_bluedroid_init() != ESP_OK || esp_bluedroid_enable() != ESP_OK) {
     Serial.println("BLE scale: bluedroid init/enable failed");
     return false;
   }
 
-  esp_ble_gatt_set_local_mtu(185);
+  esp_ble_gatt_set_local_mtu(64);
   if (esp_ble_gap_register_callback(gapCallback) != ESP_OK ||
       esp_ble_gattc_register_callback(gattcCallback) != ESP_OK ||
       esp_ble_gattc_app_register(0) != ESP_OK) {
@@ -1007,8 +1058,14 @@ inline Snapshot snapshot() {
   s.phase = gWatchdog.phase();
   s.connected = (s.phase == BleScale::ConnectionPhase::Ready);
   s.scanning = (s.phase == BleScale::ConnectionPhase::Scanning);
+  s.isMidConnectionSetup =
+      (s.phase == BleScale::ConnectionPhase::OpeningGatt ||
+       s.phase == BleScale::ConnectionPhase::DiscoveringServices ||
+       s.phase == BleScale::ConnectionPhase::SubscribingCccd);
   s.selectionRequired = gSelector.selectionRequired();
   s.candidateCount = static_cast<uint8_t>(gSelector.candidateCount());
+  strncpy(s.deviceName, gBoundName, sizeof(s.deviceName) - 1);
+  s.deviceName[sizeof(s.deviceName) - 1] = '\0';
   s.protocol = gProtocol;
   s.supportsWeight = gSupportsWeight;
   s.supportsBodyComp = gSupportsBodyComp;
