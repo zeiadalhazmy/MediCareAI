@@ -98,6 +98,29 @@ public static class DeviceConnectionRule
     }
 }
 
+public static class PositioningStatusRule
+{
+    public const int MinDistanceMm = 20;
+    public const int MaxDistanceMm = 4000;
+
+    public static bool IsValid(string? status) => Normalize(status) is not null;
+
+    public static string? Normalize(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return raw.Trim().ToLowerInvariant() switch
+        {
+            "unknown" or "no_target" or "target_detected" or "approaching" or "moving_away" or
+            "too_close" or "in_range" or "too_far" or "unstable" or "sensor_fault" or "unavailable"
+                => raw.Trim().ToLowerInvariant(),
+            _ => null
+        };
+    }
+
+    public static bool ClearsDistance(string? status) =>
+        Normalize(status) is "no_target" or "sensor_fault" or "unavailable" or "unknown";
+}
+
 public static class ReadingValidation
 {
     public static Dictionary<string, string[]> Validate(ReadingInput input)
@@ -145,11 +168,11 @@ public static class ReadingValidation
         }
         if (input.MeasurementId is not null && !MeasurementIdRule.IsValid(input.MeasurementId))
             errors["measurementId"] = ["Use 1–128 ASCII letters, digits, '.', ':', '-' or '_'."];
-        if (input.DistanceMm is not null && (input.DistanceMm < 20 || input.DistanceMm > 2000))
-            errors["distanceMm"] = ["Expected 20–2000 mm or null (positioning assistance only)."];
-        if (input.PositioningStatus is not null &&
-            input.PositioningStatus is not ("too_close" or "in_range" or "too_far" or "unavailable"))
-            errors["positioningStatus"] = ["Expected too_close, in_range, too_far, or unavailable."];
+        if (input.DistanceMm is not null &&
+            (input.DistanceMm < PositioningStatusRule.MinDistanceMm || input.DistanceMm > PositioningStatusRule.MaxDistanceMm))
+            errors["distanceMm"] = ["Expected 20–4000 mm or null (positioning assistance only)."];
+        if (input.PositioningStatus is not null && !PositioningStatusRule.IsValid(input.PositioningStatus))
+            errors["positioningStatus"] = ["Expected a valid positioning status (unknown, no_target, target_detected, approaching, moving_away, too_close, in_range, too_far, unstable, sensor_fault, or unavailable)."];
         if (input.TemperatureC is null && input.HeartRateBpm is null && input.Spo2Percent is null &&
             input.ObjectDetected is null && input.WeightKg is null && input.DistanceMm is null &&
             (input.BodyComposition is null || !input.BodyComposition.HasAnyMetric))

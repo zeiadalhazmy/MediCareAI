@@ -101,6 +101,7 @@ static uint32_t gLastScanStartToAdvMs = 0;
 static uint32_t gLastAdvToReadyMs = 0;
 static uint32_t gScanCount = 0;
 static uint32_t gConnectCount = 0;
+static std::atomic<bool> gTlsBusy{false};
 static uint32_t gDisconnectCount = 0;
 static uint32_t gFailureCount = 0;
 
@@ -301,6 +302,14 @@ inline void initiateGattOpen(const BleScale::PeerAddress& target, uint32_t nowMs
   gPendingConnect = BleScale::PeerAddress{};
   gWatchdog.enter(BleScale::ConnectionPhase::OpeningGatt, nowMs);
   portEXIT_CRITICAL(&gMux);
+
+  // Wait briefly (Core 0 BTC task, non-blocking to Core 1 MAX30100) for Lan::worker()
+  // to release the 42 KB MQTT/HTTPS mbedTLS context BEFORE allocating BLE GATT buffers,
+  // preventing DRAM fragmentation (maxAlloc dropping from ~37 KB to ~17 KB / -32512 OOM).
+  const uint32_t waitStart = millis();
+  while (gTlsBusy.load() && uint32_t(millis() - waitStart) < 450u) {
+    vTaskDelay(pdMS_TO_TICKS(15));
+  }
 
   char macStr[18];
   formatMac(target.mac, macStr);
@@ -780,6 +789,15 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
         } else if (newlyPassiveStable && BleScale::plausibleWeight(passiveStableKg)) {
           Serial.printf("BLE scale: passive stable weight=%.2f kg (outside exam, not persisted)\n",
                         passiveStableKg);
+        } else if (decoded.valid && decoded.isStable && decoded.hasWeight &&
+                   decoded.protocol == BleScale::ProtocolKind::VerifiedIfFff0) {
+          static uint32_t lastGuardLogEpoch = 0;
+          const uint32_t curEpoch = gTracker.state().connectionEpoch;
+          if (gTracker.state().examActive && !gTracker.state().hasStableWeight && lastGuardLogEpoch != curEpoch) {
+            lastGuardLogEpoch = curEpoch;
+            Serial.printf("BLE scale: ignored unproven 0xAA frame (%.2f kg) awaiting fresh 0xA0/0.00 cycle\n",
+                          decoded.weightKg);
+          }
         }
       }
       break;
@@ -1059,7 +1077,8 @@ inline Snapshot snapshot() {
   s.connected = (s.phase == BleScale::ConnectionPhase::Ready);
   s.scanning = (s.phase == BleScale::ConnectionPhase::Scanning);
   s.isMidConnectionSetup =
-      (s.phase == BleScale::ConnectionPhase::OpeningGatt ||
+      (s.phase == BleScale::ConnectionPhase::StoppingScan ||
+       s.phase == BleScale::ConnectionPhase::OpeningGatt ||
        s.phase == BleScale::ConnectionPhase::DiscoveringServices ||
        s.phase == BleScale::ConnectionPhase::SubscribingCccd);
   s.selectionRequired = gSelector.selectionRequired();
@@ -1111,5 +1130,7 @@ inline Snapshot snapshot() {
   portEXIT_CRITICAL(&gMux);
   return s;
 }
+
+inline void setTlsBusy(bool busy) { detail::gTlsBusy.store(busy); }
 
 }  // namespace BleScaleAdapter

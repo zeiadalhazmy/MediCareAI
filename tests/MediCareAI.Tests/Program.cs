@@ -35,7 +35,8 @@ internal static class Program
             TestP27B02DualEsp32StationAndAudio(Path.Combine(tempDir, "p27-b02-station.db"));
             TestP27B04HybridSummariesContinuityAndPrivacy(Path.Combine(tempDir, "p27-b04-hybrid.db"));
             TestP27B06UnifiedFullExamination(Path.Combine(tempDir, "p27-b06-full-exam.db"));
-            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, SQLite restart, and G0 backend fixture tests verified");
+            TestP27B07DistanceAndPositioning(Path.Combine(tempDir, "p27-b07-distance.db"));
+            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, HC-SR04 Intelligent Positioning, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -926,5 +927,59 @@ internal static class Program
             "Cancelled exam must remain cancelled after late reading attempt");
 
         Console.WriteLine("[PASS] P27-B06 Unified 4-metric full exam completeness, premature-completion guard, dedup, late-reading rejection, report, and isolation verified");
+    }
+
+    private static void TestP27B07DistanceAndPositioning(string dbPath)
+    {
+        var store = new SqliteSimulationStore(dbPath);
+        var telemetry = new TelemetryUseCases(store, TimeSpan.FromSeconds(60));
+
+        // 1. Validation accepts 20..4000 mm and all 11 semantic positioning states; rejects 0 mm, > 4000 mm, invalid status
+        Assert(ReadingValidation.Validate(new ReadingInput("esp32-b07", null, null, null, null, DistanceMm: 0, PositioningStatus: "no_target")).ContainsKey("distanceMm"),
+            "0 mm must be rejected (never convert No-Echo to 0)");
+        Assert(ReadingValidation.Validate(new ReadingInput("esp32-b07", null, null, null, null, DistanceMm: 4500, PositioningStatus: "too_far")).ContainsKey("distanceMm"),
+            ">4000 mm must be rejected");
+        Assert(ReadingValidation.Validate(new ReadingInput("esp32-b07", null, null, null, null, DistanceMm: 300, PositioningStatus: "human_verified")).ContainsKey("positioningStatus"),
+            "Unknown positioningStatus must be rejected");
+
+        string[] validStatuses = ["unknown", "no_target", "target_detected", "approaching", "moving_away", "too_close", "in_range", "too_far", "unstable", "sensor_fault", "unavailable"];
+        foreach (var st in validStatuses)
+        {
+            var errs = ReadingValidation.Validate(new ReadingInput("esp32-b07", null, null, null, true, DistanceMm: 2800, PositioningStatus: st));
+            Assert(errs.Count == 0, $"Valid positioning status '{st}' and 2800 mm must pass validation");
+        }
+
+        // 2. Heartbeat diagnostics store and update idle proximity/positioning cleanly and clear stale distance on no_target/sensor_fault
+        var reg = telemetry.RegisterDevice("esp32-b07");
+        Assert(reg.Success && reg.DeviceKey is not null, "Device registration must succeed");
+        var key = reg.DeviceKey!;
+
+        var hb1 = telemetry.RecordHeartbeat("esp32-b07", key, new DeviceHeartbeatMetadata(
+            NodeRole: "sensor", StationId: "station-01", FirmwareVersion: "0.16.0-p27b07-sensor",
+            MlxReady: true, MaxReady: true, DistanceReady: true,
+            DistanceMm: 620, PositioningStatus: "too_far", ProximityState: "target_detected", DistanceNoEchoCount: 0));
+        Assert(hb1 is not null, "Heartbeat 1 must succeed");
+        var dev1 = store.Devices().Single(d => d.DeviceId == "esp32-b07");
+        Assert(dev1.Diagnostics?.DistanceMm == 620 && dev1.Diagnostics.PositioningStatus == "too_far" && dev1.Diagnostics.ProximityState == "target_detected",
+            "Diagnostics must persist idle distance, positioningStatus, and proximityState");
+
+        var hb2 = telemetry.RecordHeartbeat("esp32-b07", key, new DeviceHeartbeatMetadata(
+            DistanceReady: true, PositioningStatus: "no_target", ProximityState: "no_target", DistanceNoEchoCount: 5));
+        Assert(hb2 is not null, "Heartbeat 2 must succeed");
+        var dev2 = store.Devices().Single(d => d.DeviceId == "esp32-b07");
+        Assert(dev2.Diagnostics?.DistanceMm is null && dev2.Diagnostics?.PositioningStatus == "no_target" && dev2.Diagnostics.DistanceNoEchoCount == 5,
+            "Transition to no_target must clear stale DistanceMm and persist noEchoCount");
+
+        // 3. HC-SR04 fault/no_target never blocks pulse or weight exam completion
+        var start = telemetry.StartSession("esp32-b07", "alice", ExamScopeRule.Pulse);
+        Assert(start.Status == SessionChange.Success && start.Session is not null, "Pulse session start must succeed");
+        var sid = start.Session!.Id;
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-b07", null, 74, 98m, false, sid, "b07-p1", PositioningStatus: "sensor_fault"), key).Status == IngestResult.Accepted, "p1");
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-b07", null, 75, 98m, false, sid, "b07-p2", PositioningStatus: "no_target"), key).Status == IngestResult.Accepted, "p2");
+        var snap = telemetry.GetSessionSnapshot(sid, "alice")!;
+        Assert(snap.CompletionStatus == "complete" && snap.StabilityStatus == "confirmed_stable",
+            "Pulse exam must complete cleanly regardless of HC-SR04 sensor_fault/no_target");
+
+        Console.WriteLine("[PASS] P27-B07 HC-SR04 validation (20..4000 mm, 11 semantic states), idle heartbeat diagnostics & stale clear, and pulse independence verified");
     }
 }

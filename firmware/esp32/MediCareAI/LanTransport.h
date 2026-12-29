@@ -62,11 +62,29 @@ static std::atomic<bool> diagMlxReady{false};
 static std::atomic<bool> diagMaxReady{false};
 static std::atomic<bool> diagDistanceReady{false};
 static std::atomic<uint32_t> diagMaxPulseGapMs{0};
-inline void updateSensorDiagnostics(bool mlxReady, bool maxReady, bool distanceReady, uint32_t maxPulseGapMs) {
+static std::atomic<int16_t> diagDistanceMm{0};
+static std::atomic<bool> diagHasDistance{false};
+static std::atomic<uint8_t> diagPositioningStatus{static_cast<uint8_t>(SensorQuality::PositioningStatus::Unknown)};
+static std::atomic<uint8_t> diagProximityState{static_cast<uint8_t>(SensorQuality::PositioningStatus::Unknown)};
+static std::atomic<uint16_t> diagDistanceNoEcho{0};
+inline void updateSensorDiagnostics(bool mlxReady,
+                                    bool maxReady,
+                                    bool distanceReady,
+                                    uint32_t maxPulseGapMs,
+                                    int16_t distanceMm = 0,
+                                    bool hasDistance = false,
+                                    SensorQuality::PositioningStatus positioningStatus = SensorQuality::PositioningStatus::Unknown,
+                                    SensorQuality::PositioningStatus proximityState = SensorQuality::PositioningStatus::Unknown,
+                                    uint16_t distanceNoEcho = 0) {
   diagMlxReady.store(mlxReady);
   diagMaxReady.store(maxReady);
   diagDistanceReady.store(distanceReady);
   diagMaxPulseGapMs.store(maxPulseGapMs);
+  diagDistanceMm.store(distanceMm);
+  diagHasDistance.store(hasDistance);
+  diagPositioningStatus.store(static_cast<uint8_t>(positioningStatus));
+  diagProximityState.store(static_cast<uint8_t>(proximityState));
+  diagDistanceNoEcho.store(distanceNoEcho);
 }
 inline uint32_t generation() { return sampleGeneration.load(); }
 inline Indicators::NetworkState networkState() {
@@ -284,7 +302,7 @@ inline bool heartbeat(LanTlsClient& secure, HeartbeatResult& out) {
     JsonDocument hbReq;
     hbReq["nodeRole"] = "sensor";
     hbReq["stationId"] = STATION_ID;
-    hbReq["firmwareVersion"] = "0.15.0-p27b05-sensor";
+    hbReq["firmwareVersion"] = "0.16.0-p27b07-sensor";
     hbReq["scaleConnected"] = scaleSnap.connected;
     hbReq["scaleState"] = BleScale::lifecycleStateName(scaleSnap.lifecycleState);
     hbReq["scaleProtocol"] = BleScale::protocolName(scaleSnap.protocol);
@@ -295,6 +313,15 @@ inline bool heartbeat(LanTlsClient& secure, HeartbeatResult& out) {
     hbReq["mlxReady"] = diagMlxReady.load();
     hbReq["maxReady"] = diagMaxReady.load();
     hbReq["distanceReady"] = diagDistanceReady.load();
+    if (diagHasDistance.load()) {
+      const int16_t dmm = diagDistanceMm.load();
+      if (dmm >= 20 && dmm <= 4000) hbReq["distanceMm"] = dmm;
+    }
+    hbReq["positioningStatus"] = SensorQuality::positioningStatusName(
+        static_cast<SensorQuality::PositioningStatus>(diagPositioningStatus.load()));
+    hbReq["proximityState"] = SensorQuality::positioningStatusName(
+        static_cast<SensorQuality::PositioningStatus>(diagProximityState.load()));
+    hbReq["distanceNoEchoCount"] = diagDistanceNoEcho.load();
     hbReq["freeHeapBytes"] = ESP.getFreeHeap();
     hbReq["maxPulseGapMs"] = diagMaxPulseGapMs.load();
     serializeJson(hbReq, hbBody);
@@ -304,8 +331,10 @@ inline bool heartbeat(LanTlsClient& secure, HeartbeatResult& out) {
   http.setTimeout(5000);
   http.setReuse(false);
   const String url = origin() + "/api/v1/simulation/devices/" + DEVICE_ID + "/heartbeat";
+  BleScaleAdapter::setTlsBusy(true);
   if (!http.begin(secure, url)) {
     secure.stop();
+    BleScaleAdapter::setTlsBusy(false);
     return false;
   }
   http.addHeader("X-Device-Key", DEVICE_KEY);
@@ -319,11 +348,13 @@ inline bool heartbeat(LanTlsClient& secure, HeartbeatResult& out) {
     if (status < 0) logTlsDiagnostics("https-heartbeat", 5443, secure, status);
     http.end();
     secure.stop();
+    BleScaleAdapter::setTlsBusy(false);
     return false;
   }
   const String respBody = http.getString();
   http.end();
   secure.stop();
+  BleScaleAdapter::setTlsBusy(false);
   JsonDocument doc;
   const auto error = deserializeJson(doc, respBody);
   if (error || doc["deviceId"].as<String>() != DEVICE_ID || !doc["active"].is<bool>() || !doc["active"].as<bool>()) {
@@ -397,6 +428,7 @@ class MqttLink {
   void close() {
     if (open_) secure_.stop();
     open_ = false;
+    BleScaleAdapter::setTlsBusy(false);
   }
   void closeIfIdle(uint32_t now) {
     if (open_ && due(now, lastActivity_, MqttIdleMs)) close();
@@ -425,10 +457,12 @@ class MqttLink {
     secure_.setCACert(ROOT_CA);
     secure_.setHandshakeTimeout(5);
     const uint32_t started = millis();
+    BleScaleAdapter::setTlsBusy(true);
     if (!secure_.connect(SERVER_HOST, 8883, 5000)) {
       Serial.println("MQTT TLS connect failed");
       logTlsDiagnostics("mqtt-tls", 8883, secure_, 0);
       secure_.stop();
+      BleScaleAdapter::setTlsBusy(false);
       return false;
     }
     Mqtt5::Body request, response;
@@ -439,6 +473,7 @@ class MqttLink {
         !Mqtt5::connack(response, connReason) || connReason != 0) {
       Serial.printf("MQTT CONNACK unavailable/rejected: 0x%02X\n", connReason);
       secure_.stop();
+      BleScaleAdapter::setTlsBusy(false);
       return false;
     }
     open_ = true;
@@ -463,8 +498,12 @@ inline String makePayload(const Sample& s, const String& session, const String& 
   if (s.hasSpO2) doc["spo2Percent"] = s.spo2;
   else doc["spo2Percent"] = nullptr;
   // HC-SR04 positioning assistance only (complementary to HW-511; never a clinical vital sign).
-  if (s.hasDistance && s.distanceMm >= 20 && s.distanceMm <= 2000) {
+  if (s.hasDistance && s.distanceMm >= 20 && s.distanceMm <= 4000) {
     doc["distanceMm"] = s.distanceMm;
+    doc["positioningStatus"] = SensorQuality::positioningStatusName(s.positioningStatus);
+  } else if (s.positioningStatus == SensorQuality::PositioningStatus::NoTarget ||
+             s.positioningStatus == SensorQuality::PositioningStatus::Unstable ||
+             s.positioningStatus == SensorQuality::PositioningStatus::SensorFault) {
     doc["positioningStatus"] = SensorQuality::positioningStatusName(s.positioningStatus);
   }
   // Kilograms ONLY across Yaraani; never transmit pounds.
@@ -557,6 +596,7 @@ inline void worker(void*) {
   bool lastReportedScaleConnected = false;
   bool lastReportedSelectionRequired = false;
   BleScale::ScaleLifecycleState lastReportedScaleState = BleScale::ScaleLifecycleState::Disconnected;
+  uint8_t lastReportedProximityState = static_cast<uint8_t>(SensorQuality::PositioningStatus::Unknown);
   uint8_t consecutiveHbFailures = 0;
   constexpr uint8_t kMaxTransientHbFailures = 2;
   constexpr uint32_t kTransientRetryMs = 1500;
@@ -633,6 +673,15 @@ inline void worker(void*) {
         (curScaleSnap.lifecycleState == BleScale::ScaleLifecycleState::StableMeasurement &&
          lastReportedScaleState != BleScale::ScaleLifecycleState::StableMeasurement);
     const bool minorScaleChanged = (curScaleSnap.lifecycleState != lastReportedScaleState);
+    const uint8_t curProximityState = diagProximityState.load();
+    const bool idleProximityChanged =
+        (!sessionKnown || session.length() == 0) &&
+        curProximityState != lastReportedProximityState &&
+        (curProximityState == static_cast<uint8_t>(SensorQuality::PositioningStatus::TargetDetected) ||
+         curProximityState == static_cast<uint8_t>(SensorQuality::PositioningStatus::Approaching) ||
+         curProximityState == static_cast<uint8_t>(SensorQuality::PositioningStatus::InRange) ||
+         curProximityState == static_cast<uint8_t>(SensorQuality::PositioningStatus::NoTarget) ||
+         curProximityState == static_cast<uint8_t>(SensorQuality::PositioningStatus::SensorFault));
     const bool retryPending = (consecutiveHbFailures > 0 && due(hbNow, heartbeatAt, kTransientRetryMs));
     const bool periodicDue = due(hbNow, heartbeatAt, HeartbeatMs);
     const bool rawHeartbeatDue =
@@ -640,7 +689,8 @@ inline void worker(void*) {
         retryPending ||
         periodicDue ||
         (majorScaleChanged && due(hbNow, heartbeatAt, ScaleStateEventMinHeartbeatMs)) ||
-        (minorScaleChanged && due(hbNow, heartbeatAt, kMinorScaleStateMinHbMs));
+        (minorScaleChanged && due(hbNow, heartbeatAt, kMinorScaleStateMinHbMs)) ||
+        (idleProximityChanged && due(hbNow, heartbeatAt, kMinorScaleStateMinHbMs));
     // Avoid colliding a full RSA-2048 TLS handshake with active BLE GATT open/discovery/CCCD setup
     // on the shared 2.4 GHz radio + DRAM, bounded so heartbeats are never starved.
     if (curScaleSnap.isMidConnectionSetup) {
@@ -666,6 +716,7 @@ inline void worker(void*) {
         lastReportedScaleConnected = curScaleSnap.connected;
         lastReportedSelectionRequired = curScaleSnap.selectionRequired;
         lastReportedScaleState = curScaleSnap.lifecycleState;
+        lastReportedProximityState = curProximityState;
       }
       if (!sessionKnown) {
         if (consecutiveHbFailures < 255) consecutiveHbFailures++;

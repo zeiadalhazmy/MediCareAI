@@ -1,4 +1,5 @@
 import { assessReading } from './reliability.js';
+import { formatPositioningGuidanceAr } from './productExperience.js';
 
 const STEP_DEFS = {
   presence: {
@@ -28,7 +29,9 @@ const STEP_DEFS = {
     text: 'تم تثبيت النبض والأكسجين بنجاح. الآن قف بثبات على الميزان وانتظر حتى تستقر القراءة.',
     standaloneText: 'تفضل بالوقوف على الميزان وانتظر حتى تستقر القراءة.',
     waitingScaleText:
-      'الآن خطوة الوزن، والميزان بانتظار الإيقاظ. قف عليه لحظة لإيقاظه وابقَ ثابتًا حتى تستقر القراءة، أو يمكنك تخطي الخطوة إذا لم يكن متاحًا.',
+      'الآن خطوة الوزن، والميزان بانتظار الإيقاظ. اضغط برفق على طرف الميزان لإيقاظه فقط وانتظر ثانيةً حتى يتصل قبل الوقوف، أو يمكنك تخطي الخطوة إذا لم يكن متاحًا.',
+    scaleReadyText:
+      'تم اتصال الميزان الآن. تفضل بالوقوف بثبات حتى تستقر القراءة.',
     reminder: 'لم تثبت قراءة الوزن بعد. قف ثابتًا على الميزان وانتظر حتى تستقر القراءة، أو يمكنك تخطي هذه الخطوة.',
     timeout:
       'لم تثبت قراءة الوزن خلال المهلة المحددة. تأكد من إيقاظ الميزان ثم أعد المحاولة أو تخطّ الخطوة لإكمال الفحص بالنتائج المتاحة.',
@@ -82,11 +85,21 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
   let results = {};
   let disconnected = false;
   let lastScaleConnected = null;
+  let waitingForScaleConnect = false;
   let timedOut = false;
   let timeoutAnnounced = false;
   let lastObservedUnstable = new Set();
   let skippedSteps = new Set();
   let skippedFields = new Set();
+
+  // Complementary HC-SR04 positioning tracking (used ONLY for presence/temperature;
+  // NEVER gates pulse/MAX30100 or weight/IF_B2A, NEVER cancels an active exam).
+  const POSITIONING_CUE_COOLDOWN_MS = 7000;
+  let lastPositioningStatus = null;
+  let positioningPausedTemp = false;
+  let lastPosVoiceCueAt = -Infinity;
+  let lastPosVoiceCueText = null;
+  let posFaultNotified = false;
 
   function clearStepWindows() {
     presenceConsecutive = 0;
@@ -94,6 +107,22 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     hrSamples = [];
     spo2Samples = [];
     lastObservedUnstable = new Set();
+    positioningPausedTemp = false;
+    lastPosVoiceCueText = null;
+    posFaultNotified = false;
+  }
+
+  function tryEmitPositioningCue(text, nowMs) {
+    if (!text) return null;
+    if (text === lastPosVoiceCueText && nowMs - lastPosVoiceCueAt < POSITIONING_CUE_COOLDOWN_MS * 2) {
+      return null;
+    }
+    if (nowMs - lastPosVoiceCueAt < POSITIONING_CUE_COOLDOWN_MS) {
+      return null;
+    }
+    lastPosVoiceCueAt = nowMs;
+    lastPosVoiceCueText = text;
+    return { key: 'positioning', text, sessionId, scope };
   }
 
   function recordSeenId(idKey) {
@@ -124,10 +153,13 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     results = {};
     disconnected = false;
     lastScaleConnected = null;
+    waitingForScaleConnect = false;
     timedOut = false;
     timeoutAnnounced = false;
     skippedSteps = new Set();
     skippedFields = new Set();
+    lastPositioningStatus = null;
+    lastPosVoiceCueAt = -Infinity;
   }
 
   function setScope(nextScope = 'full') {
@@ -346,10 +378,9 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       const rTs = Date.parse(latestReading?.receivedAtUtc ?? '');
       if (Number.isFinite(rTs)) lastReadingTsMs = rTs;
       clearStepWindows();
-      const promptText =
-        current.key === 'weight' && device?.scaleConnected === false && current.waitingScaleText
-          ? current.waitingScaleText
-          : current.text;
+      const scaleSleeping = current.key === 'weight' && device?.scaleConnected === false && Boolean(current.waitingScaleText);
+      waitingForScaleConnect = scaleSleeping;
+      const promptText = scaleSleeping ? current.waitingScaleText : current.text;
       return cue(current.key, promptText, nowMs);
     }
 
@@ -357,6 +388,15 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     // Incoming readings MUST NEVER silently clear timed_out or advance the step automatically.
     if (timedOut) {
       return null;
+    }
+
+    // Two-stage scale guidance: if we asked the user to tap-wake the scale first, announce
+    // readiness immediately once BLE GATT+CCCD connects so the user steps on ONCE cleanly!
+    if (current.key === 'weight' && waitingForScaleConnect && device?.scaleConnected === true) {
+      waitingForScaleConnect = false;
+      stepStartedAt = nowMs;
+      lastCueAt = nowMs;
+      return cue(current.key, current.scaleReadyText || current.standaloneText || current.text, nowMs);
     }
 
     const r = latestReading;
@@ -398,6 +438,16 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       lastObservedUnstable = new Set(a.unreliableFields);
 
       let stepCompleted = false;
+      let pendingPositioningCue = null;
+
+      const rawPosStatus =
+        typeof r.positioningStatus === 'string' ? r.positioningStatus.trim().toLowerCase() : null;
+      if (rawPosStatus) lastPositioningStatus = rawPosStatus;
+      const isActionableOutOfPosition =
+        rawPosStatus === 'too_close' ||
+        rawPosStatus === 'too_far' ||
+        rawPosStatus === 'unstable' ||
+        rawPosStatus === 'no_target';
 
       if (current.key === 'presence') {
         if (r.objectDetected === true) {
@@ -407,19 +457,61 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
           }
         } else {
           presenceConsecutive = 0;
+          if (rawPosStatus === 'too_close' || rawPosStatus === 'too_far' || rawPosStatus === 'unstable') {
+            const g = formatPositioningGuidanceAr(r);
+            pendingPositioningCue = tryEmitPositioningCue(g?.voiceCue, nowMs);
+          } else if (rawPosStatus === 'sensor_fault' && !posFaultNotified) {
+            posFaultNotified = true;
+            const g = formatPositioningGuidanceAr(r);
+            pendingPositioningCue = tryEmitPositioningCue(g?.voiceCue, nowMs);
+          }
         }
       } else if (current.key === 'temperature') {
-        const tempValid =
+        // Complementary HC-SR04 positioning pause/resume during temperature acquisition ONLY:
+        // - If HW-511 is NOT locked (objectDetected !== true) and HC-SR04 reports out-of-position,
+        //   OR if HC-SR04 sees a nearby out-of-position target (<= 1000 mm, e.g. too_close/too_far/unstable),
+        //   pause temp stability window (without cancelling exam) and emit a short Arabic cue.
+        // - If HW-511 IS locked on a valid skin target while HC-SR04 sees distant room background
+        //   (> 1000 mm, e.g. off-axis bench mount), NEVER block MLX90614 acquisition!
+        // - If HC-SR04 is unavailable/unknown/sensor_fault, fall back seamlessly to HW-511 + MLX90614.
+        const distNum = Number(r.distanceMm);
+        const isDistantBackground =
           r.objectDetected === true &&
-          Number.isFinite(r.temperatureC) &&
-          !a.unreliableFields.includes('temperatureC');
-        if (tempValid) {
-          if (pushStableSample(tempSamples, r.temperatureC, 1.5)) {
-            results.temperatureC = tempSamples.at(-1);
-            stepCompleted = true;
-          }
-        } else {
+          (rawPosStatus === 'too_far' || rawPosStatus === 'no_target') &&
+          (r.distanceMm == null || (Number.isFinite(distNum) && distNum > 1000));
+        const shouldPauseForPositioning = isActionableOutOfPosition && !isDistantBackground;
+
+        if (shouldPauseForPositioning) {
           tempSamples = [];
+          positioningPausedTemp = true;
+          const g = formatPositioningGuidanceAr(r);
+          pendingPositioningCue = tryEmitPositioningCue(g?.voiceCue, nowMs);
+        } else {
+          if (rawPosStatus === 'sensor_fault' && !posFaultNotified) {
+            posFaultNotified = true;
+            positioningPausedTemp = false;
+            const g = formatPositioningGuidanceAr(r);
+            pendingPositioningCue = tryEmitPositioningCue(g?.voiceCue, nowMs);
+          } else if (positioningPausedTemp && rawPosStatus === 'in_range') {
+            positioningPausedTemp = false;
+            const g = formatPositioningGuidanceAr(r);
+            pendingPositioningCue = tryEmitPositioningCue(g?.voiceCue, nowMs);
+          } else if (!rawPosStatus || rawPosStatus === 'unavailable' || rawPosStatus === 'unknown') {
+            positioningPausedTemp = false;
+          }
+
+          const tempValid =
+            r.objectDetected === true &&
+            Number.isFinite(r.temperatureC) &&
+            !a.unreliableFields.includes('temperatureC');
+          if (tempValid) {
+            if (pushStableSample(tempSamples, r.temperatureC, 1.5)) {
+              results.temperatureC = tempSamples.at(-1);
+              stepCompleted = true;
+            }
+          } else {
+            tempSamples = [];
+          }
         }
       } else if (current.key === 'pulse') {
         // Independent MAX30100 heart rate & SpO2 acceptance (never coupled to binary IR sensor).
@@ -490,11 +582,14 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
           );
         }
         const nextStepDef = activeSteps[step];
-        const nextText =
-          nextStepDef.key === 'weight' && device?.scaleConnected === false && nextStepDef.waitingScaleText
-            ? nextStepDef.waitingScaleText
-            : nextStepDef.text;
+        const nextScaleSleeping = nextStepDef.key === 'weight' && device?.scaleConnected === false && Boolean(nextStepDef.waitingScaleText);
+        waitingForScaleConnect = nextScaleSleeping;
+        const nextText = nextScaleSleeping ? nextStepDef.waitingScaleText : nextStepDef.text;
         return cue(nextStepDef.key, nextText, nowMs);
+      }
+
+      if (pendingPositioningCue) {
+        return pendingPositioningCue;
       }
     }
 
@@ -614,6 +709,10 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       skippedFields: Array.from(skippedFields),
       offline: disconnected,
       scaleConnected: lastScaleConnected,
+      positioning: {
+        status: lastPositioningStatus,
+        pausedForPositioning: positioningPausedTemp,
+      },
       timedOut,
       partialResultsAvailable: acceptedCount > 0 && acceptedCount < reqFields.length,
       completionStatus:

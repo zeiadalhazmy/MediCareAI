@@ -201,97 +201,458 @@ class PulseWindow {
   uint8_t spo2Artifacts_ = 0;
 };
 
-// HC-SR04 ultrasonic positioning helper (complementary to HW-511 binary IR presence):
-// - Used strictly for positioning assistance ("too_close" / "in_range" / "too_far" / "unavailable").
-// - NEVER proves human presence, NEVER replaces HW-511, and NEVER auto-starts an examination.
-// - Rejects No-Echo, out-of-range (< 20 mm or > 2000 mm), single multipath spikes, and stale samples (> 3000 ms).
+// HC-SR04 ultrasonic positioning & proximity engine (complementary to HW-511 binary IR presence):
+// - Separates general robot proximity (unknown / no_target / target_detected / approaching /
+//   moving_away / unstable / sensor_fault) from examination measurement positioning
+//   (too_close / in_range / too_far / unstable / no_target / sensor_fault / unavailable).
+// - NEVER claims human presence or identity, NEVER replaces HW-511, NEVER gates MAX30100 pulse/SpO2
+//   or BLE scale weight, and NEVER auto-starts an examination.
+// - Enforces HC-SR04 physical bounds (20..4000 mm), single-spike outlier rejection, 5-sample median
+//   smoothing, boundary hysteresis, transition debouncing, stuck-HIGH fault detection, No-Echo
+//   differentiation (open space vs fault), stale expiry, and automatic recovery.
 enum class PositioningStatus : uint8_t {
   Unavailable = 0,
-  TooClose = 1,
-  InRange = 2,
-  TooFar = 3
+  Unknown = 1,
+  NoTarget = 2,
+  TargetDetected = 3,
+  Approaching = 4,
+  MovingAway = 5,
+  TooClose = 6,
+  InRange = 7,
+  TooFar = 8,
+  Unstable = 9,
+  SensorFault = 10
 };
 
 inline const char* positioningStatusName(PositioningStatus status) {
   switch (status) {
+    case PositioningStatus::Unknown: return "unknown";
+    case PositioningStatus::NoTarget: return "no_target";
+    case PositioningStatus::TargetDetected: return "target_detected";
+    case PositioningStatus::Approaching: return "approaching";
+    case PositioningStatus::MovingAway: return "moving_away";
     case PositioningStatus::TooClose: return "too_close";
     case PositioningStatus::InRange: return "in_range";
     case PositioningStatus::TooFar: return "too_far";
+    case PositioningStatus::Unstable: return "unstable";
+    case PositioningStatus::SensorFault: return "sensor_fault";
     default: return "unavailable";
   }
 }
 
+struct PositioningConfig {
+  int16_t sensorMinMm = 20;
+  int16_t sensorMaxMm = 4000;
+  // Calibrated from P27-B07 real physical mounting measurements on COM5 (close hand/skin 65-93 mm,
+  // open-room background ~2630 mm, configurable at runtime via 'dist range <min> <max>').
+  int16_t measureMinMm = 80;
+  int16_t measureMaxMm = 350;
+  int16_t presenceMaxMm = 1500;
+  int16_t interactionMaxMm = 1000;
+  int16_t hysteresisMm = 20;
+  uint32_t stateDebounceMs = 300;
+  uint32_t approachHoldMs = 800;
+  float outlierJumpMm = 350.0f;
+  float steadySpreadMm = 50.0f;
+  int16_t trendDeltaMm = 45;
+  uint32_t staleMs = 3000;
+  uint8_t missClearCount = 4;
+  uint8_t faultNoEchoInitCount = 12;
+  uint8_t faultStuckHighCount = 8;
+};
+
+struct DistanceEstimate {
+  bool hasDistance = false;
+  bool stable = false;
+  bool ready = false;
+  bool stale = false;
+  bool fault = false;
+  bool sustainedPresence = false;
+  int16_t distanceMm = 0;
+  PositioningStatus positioningStatus = PositioningStatus::Unknown;
+  PositioningStatus proximityState = PositioningStatus::Unknown;
+  uint32_t lastEchoUs = 0;
+  uint16_t noEchoStreak = 0;
+  uint32_t echoOkCount = 0;
+  uint32_t noEchoCount = 0;
+  uint32_t outlierCount = 0;
+  uint32_t stuckHighCount = 0;
+};
+
 inline bool echoUsToDistanceMm(uint32_t echoUs, int16_t& outMm) {
   // Speed of sound ~343 m/s => 0.343 mm/us round-trip => mm = (echoUs * 343) / 2000.
-  // Valid HC-SR04 band: 20 mm (~117 us) .. 2000 mm (~11662 us).
-  if (echoUs < 115u || echoUs > 12000u) return false;
+  // Full HC-SR04 datasheet band: 20 mm (~117 us) .. 4000 mm (~23324 us).
+  // Never converts No-Echo (0 us) or out-of-range echoes to 0 mm.
+  if (echoUs < 115u || echoUs > 23400u) return false;
   const uint32_t mm = (echoUs * 343u + 1000u) / 2000u;
-  if (mm < 20u || mm > 2000u) return false;
+  if (mm < 20u || mm > 4000u) return false;
   outMm = static_cast<int16_t>(mm);
   return true;
 }
 
 class DistanceFilter {
  public:
-  static constexpr int16_t DefaultMinInRangeMm = 150;
-  static constexpr int16_t DefaultMaxInRangeMm = 450;
+  static constexpr int16_t DefaultMinInRangeMm = 80;
+  static constexpr int16_t DefaultMaxInRangeMm = 350;
   static constexpr uint32_t DefaultStaleMs = 3000;
-  static constexpr float DefaultMaxSpreadMm = 45.0f;
+  static constexpr float DefaultMaxSpreadMm = 50.0f;
+
+  void setConfig(const PositioningConfig& cfg) {
+    if (cfg.measureMinMm >= 20 && cfg.measureMaxMm > cfg.measureMinMm && cfg.measureMaxMm <= 4000) {
+      cfg_ = cfg;
+    }
+  }
+  const PositioningConfig& config() const { return cfg_; }
 
   void clear() {
     window_.clear();
     lastValidAtMs_ = 0;
     hasValid_ = false;
-    consecutiveMisses_ = 0;
+    hasSteadyMedian_ = false;
+    lastSteadyMm_ = 0;
+    pendingOutlierCount_ = 0;
+    pendingOutlierMm_ = 0;
+    committedZone_ = PositioningStatus::Unknown;
+    pendingZone_ = PositioningStatus::Unknown;
+    pendingZoneSinceMs_ = 0;
+    presenceActive_ = false;
+    presenceSinceMs_ = 0;
+    trendCount_ = 0;
+    trendNext_ = 0;
   }
 
-  void observeEchoUs(uint32_t nowMs, uint32_t echoUs, bool gotEcho) {
-    int16_t mm = 0;
-    if (gotEcho && echoUsToDistanceMm(echoUs, mm)) {
-      consecutiveMisses_ = 0;
-      lastValidAtMs_ = nowMs;
-      hasValid_ = true;
-      window_.push(static_cast<float>(mm));
+  void resetAll() {
+    clear();
+    everSeenEcho_ = false;
+    noEchoStreak_ = 0;
+    stuckHighStreak_ = 0;
+    lastEchoUs_ = 0;
+    echoOkCount_ = 0;
+    noEchoCount_ = 0;
+    outlierCount_ = 0;
+    stuckHighCount_ = 0;
+  }
+
+  void observeEchoUs(uint32_t nowMs, uint32_t echoUs, bool gotEcho, bool echoStuckHigh = false) {
+    if (echoStuckHigh) {
+      if (stuckHighStreak_ < 255u) ++stuckHighStreak_;
+      ++stuckHighCount_;
+      if (stuckHighStreak_ >= cfg_.faultStuckHighCount) {
+        clear();
+      }
       return;
     }
-    ++consecutiveMisses_;
-    if (consecutiveMisses_ >= 3) {
+    stuckHighStreak_ = 0;
+
+    int16_t mm = 0;
+    if (gotEcho && echoUsToDistanceMm(echoUs, mm)) {
+      everSeenEcho_ = true;
+      noEchoStreak_ = 0;
+      lastEchoUs_ = echoUs;
+      ++echoOkCount_;
+      lastValidAtMs_ = nowMs;
+      hasValid_ = true;
+
+      // Single-frame multipath / spike outlier guard:
+      // Reject one isolated spike jumping > outlierJumpMm from steady median;
+      // if the next sample confirms a genuine move to the new range, follow immediately.
+      if (hasSteadyMedian_ && fabsf(static_cast<float>(mm - lastSteadyMm_)) > cfg_.outlierJumpMm) {
+        if (pendingOutlierCount_ == 0) {
+          pendingOutlierMm_ = mm;
+          pendingOutlierCount_ = 1;
+          ++outlierCount_;
+          return;
+        }
+        if (abs(mm - pendingOutlierMm_) <= 160) {
+          // Confirmed real step movement to a new distance: re-seed window promptly.
+          window_.clear();
+          trendCount_ = 0;
+          trendNext_ = 0;
+          window_.push(static_cast<float>(pendingOutlierMm_));
+          pushTrend(pendingOutlierMm_);
+          window_.push(static_cast<float>(mm));
+          pushTrend(mm);
+          pendingOutlierCount_ = 0;
+          hasSteadyMedian_ = false;
+          updatePresenceHold(nowMs, mm);
+          return;
+        }
+        // Contradictory wild spikes: surface as unstable rather than silently masking jitter.
+        pendingOutlierMm_ = mm;
+        ++outlierCount_;
+        window_.push(static_cast<float>(mm));
+        pushTrend(mm);
+        return;
+      }
+
+      pendingOutlierCount_ = 0;
+      window_.push(static_cast<float>(mm));
+      pushTrend(mm);
+      updatePresenceHold(nowMs, mm);
+      tickDebounce(nowMs);
+      return;
+    }
+
+    // Echo > sensorMaxMm (valid pulse returned from > 4 m) proves sensor hardware is alive!
+    if (gotEcho && echoUs > 23400u && echoUs <= 40000u) {
+      everSeenEcho_ = true;
+      lastEchoUs_ = echoUs;
+    }
+
+    if (noEchoStreak_ < 65000u) ++noEchoStreak_;
+    ++noEchoCount_;
+    if (noEchoStreak_ >= cfg_.missClearCount) {
       clear();
     }
   }
 
+  // Advance zone hysteresis/debounce at full sampling cadence (e.g. 120 ms) rather than waiting
+  // for 1 Hz report ticks, eliminating 1-2s state transition lag while keeping hysteresis intact.
+  void tickDebounce(uint32_t nowMs) {
+    float filtered = 0.0f;
+    if (!hasValid_ || !window_.estimate(cfg_.steadySpreadMm, filtered)) return;
+    const int16_t mm = static_cast<int16_t>(lroundf(filtered));
+    if (mm < cfg_.sensorMinMm || mm > cfg_.sensorMaxMm) return;
+    hasSteadyMedian_ = true;
+    lastSteadyMm_ = mm;
+    const PositioningStatus rawZone = classifyZoneWithHysteresis(mm, cfg_.measureMinMm, cfg_.measureMaxMm);
+    commitZoneWithDebounce(nowMs, rawZone);
+  }
+
+  void estimateDetailed(uint32_t nowMs,
+                        DistanceEstimate& out,
+                        int16_t minInRangeMm = -1,
+                        int16_t maxInRangeMm = -1) {
+    const int16_t minMm = (minInRangeMm >= 20) ? minInRangeMm : cfg_.measureMinMm;
+    const int16_t maxMm = (maxInRangeMm > minMm) ? maxInRangeMm : cfg_.measureMaxMm;
+
+    out = DistanceEstimate{};
+    out.lastEchoUs = lastEchoUs_;
+    out.noEchoStreak = noEchoStreak_;
+    out.echoOkCount = echoOkCount_;
+    out.noEchoCount = noEchoCount_;
+    out.outlierCount = outlierCount_;
+    out.stuckHighCount = stuckHighCount_;
+
+    // 1. Hardware fault detection (ECHO latched HIGH or never echoed after initial probe window)
+    if (stuckHighStreak_ >= cfg_.faultStuckHighCount ||
+        (!everSeenEcho_ && noEchoStreak_ >= cfg_.faultNoEchoInitCount)) {
+      out.fault = true;
+      out.ready = false;
+      out.positioningStatus = PositioningStatus::SensorFault;
+      out.proximityState = PositioningStatus::SensorFault;
+      return;
+    }
+
+    // 2. Startup warmup before enough echoes/misses have arrived
+    if (!everSeenEcho_ && !hasValid_) {
+      out.ready = false;
+      out.positioningStatus = PositioningStatus::Unknown;
+      out.proximityState = PositioningStatus::Unknown;
+      return;
+    }
+
+    out.ready = everSeenEcho_;
+
+    // 3. Stale or No-Echo open space (healthy sensor, no reflective target in range)
+    if (!hasValid_ || elapsed(nowMs, lastValidAtMs_, cfg_.staleMs)) {
+      const bool wasValid = hasValid_;
+      if (wasValid) {
+        out.stale = true;
+        clear();
+      }
+      out.positioningStatus = PositioningStatus::NoTarget;
+      out.proximityState = PositioningStatus::NoTarget;
+      return;
+    }
+
+    // 4. Filter steady median vs unstable jitter
+    float filtered = 0.0f;
+    if (!window_.estimate(cfg_.steadySpreadMm, filtered)) {
+      if (window_.count() >= 3) {
+        // Valid echoes are arriving, but spread exceeds steadySpreadMm -> actively unstable/moving.
+        out.positioningStatus = PositioningStatus::Unstable;
+        out.proximityState = classifyTrendOrUnstable();
+      } else {
+        out.positioningStatus = PositioningStatus::Unknown;
+        out.proximityState = PositioningStatus::Unknown;
+      }
+      return;
+    }
+
+    const int16_t mm = static_cast<int16_t>(lroundf(filtered));
+    if (mm < cfg_.sensorMinMm || mm > cfg_.sensorMaxMm) {
+      out.positioningStatus = PositioningStatus::NoTarget;
+      out.proximityState = PositioningStatus::NoTarget;
+      return;
+    }
+
+    hasSteadyMedian_ = true;
+    lastSteadyMm_ = mm;
+    out.hasDistance = true;
+    out.stable = true;
+    out.distanceMm = mm;
+
+    // 5. Measurement positioning zone with hysteresis + transition debouncing
+    const PositioningStatus rawZone = classifyZoneWithHysteresis(mm, minMm, maxMm);
+    out.positioningStatus = commitZoneWithDebounce(nowMs, rawZone);
+
+    // 6. General robot proximity state (independent of measurement band; ignores rapid walk-by)
+    if (mm > cfg_.presenceMaxMm) {
+      out.proximityState = PositioningStatus::NoTarget;
+      out.sustainedPresence = false;
+    } else {
+      const bool held = presenceActive_ && elapsed(nowMs, presenceSinceMs_, cfg_.approachHoldMs);
+      out.sustainedPresence = held;
+      const PositioningStatus motion = detectTrend();
+      if (motion == PositioningStatus::Approaching || motion == PositioningStatus::MovingAway) {
+        out.proximityState = motion;
+      } else if (out.positioningStatus == PositioningStatus::InRange) {
+        out.proximityState = PositioningStatus::InRange;
+      } else if (held) {
+        out.proximityState = PositioningStatus::TargetDetected;
+      } else {
+        // Brief pass-by (< approachHoldMs) stays Unknown/non-triggering until sustained
+        out.proximityState = PositioningStatus::Unknown;
+      }
+    }
+  }
+
+  // Backward-compatible summary API (returns true only when a stable filtered distance exists).
   bool estimate(uint32_t nowMs,
                 int16_t& outDistanceMm,
                 PositioningStatus& outStatus,
                 int16_t minInRangeMm = DefaultMinInRangeMm,
                 int16_t maxInRangeMm = DefaultMaxInRangeMm) {
-    outDistanceMm = 0;
-    outStatus = PositioningStatus::Unavailable;
-    if (!hasValid_ || elapsed(nowMs, lastValidAtMs_, DefaultStaleMs)) {
-      clear();
-      return false;
-    }
-    float filtered = 0.0f;
-    if (!window_.estimate(DefaultMaxSpreadMm, filtered)) {
-      return false;
-    }
-    const int16_t mm = static_cast<int16_t>(lroundf(filtered));
-    if (mm < 20 || mm > 2000) return false;
-    outDistanceMm = mm;
-    if (mm < minInRangeMm) outStatus = PositioningStatus::TooClose;
-    else if (mm > maxInRangeMm) outStatus = PositioningStatus::TooFar;
-    else outStatus = PositioningStatus::InRange;
-    return true;
+    DistanceEstimate detail{};
+    estimateDetailed(nowMs, detail, minInRangeMm, maxInRangeMm);
+    outDistanceMm = detail.hasDistance ? detail.distanceMm : 0;
+    outStatus = detail.positioningStatus;
+    return detail.hasDistance;
   }
 
   bool hasRecentEcho(uint32_t nowMs) const {
-    return hasValid_ && !elapsed(nowMs, lastValidAtMs_, DefaultStaleMs);
+    return hasValid_ && !elapsed(nowMs, lastValidAtMs_, cfg_.staleMs);
+  }
+
+  bool isHealthyReady() const {
+    return everSeenEcho_ && stuckHighStreak_ < cfg_.faultStuckHighCount;
   }
 
  private:
+  void pushTrend(int16_t mm) {
+    trendBuf_[trendNext_] = mm;
+    trendNext_ = (trendNext_ + 1) % 4;
+    if (trendCount_ < 4) ++trendCount_;
+  }
+
+  void updatePresenceHold(uint32_t nowMs, int16_t mm) {
+    if (mm <= cfg_.presenceMaxMm) {
+      if (!presenceActive_) {
+        presenceActive_ = true;
+        presenceSinceMs_ = nowMs;
+      }
+    } else {
+      presenceActive_ = false;
+      presenceSinceMs_ = 0;
+    }
+  }
+
+  PositioningStatus detectTrend() const {
+    if (trendCount_ < 3) return PositioningStatus::Unknown;
+    const size_t oldestIdx = (trendCount_ < 4) ? 0 : trendNext_;
+    const size_t newestIdx = (trendNext_ + 3) % 4;
+    const size_t prevIdx = (trendNext_ + 2) % 4;
+    const int16_t oldest = trendBuf_[oldestIdx];
+    const int16_t prev = trendBuf_[prevIdx];
+    const int16_t newest = trendBuf_[newestIdx];
+    const int16_t delta = newest - oldest;
+    if (delta <= -cfg_.trendDeltaMm && newest <= prev + 15) {
+      return PositioningStatus::Approaching;
+    }
+    if (delta >= cfg_.trendDeltaMm && newest >= prev - 15) {
+      return PositioningStatus::MovingAway;
+    }
+    return PositioningStatus::Unknown;
+  }
+
+  PositioningStatus classifyTrendOrUnstable() const {
+    const PositioningStatus t = detectTrend();
+    return (t == PositioningStatus::Approaching || t == PositioningStatus::MovingAway)
+               ? t
+               : PositioningStatus::Unstable;
+  }
+
+  PositioningStatus classifyZoneWithHysteresis(int16_t mm, int16_t minMm, int16_t maxMm) const {
+    const int16_t h = cfg_.hysteresisMm;
+    if (committedZone_ == PositioningStatus::TooClose) {
+      if (mm < minMm + h) return PositioningStatus::TooClose;
+      return (mm > maxMm) ? PositioningStatus::TooFar : PositioningStatus::InRange;
+    }
+    if (committedZone_ == PositioningStatus::TooFar) {
+      if (mm > maxMm - h) return PositioningStatus::TooFar;
+      return (mm < minMm) ? PositioningStatus::TooClose : PositioningStatus::InRange;
+    }
+    if (committedZone_ == PositioningStatus::InRange) {
+      if (mm < minMm - h) return PositioningStatus::TooClose;
+      if (mm > maxMm + h) return PositioningStatus::TooFar;
+      return PositioningStatus::InRange;
+    }
+    if (mm < minMm) return PositioningStatus::TooClose;
+    if (mm > maxMm) return PositioningStatus::TooFar;
+    return PositioningStatus::InRange;
+  }
+
+  PositioningStatus commitZoneWithDebounce(uint32_t nowMs, PositioningStatus rawZone) {
+    const bool hasCommitted =
+        committedZone_ == PositioningStatus::TooClose ||
+        committedZone_ == PositioningStatus::InRange ||
+        committedZone_ == PositioningStatus::TooFar;
+    if (!hasCommitted) {
+      committedZone_ = rawZone;
+      pendingZone_ = rawZone;
+      pendingZoneSinceMs_ = nowMs;
+      return committedZone_;
+    }
+    if (rawZone == committedZone_) {
+      pendingZone_ = committedZone_;
+      pendingZoneSinceMs_ = nowMs;
+      return committedZone_;
+    }
+    if (rawZone != pendingZone_) {
+      pendingZone_ = rawZone;
+      pendingZoneSinceMs_ = nowMs;
+      return committedZone_;
+    }
+    if (elapsed(nowMs, pendingZoneSinceMs_, cfg_.stateDebounceMs)) {
+      committedZone_ = rawZone;
+    }
+    return committedZone_;
+  }
+
+  PositioningConfig cfg_{};
   Window<5> window_;
   uint32_t lastValidAtMs_ = 0;
   bool hasValid_ = false;
-  uint8_t consecutiveMisses_ = 0;
+  bool everSeenEcho_ = false;
+  bool hasSteadyMedian_ = false;
+  int16_t lastSteadyMm_ = 0;
+  uint8_t pendingOutlierCount_ = 0;
+  int16_t pendingOutlierMm_ = 0;
+  PositioningStatus committedZone_ = PositioningStatus::Unknown;
+  PositioningStatus pendingZone_ = PositioningStatus::Unknown;
+  uint32_t pendingZoneSinceMs_ = 0;
+  bool presenceActive_ = false;
+  uint32_t presenceSinceMs_ = 0;
+  int16_t trendBuf_[4]{};
+  size_t trendCount_ = 0;
+  size_t trendNext_ = 0;
+  uint16_t noEchoStreak_ = 0;
+  uint8_t stuckHighStreak_ = 0;
+  uint32_t lastEchoUs_ = 0;
+  uint32_t echoOkCount_ = 0;
+  uint32_t noEchoCount_ = 0;
+  uint32_t outlierCount_ = 0;
+  uint32_t stuckHighCount_ = 0;
 };
 } // namespace SensorQuality

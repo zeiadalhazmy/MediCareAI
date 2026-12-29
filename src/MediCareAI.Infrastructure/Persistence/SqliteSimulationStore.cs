@@ -153,15 +153,30 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
     {
         if (metadata is null) return existing;
         var scaleState = NormalizeScaleState(metadata.ScaleState);
+        var positioningStatus = PositioningStatusRule.Normalize(metadata.PositioningStatus);
+        var proximityState = PositioningStatusRule.Normalize(metadata.ProximityState);
+        int? incomingDistanceMm = metadata.DistanceMm is >= PositioningStatusRule.MinDistanceMm and <= PositioningStatusRule.MaxDistanceMm
+            ? metadata.DistanceMm
+            : null;
+        int? incomingNoEcho = metadata.DistanceNoEchoCount is >= 0 and <= 1000000
+            ? metadata.DistanceNoEchoCount
+            : null;
         var hasAny = metadata.MlxReady.HasValue || metadata.MaxReady.HasValue || metadata.DistanceReady.HasValue ||
                      metadata.MicReady.HasValue || metadata.SpeakerReady.HasValue ||
                      !string.IsNullOrWhiteSpace(metadata.AudioOutputSafetyMode) ||
                      metadata.SampleRateHz.HasValue || metadata.FreeHeapBytes.HasValue ||
-                     metadata.MaxPulseGapMs.HasValue || scaleState is not null;
+                     metadata.MaxPulseGapMs.HasValue || scaleState is not null ||
+                     incomingDistanceMm.HasValue || positioningStatus is not null ||
+                     proximityState is not null || incomingNoEcho.HasValue;
         if (!hasAny) return existing;
         var safety = !string.IsNullOrWhiteSpace(metadata.AudioOutputSafetyMode)
             ? metadata.AudioOutputSafetyMode.Trim()[..Math.Min(32, metadata.AudioOutputSafetyMode.Trim().Length)]
             : existing?.AudioOutputSafetyMode;
+        int? effectiveDistanceMm = incomingDistanceMm.HasValue
+            ? incomingDistanceMm
+            : (positioningStatus is not null && PositioningStatusRule.ClearsDistance(positioningStatus))
+                ? null
+                : existing?.DistanceMm;
         return new DeviceHardwareDiagnostics(
             metadata.MlxReady ?? existing?.MlxReady,
             metadata.MaxReady ?? existing?.MaxReady,
@@ -172,7 +187,11 @@ public sealed partial class SqliteSimulationStore : ISimulationStore
             metadata.SampleRateHz ?? existing?.SampleRateHz,
             metadata.FreeHeapBytes ?? existing?.FreeHeapBytes,
             metadata.MaxPulseGapMs ?? existing?.MaxPulseGapMs,
-            scaleState ?? existing?.ScaleState);
+            scaleState ?? existing?.ScaleState,
+            effectiveDistanceMm,
+            positioningStatus ?? existing?.PositioningStatus,
+            proximityState ?? existing?.ProximityState,
+            incomingNoEcho ?? existing?.DistanceNoEchoCount);
     }
 
     private static IReadOnlyList<string>? ParseCapabilitiesCsv(string? csv)

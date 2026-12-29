@@ -129,51 +129,142 @@ int main() {
   sf.observe(false, 25.0, 34.1);
   assert(!sf.estimate(1.5f, surfOut));
 
-  // P27-B02: HC-SR04 DistanceFilter (positioning only, non-blocking echo validation, outlier rejection,
-  // No-Echo handling, and stale expiry).
+  // P27-B07: HC-SR04 DistanceFilter (full 20..4000 mm band, outlier rejection, No-Echo vs
+  // sensor_fault, ECHO stuck-HIGH fault + recovery, hysteresis, transition debounce,
+  // approaching/moving_away trends, unstable jitter, rapid walk-by rejection, configurable band).
   int16_t rawMm = 0;
-  assert(!echoUsToDistanceMm(0, rawMm));
-  assert(!echoUsToDistanceMm(50, rawMm));       // < 20 mm rejected
-  assert(!echoUsToDistanceMm(25000, rawMm));    // > 2000 mm / No-Echo rejected
-  assert(echoUsToDistanceMm(1749, rawMm) && rawMm >= 299 && rawMm <= 301); // ~300 mm
+  assert(!echoUsToDistanceMm(0, rawMm));          // No-Echo NEVER becomes 0 mm
+  assert(!echoUsToDistanceMm(50, rawMm));         // < 20 mm rejected
+  assert(!echoUsToDistanceMm(25000, rawMm));      // > 4000 mm / timeout rejected
+  assert(echoUsToDistanceMm(1749, rawMm) && rawMm >= 299 && rawMm <= 301);   // ~300 mm
+  assert(echoUsToDistanceMm(17493, rawMm) && rawMm >= 2995 && rawMm <= 3005); // ~3000 mm (within 4000 mm)
 
   DistanceFilter dist;
+  DistanceEstimate est{};
   int16_t dMm = 0;
   PositioningStatus pos = PositioningStatus::Unavailable;
-  // Build steady ~300 mm target (1749 us) -> in_range
-  dist.observeEchoUs(1000, 1749, true);
-  dist.observeEchoUs(1250, 1760, true);
-  assert(!dist.estimate(1300, dMm, pos)); // needs 3 consistent samples
-  dist.observeEchoUs(1500, 1740, true);
-  assert(dist.estimate(1600, dMm, pos));
-  assert(dMm >= 298 && dMm <= 303 && pos == PositioningStatus::InRange);
 
-  // Single multipath outlier (11000 us -> ~1886 mm) must NOT blank steady reading
-  dist.observeEchoUs(1750, 11000, true);
-  assert(dist.estimate(1800, dMm, pos) && pos == PositioningStatus::InRange);
+  // 1. Boot startup -> Unknown before 12 misses, then SensorFault if never echoed; recovers on valid echoes!
+  for (uint32_t i = 0; i < 5; ++i) dist.observeEchoUs(100 + i * 120, 0, false, false);
+  dist.estimateDetailed(700, est);
+  assert(!est.ready && !est.fault && est.positioningStatus == PositioningStatus::Unknown);
+  for (uint32_t i = 5; i < 12; ++i) dist.observeEchoUs(100 + i * 120, 0, false, false);
+  dist.estimateDetailed(1600, est);
+  assert(!est.ready && est.fault && est.positioningStatus == PositioningStatus::SensorFault);
 
-  // Single No-Echo glitch tolerated; 3 consecutive No-Echo misses clear cleanly
-  dist.observeEchoUs(2000, 0, false);
-  assert(dist.estimate(2050, dMm, pos));
-  dist.observeEchoUs(2250, 0, false);
-  dist.observeEchoUs(2500, 0, false);
-  assert(!dist.estimate(2550, dMm, pos) && pos == PositioningStatus::Unavailable);
+  // Automatic recovery once valid echoes arrive (~300 mm -> 1749 us -> InRange)
+  dist.observeEchoUs(2000, 1749, true);
+  dist.observeEchoUs(2120, 1760, true);
+  assert(!dist.estimate(2150, dMm, pos)); // needs 3 consistent samples
+  dist.observeEchoUs(2240, 1740, true);
+  dist.estimateDetailed(2260, est);
+  assert(est.ready && !est.fault && est.hasDistance && est.stable);
+  assert(est.distanceMm >= 298 && est.distanceMm <= 303 && est.positioningStatus == PositioningStatus::InRange);
 
-  // Too close (~100 mm -> 583 us)
-  dist.observeEchoUs(3000, 583, true);
-  dist.observeEchoUs(3250, 590, true);
-  dist.observeEchoUs(3500, 580, true);
-  assert(dist.estimate(3600, dMm, pos) && pos == PositioningStatus::TooClose);
+  // 2. Single multipath outlier spike (11000 us -> ~1886 mm) rejected without blanking steady reading
+  dist.observeEchoUs(2360, 11000, true);
+  dist.estimateDetailed(2380, est);
+  assert(est.hasDistance && est.positioningStatus == PositioningStatus::InRange && est.outlierCount >= 1);
 
-  // Too far (~700 mm -> 4082 us)
+  // 3. Hysteresis & debounce at calibrated 80 mm boundary: 70 mm (within 20 mm hysteresis band) stays InRange!
+  //    Even dropping to 52 mm (< 80 - 20 = 60 mm) does NOT flip immediately until held >= 300 ms!
+  dist.observeEchoUs(2480, 408, true); // ~70 mm
+  dist.observeEchoUs(2600, 408, true);
+  dist.observeEchoUs(2720, 408, true);
+  dist.estimateDetailed(2740, est);
+  assert(est.hasDistance && est.positioningStatus == PositioningStatus::InRange); // hysteresis holds!
+
+  dist.observeEchoUs(2840, 303, true); // ~52 mm (< 80 - 20 = 60 mm)
+  dist.observeEchoUs(2960, 303, true);
+  dist.observeEchoUs(3080, 303, true);
+  dist.estimateDetailed(3100, est);
+  assert(est.positioningStatus == PositioningStatus::InRange); // debounce not yet elapsed (< 300 ms)
+  dist.observeEchoUs(3420, 303, true);
+  dist.estimateDetailed(3450, est);
+  assert(est.positioningStatus == PositioningStatus::TooClose); // committed after >= 300 ms!
+
+  // 4. Genuine step move to ~700 mm (4082 us) tracks cleanly after 2nd consistent sample + debounce
+  dist.observeEchoUs(3600, 4082, true);
+  dist.observeEchoUs(3720, 4090, true);
+  dist.observeEchoUs(3840, 4075, true);
+  dist.observeEchoUs(4180, 4082, true);
+  dist.estimateDetailed(4200, est);
+  assert(est.hasDistance && est.distanceMm >= 695 && est.distanceMm <= 705 && est.positioningStatus == PositioningStatus::TooFar);
+
+  // 5. Healthy No-Echo open space (4 consecutive misses on previously working sensor -> NoTarget, ready=true)
+  dist.observeEchoUs(4320, 0, false);
+  assert(dist.estimate(4350, dMm, pos)); // single miss tolerated
+  dist.observeEchoUs(4440, 0, false);
+  dist.observeEchoUs(4560, 0, false);
+  dist.observeEchoUs(4680, 0, false);
+  dist.estimateDetailed(4700, est);
+  assert(est.ready && !est.fault && !est.hasDistance && est.positioningStatus == PositioningStatus::NoTarget);
+  assert(est.proximityState == PositioningStatus::NoTarget);
+
+  // 6. Rapid walk-by (< 800 ms) must NOT assert sustainedPresence / TargetDetected; sustained (>= 800 ms) DOES!
+  dist.observeEchoUs(5000, 4665, true); // ~800 mm (within presenceMax=1500, interactionMax=1000)
+  dist.observeEchoUs(5120, 4670, true);
+  dist.observeEchoUs(5240, 4660, true);
+  dist.estimateDetailed(5300, est);
+  assert(est.hasDistance && !est.sustainedPresence && est.proximityState == PositioningStatus::Unknown);
+  dist.observeEchoUs(5850, 4665, true);
+  dist.estimateDetailed(5900, est);
+  assert(est.sustainedPresence && est.proximityState == PositioningStatus::TargetDetected);
+
+  // 7. Approaching and MovingAway trend detection
   dist.clear();
-  dist.observeEchoUs(4000, 4082, true);
-  dist.observeEchoUs(4250, 4100, true);
-  dist.observeEchoUs(4500, 4070, true);
-  assert(dist.estimate(4600, dMm, pos) && pos == PositioningStatus::TooFar);
+  dist.observeEchoUs(6000, 5248, true); // ~900 mm
+  dist.observeEchoUs(6120, 4956, true); // ~850 mm
+  dist.observeEchoUs(6240, 4665, true); // ~800 mm
+  dist.observeEchoUs(6360, 4373, true); // ~750 mm
+  dist.estimateDetailed(6380, est);
+  assert(est.proximityState == PositioningStatus::Approaching);
 
-  // Stale (> 3000 ms) clears and returns unavailable
-  assert(!dist.estimate(7600, dMm, pos) && pos == PositioningStatus::Unavailable);
+  dist.clear();
+  dist.observeEchoUs(7000, 3500, true); // ~600 mm
+  dist.observeEchoUs(7120, 3790, true); // ~650 mm
+  dist.observeEchoUs(7240, 4082, true); // ~700 mm
+  dist.observeEchoUs(7360, 4373, true); // ~750 mm
+  dist.estimateDetailed(7380, est);
+  assert(est.proximityState == PositioningStatus::MovingAway);
 
-  std::cout << "PASS P16/P27-B02 sensor stability, HC-SR04 distance filter, independent HR/SpO2, artifact rejection, surface filter, debounce, expiry and rollover\n";
+  // 8. Unstable jitter detection (contradictory spread > 50 mm -> Unstable, never false InRange)
+  dist.clear();
+  dist.observeEchoUs(8000, 1200, true); // ~206 mm
+  dist.observeEchoUs(8120, 2400, true); // ~412 mm
+  dist.observeEchoUs(8240, 1500, true); // ~257 mm
+  dist.observeEchoUs(8360, 2900, true); // ~497 mm
+  dist.estimateDetailed(8380, est);
+  assert(!est.stable && est.positioningStatus == PositioningStatus::Unstable);
+
+  // 9. ECHO stuck-HIGH fault (8 consecutive stuckHigh ~1s -> SensorFault, ready=false) + automatic recovery
+  for (uint32_t i = 0; i < 8; ++i) {
+    dist.observeEchoUs(9000 + i * 120, 0, false, true);
+  }
+  dist.estimateDetailed(9960, est);
+  assert(est.fault && !est.ready && est.positioningStatus == PositioningStatus::SensorFault);
+  // Recovers once ECHO releases and 3 valid echoes return
+  dist.observeEchoUs(10200, 1749, true, false);
+  dist.observeEchoUs(10320, 1749, true, false);
+  dist.observeEchoUs(10440, 1749, true, false);
+  dist.estimateDetailed(10460, est);
+  assert(!est.fault && est.ready && est.hasDistance && est.positioningStatus == PositioningStatus::InRange);
+
+  // 10. Stale (> 3000 ms) clears and returns NoTarget with stale=true
+  dist.estimateDetailed(13600, est);
+  assert(!est.hasDistance && est.stale && est.positioningStatus == PositioningStatus::NoTarget);
+
+  // 11. Configurable measurement thresholds (e.g. 100..250 mm)
+  PositioningConfig customCfg{};
+  customCfg.measureMinMm = 100;
+  customCfg.measureMaxMm = 250;
+  dist.resetAll();
+  dist.setConfig(customCfg);
+  dist.observeEchoUs(14000, 1166, true); // ~200 mm -> InRange under 100..250
+  dist.observeEchoUs(14120, 1166, true);
+  dist.observeEchoUs(14240, 1166, true);
+  dist.estimateDetailed(14260, est);
+  assert(est.hasDistance && est.positioningStatus == PositioningStatus::InRange);
+
+  std::cout << "PASS P16/P27-B02/P27-B07 sensor stability, HC-SR04 intelligent positioning engine (hysteresis, debounce, outliers, trends, stuck-HIGH fault, recovery, walk-by filter), independent HR/SpO2, artifact rejection, surface filter, debounce, expiry and rollover\n";
 }

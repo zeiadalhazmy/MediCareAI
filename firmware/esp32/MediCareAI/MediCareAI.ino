@@ -45,8 +45,8 @@ constexpr bool BuzzerActiveHigh = true;
 constexpr uint32_t ReportMs = 1000;
 constexpr uint32_t DiagnosticMs = 2000;
 constexpr uint32_t MaxPulseServiceGapMs = 120;
-constexpr uint32_t DistanceTriggerMs = 250;
-constexpr uint32_t DistanceEchoTimeoutUs = 25000;
+constexpr uint32_t DistanceTriggerMs = 120;
+constexpr uint32_t DistanceEchoTimeoutUs = 32000;
 
 Adafruit_MLX90614 mlx;
 PulseOximeter pox;
@@ -65,6 +65,12 @@ char serialCmdBuf[64] = {};
 size_t serialCmdLen = 0;
 bool pulseServiced = false;
 bool beatPending = false;
+uint32_t totalBeatsDetected = 0;
+uint32_t fifoOvfRecoveries = 0;
+uint32_t lastFifoWatchdogAt = 0;
+uint32_t hw511LowEdges = 0;
+bool hw511PrevRaw = false;
+const char* currentIrLedLabel = "14.2mA";
 SensorQuality::DebouncedObject objectFilter;
 SensorQuality::SurfaceFilter surfaceFilter;
 SensorQuality::PulseWindow pulseWindow;
@@ -89,7 +95,7 @@ void IRAM_ATTR onDistanceEchoChange() {
   } else if (gEchoMeasuring) {
     const int64_t diff = nowUs - gEchoRiseUs;
     gEchoMeasuring = false;
-    if (diff > 0 && diff <= 60000) {
+    if (diff > 0 && diff <= 40000) {
       gEchoDurationUs = static_cast<uint32_t>(diff);
       gEchoCompleted = true;
     }
@@ -111,17 +117,34 @@ void serviceDistance(uint32_t nowMs) {
   if (completed) {
     distancePingInFlight = false;
     distanceSensorSeen = true;
-    distanceFilter.observeEchoUs(nowMs, durationUs, true);
+    distanceFilter.observeEchoUs(nowMs, durationUs, true, false);
   } else if (distancePingInFlight && (esp_timer_get_time() - distancePingTriggeredUs) > DistanceEchoTimeoutUs) {
     distancePingInFlight = false;
     portENTER_CRITICAL(&gEchoMux);
     gEchoMeasuring = false;
     portEXIT_CRITICAL(&gEchoMux);
-    distanceFilter.observeEchoUs(nowMs, 0, false);
+    // Real HC-SR04 clones hold ECHO HIGH ~38 ms on normal open-room/angled No-Echo;
+    // treat 32 ms timeout as No-Echo here, and only classify stuck-HIGH if ECHO is STILL
+    // latched HIGH 120 ms later at the next trigger cycle.
+    distanceFilter.observeEchoUs(nowMs, 0, false, false);
   }
 
   if (!distancePingInFlight && elapsed(nowMs, lastDistanceTriggerAt, DistanceTriggerMs)) {
     lastDistanceTriggerAt = nowMs;
+    // Guard against HC-SR04 clone ECHO latch-HIGH: if ECHO is still HIGH 120 ms after last trigger,
+    // record stuckHigh; every 4th stuck tick, send one unlatch trigger pulse to help clones recover.
+    if (digitalRead(Pins::DistanceEcho) == HIGH) {
+      distanceFilter.observeEchoUs(nowMs, 0, false, true);
+      static uint8_t unlatchDiv = 0;
+      if ((++unlatchDiv % 4u) == 0u) {
+        digitalWrite(Pins::DistanceTrig, LOW);
+        delayMicroseconds(2);
+        digitalWrite(Pins::DistanceTrig, HIGH);
+        delayMicroseconds(10);
+        digitalWrite(Pins::DistanceTrig, LOW);
+      }
+      return;
+    }
     portENTER_CRITICAL(&gEchoMux);
     gEchoCompleted = false;
     gEchoMeasuring = false;
@@ -171,18 +194,44 @@ bool elapsed(uint32_t now, uint32_t since, uint32_t interval) {
   return SensorQuality::elapsed(now, since, interval);
 }
 
-void onBeatDetected() { beatPending = true; }
+void onBeatDetected() {
+  beatPending = true;
+  ++totalBeatsDetected;
+}
+
+bool max30100ReadReg(uint8_t reg, uint8_t& val, uint8_t& i2cErr);
+
+void max30100ResetFifo() {
+  Wire.beginTransmission(0x57); Wire.write(0x02); Wire.write(0); Wire.endTransmission();
+  Wire.beginTransmission(0x57); Wire.write(0x03); Wire.write(0); Wire.endTransmission();
+  Wire.beginTransmission(0x57); Wire.write(0x04); Wire.write(0); Wire.endTransmission();
+}
 
 void servicePulse() {
   if (!pulseReady) return;
   const uint32_t now = millis();
+  bool forceFifoCheck = false;
   if (pulseServiced) {
     const uint32_t gap = now - lastPulseServiceAt;
     if (gap > maxPulseGap) maxPulseGap = gap;
-    if (gap > MaxPulseServiceGapMs) pulseWindow.clear();
+    if (gap > MaxPulseServiceGapMs) {
+      pulseWindow.clear();
+      forceFifoCheck = true;
+    }
   }
   pulseServiced = true;
   lastPulseServiceAt = now;
+  // Guard against oxullo/MAX30100 FIFO overflow deadlock ((wr - rd) & 15 == 0 when ovf == 15):
+  // inspect FIFO_OVF (0x03) periodically and immediately clear pointers if overflow occurred.
+  if (forceFifoCheck || elapsed(now, lastFifoWatchdogAt, 1000)) {
+    lastFifoWatchdogAt = now;
+    uint8_t ovf = 0, err = 0;
+    if (max30100ReadReg(0x03, ovf, err) && ovf > 0) {
+      max30100ResetFifo();
+      pulseWindow.clear();
+      ++fifoOvfRecoveries;
+    }
+  }
   beatPending = false;
   pox.update();
   // Read estimates AFTER update; do not count repeated report ticks as new beats.
@@ -190,9 +239,139 @@ void servicePulse() {
 }
 
 void updateObject(uint32_t now) {
-  objectDetected = objectFilter.update(digitalRead(Pins::Object) == LOW, now);
+  const bool rawLow = digitalRead(Pins::Object) == LOW;
+  if (rawLow && !hw511PrevRaw) ++hw511LowEdges;
+  hw511PrevRaw = rawLow;
+  objectDetected = objectFilter.update(rawLow, now);
   // Never carry surface values from a previous target.
   if (!objectDetected) surfaceFilter.clear();
+}
+
+// Read a single MAX30100 (0x57) register with I2C error status.
+bool max30100ReadReg(uint8_t reg, uint8_t& val, uint8_t& i2cErr) {
+  Wire.beginTransmission(0x57);
+  Wire.write(reg);
+  i2cErr = Wire.endTransmission(false);
+  if (i2cErr != 0) return false;
+  if (Wire.requestFrom(static_cast<uint8_t>(0x57), static_cast<uint8_t>(1)) != 1) {
+    i2cErr = 99;
+    return false;
+  }
+  val = static_cast<uint8_t>(Wire.read());
+  return true;
+}
+
+void printPulseStatus() {
+  uint8_t partId = 0, revId = 0, modeCfg = 0, spo2Cfg = 0, ledCfg = 0;
+  uint8_t fifoWr = 0, fifoOvf = 0, fifoRd = 0;
+  uint8_t e1 = 0, e2 = 0, e3 = 0, e4 = 0, e5 = 0, e6 = 0, e7 = 0, e8 = 0;
+  max30100ReadReg(0xFF, partId, e1);
+  max30100ReadReg(0xFE, revId, e2);
+  max30100ReadReg(0x06, modeCfg, e3);
+  max30100ReadReg(0x07, spo2Cfg, e4);
+  max30100ReadReg(0x09, ledCfg, e5);
+  max30100ReadReg(0x02, fifoWr, e6);
+  max30100ReadReg(0x03, fifoOvf, e7);
+  max30100ReadReg(0x04, fifoRd, e8);
+  const uint8_t anyErr = e1 | e2 | e3 | e4 | e5 | e6 | e7 | e8;
+  Serial.printf(
+      "MAX30100 status: ready=%d partId=0x%02X rev=0x%02X mode=0x%02X spo2Cfg=0x%02X ledCfg=0x%02X "
+      "(redNib=0x%X irNib=0x%X cfgIr=%s redBias=%u) fifoWr=%u fifoRd=%u fifoOvf=%u ovfRec=%lu "
+      "i2cErr=%u beats=%lu rawBpm=%.1f rawSpO2=%u maxGapMs=%lu\n",
+      pulseReady ? 1 : 0, partId, revId, modeCfg, spo2Cfg, ledCfg,
+      (ledCfg >> 4) & 0x0F, ledCfg & 0x0F, currentIrLedLabel,
+      pulseReady ? static_cast<unsigned>(pox.getRedLedCurrentBias()) : 0u,
+      fifoWr, fifoRd, fifoOvf, static_cast<unsigned long>(fifoOvfRecoveries), anyErr,
+      static_cast<unsigned long>(totalBeatsDetected),
+      pulseReady ? pox.getHeartRate() : 0.0f,
+      pulseReady ? static_cast<unsigned>(pox.getSpO2()) : 0u,
+      static_cast<unsigned long>(maxPulseGap));
+}
+
+// On-demand 2.0-second raw MAX30100 FIFO capture (diagnostic only; does not modify normal exam path).
+void runPulseRawSample() {
+  if (!pulseReady) {
+    Serial.println("MAX30100 sample: sensor not ready");
+    return;
+  }
+  // Reset FIFO pointers/overflow cleanly before 2s capture.
+  Wire.beginTransmission(0x57); Wire.write(0x02); Wire.write(0); Wire.endTransmission();
+  Wire.beginTransmission(0x57); Wire.write(0x03); Wire.write(0); Wire.endTransmission();
+  Wire.beginTransmission(0x57); Wire.write(0x04); Wire.write(0); Wire.endTransmission();
+
+  uint32_t samples = 0, i2cErrs = 0, irSat = 0, redSat = 0, irZero = 0, redZero = 0;
+  uint64_t irSum = 0, redSum = 0;
+  uint16_t irMin = 65535, irMax = 0, redMin = 65535, redMax = 0;
+  uint8_t maxOvf = 0;
+  const uint32_t startMs = millis();
+  while (uint32_t(millis() - startMs) < 2000u) {
+    uint8_t wr = 0, rd = 0, ovf = 0, e1 = 0, e2 = 0, e3 = 0;
+    if (!max30100ReadReg(0x02, wr, e1) || !max30100ReadReg(0x04, rd, e2) || !max30100ReadReg(0x03, ovf, e3)) {
+      ++i2cErrs;
+      delay(5);
+      continue;
+    }
+    if (ovf > maxOvf) maxOvf = ovf;
+    const uint8_t toRead = static_cast<uint8_t>((wr - rd) & 0x0F);
+    if (toRead > 0) {
+      Wire.beginTransmission(0x57);
+      Wire.write(0x05);
+      const uint8_t e = Wire.endTransmission(false);
+      if (e != 0) {
+        ++i2cErrs;
+      } else {
+        const uint8_t want = static_cast<uint8_t>(toRead * 4u);
+        const uint8_t got = Wire.requestFrom(static_cast<uint8_t>(0x57), want);
+        if (got != want) {
+          ++i2cErrs;
+          while (Wire.available()) Wire.read();
+        } else {
+          for (uint8_t i = 0; i < toRead; ++i) {
+            const uint8_t b0 = static_cast<uint8_t>(Wire.read());
+            const uint8_t b1 = static_cast<uint8_t>(Wire.read());
+            const uint8_t b2 = static_cast<uint8_t>(Wire.read());
+            const uint8_t b3 = static_cast<uint8_t>(Wire.read());
+            const uint16_t ir = static_cast<uint16_t>((b0 << 8) | b1);
+            const uint16_t red = static_cast<uint16_t>((b2 << 8) | b3);
+            ++samples;
+            irSum += ir;
+            redSum += red;
+            if (ir < irMin) irMin = ir;
+            if (ir > irMax) irMax = ir;
+            if (red < redMin) redMin = red;
+            if (red > redMax) redMax = red;
+            if (ir >= 65000u) ++irSat;
+            if (red >= 65000u) ++redSat;
+            if (ir == 0u) ++irZero;
+            if (red == 0u) ++redZero;
+          }
+        }
+      }
+    }
+    delay(5);
+  }
+  uint8_t ledCfg = 0, eLed = 0;
+  max30100ReadReg(0x09, ledCfg, eLed);
+  const uint32_t irDc = samples ? static_cast<uint32_t>(irSum / samples) : 0u;
+  const uint32_t redDc = samples ? static_cast<uint32_t>(redSum / samples) : 0u;
+  const uint16_t irP2p = samples ? static_cast<uint16_t>(irMax - irMin) : 0u;
+  const uint16_t redP2p = samples ? static_cast<uint16_t>(redMax - redMin) : 0u;
+  Serial.printf(
+      "MAX30100 sample(2s): cfgIr=%s ledCfg=0x%02X samples=%lu fifoOvf=%u i2cErr=%lu | "
+      "IR dc=%lu p2p=%u [%u..%u] sat=%lu zero=%lu | "
+      "RED dc=%lu p2p=%u [%u..%u] sat=%lu zero=%lu\n",
+      currentIrLedLabel, ledCfg,
+      static_cast<unsigned long>(samples), static_cast<unsigned>(maxOvf),
+      static_cast<unsigned long>(i2cErrs),
+      static_cast<unsigned long>(irDc), static_cast<unsigned>(irP2p),
+      static_cast<unsigned>(samples ? irMin : 0u), static_cast<unsigned>(irMax),
+      static_cast<unsigned long>(irSat), static_cast<unsigned long>(irZero),
+      static_cast<unsigned long>(redDc), static_cast<unsigned>(redP2p),
+      static_cast<unsigned>(samples ? redMin : 0u), static_cast<unsigned>(redMax),
+      static_cast<unsigned long>(redSat), static_cast<unsigned long>(redZero));
+  // Clear pulse window so post-diagnostic beats start cleanly.
+  pulseWindow.clear();
+  lastPulseServiceAt = millis();
 }
 
 void printNumberOrNull(double value, bool valid, uint8_t decimals) {
@@ -231,10 +410,13 @@ void reportSensors(uint32_t now) {
   // Median from up to five reports, requiring three consistent recent values.
   const bool surfaceCandidate = surfaceFilter.estimate(1.5f, filteredSurface);
 
-  // Non-blocking HC-SR04 positioning estimate (complementary to HW-511; never replaces objectDetected).
-  int16_t filteredDistanceMm = 0;
-  SensorQuality::PositioningStatus positioningStatus = SensorQuality::PositioningStatus::Unavailable;
-  const bool hasDistance = distanceFilter.estimate(now, filteredDistanceMm, positioningStatus);
+  // Non-blocking HC-SR04 positioning & proximity estimate (complementary to HW-511; never replaces objectDetected).
+  SensorQuality::DistanceEstimate distEst{};
+  distanceFilter.estimateDetailed(now, distEst);
+  const int16_t filteredDistanceMm = distEst.distanceMm;
+  const bool hasDistance = distEst.hasDistance;
+  const SensorQuality::PositioningStatus positioningStatus = distEst.positioningStatus;
+  const SensorQuality::PositioningStatus proximityState = distEst.proximityState;
 
   // Read latest non-blocking BLE scale snapshot (kg only; never blocks Core 1 MAX30100 loop).
   // Confirmed stable weight delivery is owned durably by Lan::worker()'s StableDeliveryBuffer
@@ -254,7 +436,9 @@ void reportSensors(uint32_t now) {
       uint32_t(now - scaleSnap.liveCapturedAtMs) <= ScaleFreshMs;
 
 #ifdef MEDICARE_LAN_ENABLED
-  Lan::updateSensorDiagnostics(temperatureReady, pulseReady, distanceSensorSeen && distanceFilter.hasRecentEcho(now), maxPulseGap);
+  Lan::updateSensorDiagnostics(temperatureReady, pulseReady, distEst.ready, maxPulseGap,
+                               filteredDistanceMm, hasDistance, positioningStatus,
+                               proximityState, distEst.noEchoStreak);
   Lan::submit({millis(), sensorGeneration, filteredSurface, bpm, spo2,
                surfaceCandidate, hasBpm, hasSpo2, objectDetected,
                filteredDistanceMm, hasDistance, positioningStatus,
@@ -295,12 +479,18 @@ void reportSensors(uint32_t now) {
   Serial.print(",\"objectDetected\":");
   Serial.print(objectDetected ? "true" : "false");
   Serial.print(",\"distanceReady\":");
-  Serial.print((distanceSensorSeen && distanceFilter.hasRecentEcho(now)) ? "true" : "false");
+  Serial.print(distEst.ready ? "true" : "false");
   Serial.print(",\"distanceMm\":");
   printNumberOrNull(filteredDistanceMm, hasDistance, 0);
   Serial.print(",\"positioningStatus\":\"");
   Serial.print(SensorQuality::positioningStatusName(positioningStatus));
-  Serial.print("\"");
+  servicePulse();
+  Serial.print("\",\"proximityState\":\"");
+  Serial.print(SensorQuality::positioningStatusName(proximityState));
+  Serial.print("\",\"distanceEchoUs\":");
+  Serial.print(distEst.lastEchoUs);
+  Serial.print(",\"distanceNoEcho\":");
+  Serial.print(distEst.noEchoStreak);
   Serial.print(",\"hasHeartRate\":");
   Serial.print(hasBpm ? "true" : "false");
   Serial.print(",\"hasSpO2\":");
@@ -351,7 +541,9 @@ void setup() {
   temperatureReady = mlx.begin();
   pulseReady = pox.begin();
   if (pulseReady) {
-    pox.setIRLedCurrent(MAX30100_LED_CURR_7_6MA);
+    // Empirically selected lowest optimal IR current on COM5 (7.6/14.2/20.8/27.1 mA sweep):
+    // balanced ~19k IR / ~15k RED DC, zero saturation, 13 beats/8s, half the power of 27.1 mA.
+    pox.setIRLedCurrent(MAX30100_LED_CURR_14_2MA);
     pox.setOnBeatDetectedCallback(onBeatDetected);
   }
   // MAX30100 initialization may select a different bus clock.
@@ -373,6 +565,12 @@ void setup() {
                 BuzzerType == Indicators::BuzzerMode::Passive ? "passive" : "active",
                 BuzzerActiveHigh ? "active-high" : "active-low");
   Serial.println("Educational prototype; no clinical interpretation.");
+  // Flush MAX30100 FIFO AFTER BleScaleAdapter::begin() and Lan::begin() so boot latency (>160 ms)
+  // never leaves the 16-sample FIFO deadlocked with fifoWr==fifoRd==0 and fifoOvf==15!
+  if (pulseReady) {
+    max30100ResetFifo();
+    lastFifoWatchdogAt = millis();
+  }
 }
 
 void pollScaleSerialCommands() {
@@ -388,6 +586,78 @@ void pollScaleSerialCommands() {
         Serial.println("BLE scale: immediate rescan requested");
       } else if (strcmp(serialCmdBuf, "scale forget") == 0) {
         BleScaleAdapter::forgetBoundScale();
+      } else if (strcmp(serialCmdBuf, "pulse status") == 0) {
+        printPulseStatus();
+      } else if (strcmp(serialCmdBuf, "pulse sample") == 0) {
+        runPulseRawSample();
+      } else if (strncmp(serialCmdBuf, "pulse curr ", 11) == 0) {
+        const char* arg = serialCmdBuf + 11;
+        if (!pulseReady) {
+          Serial.println("MAX30100: sensor not ready");
+        } else if (strcmp(arg, "7.6") == 0) {
+          pox.setIRLedCurrent(MAX30100_LED_CURR_7_6MA);
+          currentIrLedLabel = "7.6mA";
+          totalBeatsDetected = 0; pulseWindow.clear();
+          printPulseStatus();
+        } else if (strcmp(arg, "14.2") == 0) {
+          pox.setIRLedCurrent(MAX30100_LED_CURR_14_2MA);
+          currentIrLedLabel = "14.2mA";
+          totalBeatsDetected = 0; pulseWindow.clear();
+          printPulseStatus();
+        } else if (strcmp(arg, "20.8") == 0) {
+          pox.setIRLedCurrent(MAX30100_LED_CURR_20_8MA);
+          currentIrLedLabel = "20.8mA";
+          totalBeatsDetected = 0; pulseWindow.clear();
+          printPulseStatus();
+        } else if (strcmp(arg, "27.1") == 0) {
+          pox.setIRLedCurrent(MAX30100_LED_CURR_27_1MA);
+          currentIrLedLabel = "27.1mA";
+          totalBeatsDetected = 0; pulseWindow.clear();
+          printPulseStatus();
+        } else {
+          Serial.println("MAX30100: usage 'pulse curr <7.6|14.2|20.8|27.1>'");
+        }
+      } else if (strcmp(serialCmdBuf, "hw511 status") == 0) {
+        const bool rawLow = digitalRead(Pins::Object) == LOW;
+        const double surfC = temperatureReady ? mlx.readObjectTempC() : NAN;
+        const double ambC = temperatureReady ? mlx.readAmbientTempC() : NAN;
+        SensorQuality::DistanceEstimate de{};
+        distanceFilter.estimateDetailed(millis(), de);
+        Serial.printf("HW-511: pin27=%s rawDetected=%d debounced=%d lowEdges=%lu ambC=%.2f surfC=%.2f distMm=%d pos=%s\n",
+                      rawLow ? "LOW(active)" : "HIGH(idle)", rawLow ? 1 : 0,
+                      objectDetected ? 1 : 0, static_cast<unsigned long>(hw511LowEdges),
+                      ambC, surfC, static_cast<int>(de.distanceMm),
+                      SensorQuality::positioningStatusName(de.positioningStatus));
+      } else if (strcmp(serialCmdBuf, "dist status") == 0) {
+        SensorQuality::DistanceEstimate de{};
+        distanceFilter.estimateDetailed(millis(), de);
+        const auto& c = distanceFilter.config();
+        Serial.printf("HC-SR04: ready=%d fault=%d hasDist=%d mm=%d pos=%s prox=%s echoUs=%lu ok=%lu noEcho=%lu streak=%u outliers=%lu stuckHigh=%lu band=%d..%dmm presMax=%dmm echoPin=%d\n",
+                      de.ready ? 1 : 0, de.fault ? 1 : 0, de.hasDistance ? 1 : 0,
+                      static_cast<int>(de.distanceMm),
+                      SensorQuality::positioningStatusName(de.positioningStatus),
+                      SensorQuality::positioningStatusName(de.proximityState),
+                      static_cast<unsigned long>(de.lastEchoUs),
+                      static_cast<unsigned long>(de.echoOkCount),
+                      static_cast<unsigned long>(de.noEchoCount),
+                      static_cast<unsigned>(de.noEchoStreak),
+                      static_cast<unsigned long>(de.outlierCount),
+                      static_cast<unsigned long>(de.stuckHighCount),
+                      static_cast<int>(c.measureMinMm), static_cast<int>(c.measureMaxMm),
+                      static_cast<int>(c.presenceMaxMm),
+                      digitalRead(Pins::DistanceEcho));
+      } else if (strncmp(serialCmdBuf, "dist range ", 11) == 0) {
+        int minVal = 0, maxVal = 0;
+        if (sscanf(serialCmdBuf + 11, "%d %d", &minVal, &maxVal) == 2 &&
+            minVal >= 20 && maxVal > minVal + 40 && maxVal <= 4000) {
+          auto cfg = distanceFilter.config();
+          cfg.measureMinMm = static_cast<int16_t>(minVal);
+          cfg.measureMaxMm = static_cast<int16_t>(maxVal);
+          distanceFilter.setConfig(cfg);
+          Serial.printf("HC-SR04: updated measurement band to %d..%d mm\n", minVal, maxVal);
+        } else {
+          Serial.println("HC-SR04: usage 'dist range <minMm> <maxMm>' (20..4000, span > 40)");
+        }
       } else if (strncmp(serialCmdBuf, "scale select ", 13) == 0) {
         const char* arg = serialCmdBuf + 13;
         if (strlen(arg) == 17 && BleScaleAdapter::selectScaleByMac(arg)) {

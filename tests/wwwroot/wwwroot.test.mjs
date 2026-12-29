@@ -4186,3 +4186,194 @@ test('P27-B06: unified full examination integrates weight, skip/retry, refresh h
   assert.ok(reportHtml.includes('60.20 kg'));
   assert.equal(reportHtml.includes('مؤشر كتلة الجسم'), false, 'BMI must not appear when height is absent');
 });
+
+test('P27-B07: Intelligent HC-SR04 positioning labels, short Arabic voice cues, temperature pause/resume, pulse/weight independence, and idle proximity greeting guard', async () => {
+  const {
+    formatPositioningGuidanceAr,
+    createProximityGreetingGuard,
+    renderDualEsp32DiagnosticsSection,
+  } = await import('../../src/MediCareAI.Api/wwwroot/js/productExperience.js');
+  const { createGuidedExamController } = await import('../../src/MediCareAI.Api/wwwroot/js/guidedExam.js');
+
+  // 1. User-facing positioning labels & short Arabic voice cues (zero raw mm/cm clutter in main UI)
+  assert.equal(formatPositioningGuidanceAr({ positioningStatus: 'unknown' }), null);
+  assert.equal(formatPositioningGuidanceAr({ positioningStatus: 'unavailable' }), null);
+  const ok = formatPositioningGuidanceAr({ positioningStatus: 'in_range', distanceMm: 280 });
+  assert.equal(ok.label, 'وضع مناسب');
+  assert.equal(ok.voiceCue, 'ممتاز، الوضع مناسب للقياس');
+  assert.equal(/\d+\s*(mm|سم)/i.test(ok.text), false, 'Main UI label must not show raw distance units');
+
+  const close = formatPositioningGuidanceAr({ positioningStatus: 'too_close', distanceMm: 90 });
+  assert.equal(close.label, 'تحتاج إلى الابتعاد');
+  assert.equal(close.voiceCue, 'ابتعد قليلًا');
+
+  const far = formatPositioningGuidanceAr({ positioningStatus: 'too_far', distanceMm: 720 });
+  assert.equal(far.label, 'تحتاج إلى الاقتراب');
+  assert.equal(far.voiceCue, 'اقترب قليلًا');
+
+  const unstable = formatPositioningGuidanceAr({ positioningStatus: 'unstable', distanceMm: null });
+  assert.equal(unstable.label, 'يرجى الثبات');
+  assert.equal(unstable.voiceCue, 'خلك ثابت لحظة');
+
+  const fault = formatPositioningGuidanceAr({ positioningStatus: 'sensor_fault', distanceMm: null });
+  assert.equal(fault.label, 'المسافة غير متاحة');
+  assert.equal(fault.voiceCue, 'لم أتمكن من تحديد المسافة، حاول مرة أخرى');
+
+  // Raw mm, proximityState, and noEchoCount stay strictly in Advanced Diagnostics
+  const diagHtml = renderDualEsp32DiagnosticsSection({
+    station: {
+      stationId: 'station-01',
+      audioNodeSocketConnected: true,
+      activeAudioOwner: 'hybrid',
+      sensorNode: {
+        deviceId: 'esp32-medical-demo',
+        active: true,
+        connectionStatus: 'online',
+        diagnostics: {
+          mlxReady: true,
+          maxReady: true,
+          distanceReady: true,
+          distanceMm: 640,
+          positioningStatus: 'too_far',
+          proximityState: 'approaching',
+          distanceNoEchoCount: 2,
+          freeHeapBytes: 74000,
+          maxPulseGapMs: 43,
+        },
+      },
+    },
+    latestReading: null,
+  });
+  assert.match(diagHtml, /640 mm/);
+  assert.match(diagHtml, /prox:approaching/);
+  assert.match(diagHtml, /noEcho:2/);
+
+  // 2. Temperature step pauses stabilization when healthy HC-SR04 reports positioning loss,
+  //    emits deduplicated short Arabic voice cues, NEVER cancels exam, and resumes when in_range returns!
+  const dev = { deviceId: 'esp32-medical-demo', active: true, connectionStatus: 'online', scaleConnected: true };
+  const sess = { id: 'sess-b07-1', deviceId: 'esp32-medical-demo', status: 'active', examScope: 'full' };
+  const g = createGuidedExamController({ cooldownMs: 30000, stepTimeoutMs: 60000 });
+  let t = 10000;
+  const iso = (ms) => new Date(ms).toISOString();
+
+  // Start -> presence
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: null, nowMs: t }).key, 'presence');
+  // Complete presence via HW-511
+  t += 1000;
+  g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-1', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, positioningStatus: 'in_range', distanceMm: 280 }, nowMs: t });
+  t += 1000;
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-2', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, positioningStatus: 'in_range', distanceMm: 280 }, nowMs: t }).key, 'temperature');
+
+  // First steady temp sample
+  t += 1000;
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-3', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, temperatureC: 36.4, positioningStatus: 'in_range', distanceMm: 280 }, nowMs: t }), null);
+
+  // User leans too far -> pauses temp stabilization (does NOT cancel exam!), emits short Arabic cue
+  t += 1000;
+  const cueFar = g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-4', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, temperatureC: 36.4, positioningStatus: 'too_far', distanceMm: 620 }, nowMs: t });
+  assert.equal(cueFar?.key, 'positioning');
+  assert.equal(cueFar?.text, 'اقترب قليلًا');
+  assert.equal(g.progress().currentStepKey, 'temperature', 'Moving away must NEVER cancel or advance the exam');
+  assert.equal(g.progress().positioning.pausedForPositioning, true);
+
+  // Repeated too_far 1s later is deduplicated (no voice spam!)
+  t += 1000;
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-5', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, temperatureC: 36.4, positioningStatus: 'too_far', distanceMm: 630 }, nowMs: t }), null);
+
+  // User returns to in_range after cooldown -> emits "ممتاز، الوضع مناسب للقياس" and resumes cleanly
+  t += 8000;
+  const cueOk = g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-6', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, temperatureC: 36.5, positioningStatus: 'in_range', distanceMm: 290 }, nowMs: t });
+  assert.equal(cueOk?.key, 'positioning');
+  assert.equal(cueOk?.text, 'ممتاز، الوضع مناسب للقياس');
+  assert.equal(g.progress().positioning.pausedForPositioning, false);
+  // Second consistent temp sample completes temperature -> moves to pulse!
+  t += 1000;
+  const toPulse = g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-7', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, temperatureC: 36.6, positioningStatus: 'in_range', distanceMm: 290 }, nowMs: t });
+  assert.equal(toPulse?.key, 'pulse');
+
+  // Off-axis bench rig case: when HW-511 is locked (objectDetected=true) on a valid warm surface
+  // while HC-SR04 faces distant room background (>1000 mm, too_far), temperature must NOT be blocked!
+  {
+    const gOffAxis = createGuidedExamController({ cooldownMs: 30000, stepTimeoutMs: 60000 });
+    const sOff = { id: 'sess-b07-offaxis', deviceId: dev.deviceId, status: 'active', examScope: 'temperature' };
+    let to = 20000;
+    assert.equal(gOffAxis.evaluate({ device: dev, session: sOff, latestReading: null, nowMs: to }).key, 'presence');
+    to += 1000;
+    gOffAxis.evaluate({ device: dev, session: sOff, latestReading: { id: 'oa-1', deviceId: dev.deviceId, sessionId: sOff.id, receivedAtUtc: iso(to), objectDetected: true, positioningStatus: 'too_far', distanceMm: 2630 }, nowMs: to });
+    to += 1000;
+    assert.equal(gOffAxis.evaluate({ device: dev, session: sOff, latestReading: { id: 'oa-2', deviceId: dev.deviceId, sessionId: sOff.id, receivedAtUtc: iso(to), objectDetected: true, positioningStatus: 'too_far', distanceMm: 2630 }, nowMs: to }).key, 'temperature');
+    to += 1000;
+    assert.equal(gOffAxis.evaluate({ device: dev, session: sOff, latestReading: { id: 'oa-3', deviceId: dev.deviceId, sessionId: sOff.id, receivedAtUtc: iso(to), objectDetected: true, temperatureC: 31.2, positioningStatus: 'too_far', distanceMm: 2630 }, nowMs: to }), null);
+    to += 1000;
+    assert.equal(gOffAxis.evaluate({ device: dev, session: sOff, latestReading: { id: 'oa-4', deviceId: dev.deviceId, sessionId: sOff.id, receivedAtUtc: iso(to), objectDetected: true, temperatureC: 31.4, positioningStatus: 'too_far', distanceMm: 2630 }, nowMs: to })?.key, 'complete');
+    assert.equal(gOffAxis.progress().results.temperatureC, 31.4);
+  }
+
+  // 3. Pulse (MAX30100) and Weight (IF_B2A) succeed completely even while HC-SR04 reports no_target / sensor_fault!
+  t += 1000;
+  g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-8', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: false, heartRateBpm: 74, spo2Percent: 98, positioningStatus: 'no_target' }, nowMs: t });
+  t += 1000;
+  const toWeight = g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-9', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: false, heartRateBpm: 75, spo2Percent: 98, positioningStatus: 'sensor_fault' }, nowMs: t });
+  assert.equal(toWeight?.key, 'weight', 'Pulse step must NEVER be blocked by HC-SR04 no_target or sensor_fault');
+
+  t += 1000;
+  const toComplete = g.evaluate({ device: dev, session: sess, latestReading: { id: 'b07-10', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: false, weightKg: 59.5, weightStable: true, positioningStatus: 'too_far', distanceMm: 1400 }, nowMs: t });
+  assert.equal(toComplete?.key, 'complete', 'Weight step must NEVER be blocked by HC-SR04');
+  assert.equal(g.progress().completionStatus, 'complete');
+
+  // 4. Idle proximity greeting guard: ignores fast walk-by, greets once on sustained presence,
+  //    never repeats on small motion, respects cooldown & active conversation/exam exclusion!
+  const guard = createProximityGreetingGuard({ holdMs: 1000, cooldownMs: 120000, absenceResetMs: 2000, interactionMaxMm: 1000 });
+  // Fast walk-by (600 ms) -> does NOT greet
+  assert.equal(guard.observe({ proximityState: 'approaching', distanceMm: 700, nowMs: 1000, eligible: true }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'approaching', distanceMm: 650, nowMs: 1600, eligible: true }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'no_target', distanceMm: null, nowMs: 1800, eligible: true }).shouldGreet, false);
+
+  // Sustained presence (>= 1000 ms) while ineligible (active conversation/exam) -> does NOT interrupt!
+  assert.equal(guard.observe({ proximityState: 'target_detected', distanceMm: 750, nowMs: 5000, eligible: false }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'target_detected', distanceMm: 750, nowMs: 6500, eligible: false }).shouldGreet, false);
+
+  // Sustained presence (>= 1000 ms) while eligible -> greets ONCE politely!
+  const g1 = guard.observe({ proximityState: 'target_detected', distanceMm: 750, nowMs: 7000, eligible: true });
+  assert.equal(g1.shouldGreet, true);
+  assert.match(g1.text, /يرعاني/);
+
+  // Standing still / minor motion does NOT repeat greeting
+  assert.equal(guard.observe({ proximityState: 'target_detected', distanceMm: 720, nowMs: 20000, eligible: true }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'approaching', distanceMm: 680, nowMs: 40000, eligible: true }).shouldGreet, false);
+
+  // Leaving and coming back within 120s cooldown does NOT spam greeting
+  assert.equal(guard.observe({ proximityState: 'no_target', distanceMm: null, nowMs: 45000, eligible: true }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'no_target', distanceMm: null, nowMs: 48000, eligible: true }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'target_detected', distanceMm: 700, nowMs: 50000, eligible: true }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'target_detected', distanceMm: 700, nowMs: 52000, eligible: true }).shouldGreet, false);
+
+  // Leaving for >= 2s AND after 120s cooldown -> greets again cleanly on next sustained visit
+  assert.equal(guard.observe({ proximityState: 'no_target', distanceMm: null, nowMs: 130000, eligible: true }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'no_target', distanceMm: null, nowMs: 133000, eligible: true }).shouldGreet, false);
+  assert.equal(guard.observe({ proximityState: 'target_detected', distanceMm: 700, nowMs: 134000, eligible: true }).shouldGreet, false);
+  const g2 = guard.observe({ proximityState: 'target_detected', distanceMm: 700, nowMs: 135200, eligible: true });
+  assert.equal(g2.shouldGreet, true);
+
+  // 5. Two-stage BLE scale guidance: tap-wake while sleeping -> auto-announces ready on connect -> accepts 1st weigh-in cleanly
+  {
+    const gScale = createGuidedExamController({ cooldownMs: 30000, stepTimeoutMs: 60000 });
+    const sW = { id: 'sess-b07-scale', deviceId: dev.deviceId, status: 'active', examScope: 'weight' };
+    const devSleep = { ...dev, scaleConnected: false };
+    const devReady = { ...dev, scaleConnected: true };
+    const cWake = gScale.evaluate({ device: devSleep, session: sW, latestReading: null, nowMs: 30000 });
+    assert.equal(cWake?.key, 'weight');
+    assert.match(cWake.text, /لإيقاظه فقط/);
+    const cReady = gScale.evaluate({ device: devReady, session: sW, latestReading: null, nowMs: 31500 });
+    assert.equal(cReady?.key, 'weight');
+    assert.match(cReady.text, /تم اتصال الميزان الآن/);
+    const cDone = gScale.evaluate({
+      device: devReady,
+      session: sW,
+      latestReading: { id: 'w-1', deviceId: dev.deviceId, sessionId: sW.id, receivedAtUtc: iso(33000), weightKg: 59.45, weightStable: true },
+      nowMs: 33000,
+    });
+    assert.equal(cDone?.key, 'complete');
+    assert.equal(gScale.progress().results.weightKg, 59.45);
+  }
+});

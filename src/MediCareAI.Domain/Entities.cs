@@ -71,7 +71,11 @@ public sealed record DeviceHardwareDiagnostics(
     int? SampleRateHz = null,
     long? FreeHeapBytes = null,
     int? MaxPulseGapMs = null,
-    string? ScaleState = null);
+    string? ScaleState = null,
+    int? DistanceMm = null,
+    string? PositioningStatus = null,
+    string? ProximityState = null,
+    int? DistanceNoEchoCount = null);
 
 public sealed record DeviceHeartbeatMetadata(
     bool? ScaleConnected = null,
@@ -91,7 +95,11 @@ public sealed record DeviceHeartbeatMetadata(
     int? SampleRateHz = null,
     long? FreeHeapBytes = null,
     int? MaxPulseGapMs = null,
-    string? ScaleState = null);
+    string? ScaleState = null,
+    int? DistanceMm = null,
+    string? PositioningStatus = null,
+    string? ProximityState = null,
+    int? DistanceNoEchoCount = null);
 
 public sealed record DeviceInfo(
     string DeviceId,

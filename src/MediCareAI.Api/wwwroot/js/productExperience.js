@@ -637,32 +637,143 @@ export function robotStage() {
 /**
  * Pure complementary positioning guidance from HC-SR04 (never replaces HW-511 binary IR
  * presence, never claims human detection, and never triggers an examination automatically).
+ * Main UI stays clean and human-friendly (no raw mm/No-Echo technical clutter); raw sensor
+ * metrics belong strictly in Advanced Diagnostics.
  */
 export function formatPositioningGuidanceAr(reading) {
-  if (!reading || !reading.positioningStatus || reading.positioningStatus === 'unavailable') {
+  if (!reading || !reading.positioningStatus) {
     return null;
   }
-  const mm = Number.isFinite(Number(reading.distanceMm)) ? Math.round(Number(reading.distanceMm)) : null;
-  const cmSuffix = mm != null ? ` (${(mm / 10).toFixed(0)} سم تقريبًا)` : '';
-  if (reading.positioningStatus === 'too_close') {
+  const status = String(reading.positioningStatus).trim().toLowerCase();
+  if (status === 'unavailable' || status === 'unknown') {
+    return null;
+  }
+  if (status === 'too_close') {
     return {
       status: 'too_close',
-      text: `أنت قريب جدًا من الحساس${cmSuffix}؛ تراجع قليلًا للخلف.`,
+      label: 'تحتاج إلى الابتعاد',
+      text: 'تحتاج إلى الابتعاد — تراجع قليلًا للخلف.',
+      voiceCue: 'ابتعد قليلًا',
+      tone: 'warn',
     };
   }
-  if (reading.positioningStatus === 'too_far') {
+  if (status === 'too_far') {
     return {
       status: 'too_far',
-      text: `أنت بعيد قليلًا عن الحساس${cmSuffix}؛ اقترب قليلًا للتموضع المناسب.`,
+      label: 'تحتاج إلى الاقتراب',
+      text: 'تحتاج إلى الاقتراب — اقترب قليلًا للتموضع المناسب.',
+      voiceCue: 'اقترب قليلًا',
+      tone: 'warn',
     };
   }
-  if (reading.positioningStatus === 'in_range') {
+  if (status === 'in_range') {
     return {
       status: 'in_range',
-      text: `المسافة مناسبة للتموضع أمام الحساس${cmSuffix}.`,
+      label: 'وضع مناسب',
+      text: 'وضع مناسب — المسافة مناسبة للتموضع أمام الحساس.',
+      voiceCue: 'ممتاز، الوضع مناسب للقياس',
+      tone: 'ok',
+    };
+  }
+  if (status === 'unstable') {
+    return {
+      status: 'unstable',
+      label: 'يرجى الثبات',
+      text: 'يرجى الثبات لحظة حتى تستقر المسافة.',
+      voiceCue: 'خلك ثابت لحظة',
+      tone: 'warn',
+    };
+  }
+  if (status === 'no_target') {
+    return {
+      status: 'no_target',
+      label: 'تحتاج إلى الاقتراب',
+      text: 'تحتاج إلى الاقتراب — اقترب قليلًا أمام الحساس.',
+      voiceCue: 'اقترب قليلًا',
+      tone: 'warn',
+    };
+  }
+  if (status === 'sensor_fault') {
+    return {
+      status: 'sensor_fault',
+      label: 'المسافة غير متاحة',
+      text: 'المسافة غير متاحة حاليًا، ويمكن المتابعة عبر حساس الوجود.',
+      voiceCue: 'لم أتمكن من تحديد المسافة، حاول مرة أخرى',
+      tone: 'neutral',
     };
   }
   return null;
+}
+
+/**
+ * Deterministic guard for polite idle proximity greeting when HC-SR04 detects sustained
+ * presence near the station. Never claims human identity, ignores rapid pass-by, never repeats
+ * on minor sway, never interrupts active exams or conversations, and never auto-starts exams.
+ */
+export function createProximityGreetingGuard({
+  holdMs = 1000,
+  cooldownMs = 120000,
+  absenceResetMs = 2000,
+  interactionMaxMm = 1000,
+} = {}) {
+  let presentSinceMs = null;
+  let absentSinceMs = null;
+  let armed = true;
+  let lastGreetedAtMs = -Infinity;
+
+  function reset() {
+    presentSinceMs = null;
+    absentSinceMs = null;
+    armed = true;
+    lastGreetedAtMs = -Infinity;
+  }
+
+  function observe({
+    proximityState = null,
+    distanceMm = null,
+    nowMs = Date.now(),
+    eligible = false,
+  } = {}) {
+    const state = typeof proximityState === 'string' ? proximityState.trim().toLowerCase() : '';
+    const withinZone =
+      (state === 'target_detected' || state === 'approaching' || state === 'in_range') &&
+      (distanceMm == null || (Number.isFinite(Number(distanceMm)) && Number(distanceMm) <= interactionMaxMm));
+
+    if (!withinZone) {
+      presentSinceMs = null;
+      if (state === 'no_target' || state === 'moving_away') {
+        if (absentSinceMs === null) absentSinceMs = nowMs;
+        if (nowMs - absentSinceMs >= absenceResetMs) {
+          armed = true;
+        }
+      }
+      return { shouldGreet: false };
+    }
+
+    absentSinceMs = null;
+    if (presentSinceMs === null) {
+      presentSinceMs = nowMs;
+    }
+
+    if (!eligible || !armed) {
+      return { shouldGreet: false };
+    }
+    if (nowMs - presentSinceMs < holdMs) {
+      return { shouldGreet: false };
+    }
+    if (nowMs - lastGreetedAtMs < cooldownMs) {
+      return { shouldGreet: false };
+    }
+
+    armed = false;
+    lastGreetedAtMs = nowMs;
+    return {
+      shouldGreet: true,
+      text: `مرحبًا بك، أنا ${PRODUCT_IDENTITY.publicNameAr}، كيف أستطيع مساعدتك اليوم؟`,
+    };
+  }
+
+  return { observe, reset };
 }
 
 /**
@@ -768,14 +879,21 @@ export function renderDualEsp32DiagnosticsSection({
         ? 'bench_limited (وضع اختبار آمن MAX_DAC=16 — بانتظار دائرة اقتران AC ومقسم الجهد)'
         : 'غير مُبلَّغ بعد';
 
+  const effectiveDistMm = latestReading?.distanceMm ?? sDiag.distanceMm ?? null;
+  const effectivePosStatus = latestReading?.positioningStatus ?? sDiag.positioningStatus ?? null;
+  const effectiveProxState = sDiag.proximityState ?? null;
+  const noEchoSuffix = sDiag.distanceNoEchoCount != null ? ` • noEcho:${sDiag.distanceNoEchoCount}` : '';
+  const proxSuffix = effectiveProxState ? ` • prox:${escapeHtml(effectiveProxState)}` : '';
   const distText =
-    latestReading?.distanceMm != null
-      ? `${latestReading.distanceMm} mm (${escapeHtml(latestReading.positioningStatus || 'unavailable')})`
-      : sDiag.distanceReady === true
-        ? 'جاهز (بانتظار قراءة)'
-        : sDiag.distanceReady === false
-          ? 'غير متاح / No Echo'
-          : 'غير مُبلَّغ';
+    effectiveDistMm != null
+      ? `${effectiveDistMm} mm (${escapeHtml(effectivePosStatus || 'unavailable')}${proxSuffix}${noEchoSuffix})`
+      : effectivePosStatus && effectivePosStatus !== 'unavailable'
+        ? `${escapeHtml(effectivePosStatus)}${proxSuffix}${noEchoSuffix}`
+        : sDiag.distanceReady === true
+          ? `جاهز (بانتظار قراءة${proxSuffix}${noEchoSuffix})`
+          : sDiag.distanceReady === false
+            ? `غير متاح / No Echo${noEchoSuffix}`
+            : 'غير مُبلَّغ';
 
   return `
     <strong>التشخيص التقني للوحين ESP32 ومحرك الصوت</strong>

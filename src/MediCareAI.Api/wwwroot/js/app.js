@@ -1,5 +1,6 @@
 import { PRODUCT_IDENTITY } from './identity.js';
 import {
+  createProximityGreetingGuard,
   formatPositioningGuidanceAr,
   formatUserScaleStatus,
   productAbout,
@@ -105,6 +106,10 @@ export function mountApp(root, deps = {}) {
   const voiceResumeDelayMs = deps.voiceResumeDelayMs ?? 400;
   const examGuidance = (productExperience ? createGuidedExamController : createExamGuidanceController)({ cooldownMs: deps.guidanceCooldownMs ?? 15000 });
   const voiceConfirm = createConfirmationGuard({ timeoutMs: deps.confirmTimeoutMs ?? 12000 });
+  const proximityGreeting = createProximityGreetingGuard({
+    holdMs: deps.proximityHoldMs ?? 1000,
+    cooldownMs: deps.proximityCooldownMs ?? 120000,
+  });
 
   const state = {
     health: null,
@@ -1601,6 +1606,22 @@ export function mountApp(root, deps = {}) {
       syncExamMicSuspension(false);
     }
 
+    if (cue.key === 'positioning') {
+      state.voiceLastGuidance = cue.text;
+      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+        speakVoiceAssistant(cue.text, {
+          resumeAfter: false,
+          allowCloud: true,
+          priority: SPEECH_PRIORITY.REMINDER,
+          cacheable: true,
+        });
+      } else {
+        state.voiceCaption = cue.text;
+        updateProductRobot();
+      }
+      return;
+    }
+
     state.voiceLastGuidance = cue.text;
     state.voiceExamStep = cue.key;
 
@@ -1624,6 +1645,66 @@ export function mountApp(root, deps = {}) {
       state.voiceCaption = cue.text;
       updateProductRobot();
     }
+  }
+
+  function latestPositioningTelemetry() {
+    const actSess = activeSession();
+    const sessReadings =
+      actSess && state.selectedSessionDetails?.session?.id === actSess.id
+        ? state.selectedSessionDetails.readings
+        : null;
+    if (Array.isArray(sessReadings) && sessReadings.length > 0) {
+      const latest = sessReadings[sessReadings.length - 1];
+      if (latest?.positioningStatus || latest?.distanceMm != null) return latest;
+    }
+    const devLatest = state.deviceReadingsHistory?.[0] ?? null;
+    if (devLatest && devLatest.deviceId === state.selectedDeviceId && (devLatest.positioningStatus || devLatest.distanceMm != null)) {
+      return devLatest;
+    }
+    const diag = selectedDevice()?.diagnostics ?? null;
+    if (diag && (diag.positioningStatus || diag.distanceMm != null)) {
+      return {
+        distanceMm: diag.distanceMm ?? null,
+        positioningStatus: diag.positioningStatus ?? null,
+        proximityState: diag.proximityState ?? null,
+      };
+    }
+    return null;
+  }
+
+  function maybeHandleIdleProximityGreeting(device) {
+    if (!productExperience || destroyed || !state.auth || !device) return;
+    if (device.deviceId !== state.selectedDeviceId || !device.active || device.connectionStatus !== 'online') return;
+    const diag = device.diagnostics;
+    if (!diag || !diag.proximityState) return;
+    const isBusyConversation =
+      state.voiceAssistantStatus === 'speaking' ||
+      state.voiceAssistantStatus === 'processing' ||
+      state.voiceAssistantStatus === 'transcribing' ||
+      state.voiceAssistantStatus === 'confirming';
+    const eligible = Boolean(
+      state.voiceAssistantActive &&
+      !state.voiceAssistantMuted &&
+      !state.voiceUserStopped &&
+      !state.voiceEmergencyActive &&
+      !activeSession() &&
+      state.examVoiceCyclePhase === null &&
+      !isBusyConversation,
+    );
+    const decision = proximityGreeting.observe({
+      proximityState: diag.proximityState,
+      distanceMm: diag.distanceMm ?? null,
+      nowMs: serverNowMs(),
+      eligible,
+    });
+    if (!decision.shouldGreet || !decision.text) return;
+    state.voiceExamStep = 'greeting';
+    speakVoiceAssistant(decision.text, {
+      resumeAfter: true,
+      allowCloud: true,
+      priority: SPEECH_PRIORITY.GREETING,
+      cacheable: true,
+    });
   }
 
   function maybeTriggerExamGuidance() {
@@ -3386,6 +3467,7 @@ export function mountApp(root, deps = {}) {
           }
           if (!maybeGreetConnectedDevice()) {
             maybeTriggerExamGuidance();
+            maybeHandleIdleProximityGreeting(device);
           }
         }
       },
@@ -7218,10 +7300,10 @@ export function mountApp(root, deps = {}) {
           `<i class="${i < step ? 'done' : i === step ? 'current' : ''}"></i>`).join('');
         const posCue =
           syncedProgress.currentStepKey === 'presence' || syncedProgress.currentStepKey === 'temperature'
-            ? formatPositioningGuidanceAr(state.latestReading)
+            ? formatPositioningGuidanceAr(latestPositioningTelemetry())
             : null;
         const posHtml = posCue
-          ? `<small class="product-positioning-cue">${escapeHtml(posCue.text)}</small>`
+          ? `<small class="product-positioning-cue product-positioning-${escapeHtml(posCue.tone || 'neutral')}">${escapeHtml(posCue.text)}</small>`
           : '';
         setHtmlIfChanged(guidance, `<strong>${heading}</strong><span>${escapeHtml(syncedProgress.instruction)}${retryBtn}${skipBtn}</span>${posHtml}<div class="product-guided-track" aria-hidden="true">${trackDots}</div>`);
       } else setHtmlIfChanged(guidance, '');
@@ -7314,7 +7396,7 @@ export function mountApp(root, deps = {}) {
           devices: state.devices,
           speechDiagnostics: state.speechDiagnostics,
           suspendedReasons: micSuspension.getReasons(),
-          latestReading: state.latestReading,
+          latestReading: latestPositioningTelemetry(),
         }),
       );
     }

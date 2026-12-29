@@ -2214,4 +2214,7 @@
 .station-status-pills { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .station-control-actions { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 0.75rem; }
 .diag-board-block { margin-top: 0.6rem; padding-top: 0.55rem; border-top: 1px dashed rgba(15, 23, 42, 0.14); display: grid; gap: 0.25rem; }
-.product-positioning-cue { display: block; margin-top: 0.25rem; font-size: 0.85rem; color: var(--yaraani-teal-dark, #0d6e6e); font-weight: 500; }
+.product-positioning-cue { display: block; margin-top: 0.3rem; font-size: 0.85rem; color: var(--yaraani-teal-dark, #0d6e6e); font-weight: 600; }
+.product-positioning-ok { color: #0f766e; }
+.product-positioning-warn { color: #b45309; }
+.product-positioning-neutral { color: #475569; }
