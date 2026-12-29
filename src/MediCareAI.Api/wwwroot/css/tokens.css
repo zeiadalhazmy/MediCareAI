@@ -112,6 +112,12 @@ body {
   overflow-x: clip;
 }
 
+/* Unified WCAG keyboard focus ring across every interactive control */
+:where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2.5px solid var(--yr-teal-600);
+  outline-offset: 2px;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

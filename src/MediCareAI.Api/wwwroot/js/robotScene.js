@@ -3,7 +3,7 @@
 // digital face canvas, 11-state animation blending, articulated hands/fingers, and adaptive rendering tiers.
 import * as THREE from '../vendor/three.module.min.js';
 import { loadYaraaniGlb } from './glbLoader.js';
-import { detectRenderTier, ROBOT_STATES, resolveRobotAnimationState } from './robotStateMachine.js';
+import { detectRenderTier, ROBOT_STATES, resolveRobotAnimationState, toCanonicalVisualState } from './robotStateMachine.js';
 
 const DEFAULT_MODEL_URL = '/models/yaraani-character.glb';
 
@@ -505,13 +505,18 @@ export function mountRobotScene(container, options = {}) {
     gazeX = THREE.MathUtils.lerp(gazeX, targetGazeX, k * 0.85);
     gazeY = THREE.MathUtils.lerp(gazeY, targetGazeY, k * 0.85);
 
-    const rawLevel =
-      (animState === ROBOT_STATES.SPEAKING || animState === ROBOT_STATES.EMERGENCY) && motion
-        ? THREE.MathUtils.clamp(readSpeechLevel(), 0, 1)
-        : 0;
-    // Fast attack, smooth decay for crisp audio-driven mouth synchronization
-    const mouthRate = rawLevel > smoothLevel ? 24 : 14;
-    smoothLevel = THREE.MathUtils.lerp(smoothLevel, rawLevel, instant ? 1 : 1 - Math.exp(-mouthRate * d));
+    const isActivelySpeakingState = animState === ROBOT_STATES.SPEAKING || animState === ROBOT_STATES.EMERGENCY;
+    const sampledLevel = isActivelySpeakingState && motion ? THREE.MathUtils.clamp(readSpeechLevel(), 0, 1) : 0;
+    const rawLevel = sampledLevel > 0.02 ? sampledLevel : 0;
+    if (!isActivelySpeakingState) {
+      // Immediate stop: zero phantom lip movement once audio playback ends or is cancelled.
+      smoothLevel = 0;
+    } else {
+      // Fast attack, crisp decay for audio-driven mouth synchronization.
+      const mouthRate = rawLevel > smoothLevel ? 24 : 18;
+      smoothLevel = THREE.MathUtils.lerp(smoothLevel, rawLevel, instant ? 1 : 1 - Math.exp(-mouthRate * d));
+      if (rawLevel === 0 && smoothLevel < 0.03) smoothLevel = 0;
+    }
 
     faceCanvas.draw({
       animState,
@@ -713,7 +718,11 @@ export function mountRobotScene(container, options = {}) {
       });
       if (nextAnim !== animState) {
         animState = nextAnim;
+        if (animState !== ROBOT_STATES.SPEAKING && animState !== ROBOT_STATES.EMERGENCY) {
+          smoothLevel = 0;
+        }
         container.dataset.robotState = animState;
+        container.dataset.robotVisualState = toCanonicalVisualState(animState);
         if (reduced.matches) {
           cancelAnimationFrame(raf);
           raf = 0;
@@ -721,12 +730,18 @@ export function mountRobotScene(container, options = {}) {
         }
       }
     },
-    setAnimationState(nextAnim, rawVoice = null) {
+    setAnimationState(nextAnim, rawVoice = null, visualOpts = {}) {
       if (rawVoice !== null) rawVoiceState = rawVoice;
       const resolved = nextAnim || ROBOT_STATES.IDLE;
-      if (resolved !== animState) {
+      const visualState = toCanonicalVisualState(resolved, visualOpts);
+      const changed = resolved !== animState || container.dataset.robotVisualState !== visualState;
+      if (changed) {
         animState = resolved;
+        if (animState !== ROBOT_STATES.SPEAKING && animState !== ROBOT_STATES.EMERGENCY) {
+          smoothLevel = 0;
+        }
         container.dataset.robotState = animState;
+        container.dataset.robotVisualState = visualState;
         if (reduced.matches) {
           cancelAnimationFrame(raf);
           raf = 0;

@@ -1,5 +1,6 @@
 /**
- * Deterministic 11-state animation state machine for Yaraani (يرعاني) 3D companion.
+ * Deterministic 11-state animation state machine + 10 canonical P29 visual states
+ * for Yaraani (يرعاني) 3D companion.
  * Driven exclusively by actual application events (never simulates mic, AI, or sensor progress).
  */
 export const ROBOT_STATES = Object.freeze({
@@ -16,6 +17,49 @@ export const ROBOT_STATES = Object.freeze({
   EMERGENCY: 'emergency',
 });
 
+/**
+ * Canonical 10-state visual vocabulary exposed on the robot stage (data-robot-visual-state).
+ */
+export const ROBOT_VISUAL_STATES = Object.freeze({
+  IDLE: 'idle',
+  LISTENING: 'listening',
+  THINKING: 'thinking',
+  SPEAKING: 'speaking',
+  WELCOMING: 'welcoming',
+  GUIDING: 'guiding',
+  MEASURING: 'measuring',
+  SUCCESS: 'success',
+  WARNING: 'warning',
+  OFFLINE: 'offline',
+});
+
+export function toCanonicalVisualState(animState, { isOffline = false, isWarning = false } = {}) {
+  if (isOffline) return ROBOT_VISUAL_STATES.OFFLINE;
+  switch (animState) {
+    case ROBOT_STATES.GREETING:
+      return ROBOT_VISUAL_STATES.WELCOMING;
+    case ROBOT_STATES.LISTENING:
+    case ROBOT_STATES.INTERRUPTED:
+      return ROBOT_VISUAL_STATES.LISTENING;
+    case ROBOT_STATES.THINKING:
+      return ROBOT_VISUAL_STATES.THINKING;
+    case ROBOT_STATES.SPEAKING:
+      return ROBOT_VISUAL_STATES.SPEAKING;
+    case ROBOT_STATES.GUIDING_EXAM:
+      return ROBOT_VISUAL_STATES.GUIDING;
+    case ROBOT_STATES.WAITING_MEASUREMENTS:
+      return ROBOT_VISUAL_STATES.MEASURING;
+    case ROBOT_STATES.PRESENTING_RESULTS:
+      return ROBOT_VISUAL_STATES.SUCCESS;
+    case ROBOT_STATES.EMERGENCY:
+      return ROBOT_VISUAL_STATES.WARNING;
+    case ROBOT_STATES.CONNECTION_RECOVERY:
+      return isWarning ? ROBOT_VISUAL_STATES.WARNING : ROBOT_VISUAL_STATES.OFFLINE;
+    default:
+      return isWarning ? ROBOT_VISUAL_STATES.WARNING : ROBOT_VISUAL_STATES.IDLE;
+  }
+}
+
 export function resolveRobotAnimationState({
   voiceStatus = 'inactive',
   examStep = null,
@@ -24,10 +68,13 @@ export function resolveRobotAnimationState({
   isEmergency = false,
   isInterrupted = false,
   isConnectionRecovering = false,
+  isOffline = false,
+  micAvailable = true,
+  micSuspended = false,
 } = {}) {
   if (isEmergency) return ROBOT_STATES.EMERGENCY;
   if (isInterrupted) return ROBOT_STATES.INTERRUPTED;
-  if (isConnectionRecovering) return ROBOT_STATES.CONNECTION_RECOVERY;
+  if (isOffline || isConnectionRecovering) return ROBOT_STATES.CONNECTION_RECOVERY;
   if (examStep === 'greeting') return ROBOT_STATES.GREETING;
   if (voiceStatus === 'speaking') return ROBOT_STATES.SPEAKING;
   if (voiceStatus === 'processing' || voiceStatus === 'thinking' || voiceStatus === 'transcribing') {
@@ -42,7 +89,14 @@ export function resolveRobotAnimationState({
   if (hasActiveExam) {
     return ROBOT_STATES.GUIDING_EXAM;
   }
-  if (voiceStatus === 'listening' || voiceStatus === 'user_speaking' || voiceStatus === 'confirming') {
+  // Honest mic guard: NEVER display listening when mic is unavailable, suspended, muted, or errored.
+  const canListenHonestly =
+    micAvailable !== false &&
+    micSuspended !== true &&
+    voiceStatus !== 'muted' &&
+    voiceStatus !== 'error' &&
+    voiceStatus !== 'unsupported';
+  if (canListenHonestly && (voiceStatus === 'listening' || voiceStatus === 'user_speaking' || voiceStatus === 'confirming')) {
     return ROBOT_STATES.LISTENING;
   }
   return ROBOT_STATES.IDLE;

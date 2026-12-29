@@ -5096,6 +5096,9 @@ export function mountApp(root, deps = {}) {
         </div>
       </div>${connBanner}</header>`;
     }
+    if (productExperience && !state.auth) {
+      return '';
+    }
     const serverReady = state.health?.status === 'ready';
     const aiAvailable = state.capabilities?.ai ?? false;
     const rtClass =
@@ -5566,7 +5569,7 @@ export function mountApp(root, deps = {}) {
       if (!isPresent) return { text: active ? 'بانتظار قياس صالح' : 'غير متاح', cls: 'pill-neutral' };
       if (assessment.unreliableFields.includes(field)) return { text: 'غير موثوق', cls: 'pill-danger' };
       if (assessment.isStale) return { text: 'قراءة قديمة', cls: 'pill-warn' };
-      return { text: 'محاكاة', cls: 'pill-info' };
+      return { text: productExperience ? 'قياس تجريبي' : 'محاكاة', cls: 'pill-info' };
     };
 
     const examSnap = active && state.selectedSessionDetails?.session.id === active.id
@@ -7470,6 +7473,8 @@ export function mountApp(root, deps = {}) {
     const isConnectionRecovering =
       state.realtimeStatus === 'reconnecting' ||
       Boolean(active && !online);
+    const isOffline = state.realtimeStatus === 'disconnected' && !online;
+    const micUnavailable = Boolean(state.voiceAssistantError) || state.voiceAssistantStatus === 'unsupported';
     const resolvedAnimState = resolveRobotAnimationState({
       voiceStatus: state.voiceAssistantStatus,
       examStep: activeExamStepKey,
@@ -7478,9 +7483,15 @@ export function mountApp(root, deps = {}) {
       isEmergency: Boolean(state.voiceEmergencyActive),
       isInterrupted: serverNowMs() < state.voiceInterruptedUntilMs,
       isConnectionRecovering,
+      isOffline,
+      micAvailable: !micUnavailable,
+      micSuspended: Boolean(isExamMicPaused),
     });
     avatarScene?.setExamStep?.(activeExamStepKey);
-    avatarScene?.setAnimationState?.(resolvedAnimState, state.voiceAssistantStatus);
+    avatarScene?.setAnimationState?.(resolvedAnimState, state.voiceAssistantStatus, {
+      isOffline,
+      isWarning: Boolean(state.voiceEmergencyActive || micUnavailable),
+    });
     if (!avatarScene?.setAnimationState) {
       avatarScene?.setState(state.voiceAssistantStatus, results.length > 0);
     }
@@ -7493,9 +7504,12 @@ export function mountApp(root, deps = {}) {
       : {inactive: state.voiceUserStopped ? 'متوقف' : 'جاهز للبدء', ready:'جاهز', listening:'أستمع إليك', user_speaking:'أستمع إليك', transcribing:'جارٍ الفهم', processing:'أفكر', thinking:'أفكر', speaking:'أتحدث إليك', confirming:'بانتظار التأكيد', muted:'مكتوم'};
     const voiceBadgeLabel = isExamMicPaused
       ? 'الاستماع متوقف مؤقتًا أثناء القياس'
-      : (statuses[state.voiceAssistantStatus] ?? (physicalAudioActive ? 'صوت الروبوت جاهز' : 'جاهز'));
-    const voiceBadgeActive = (physicalAudioActive || state.voiceAssistantActive) && !state.voiceAssistantMuted && !isExamMicPaused;
-    setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="product-status ${voiceBadgeActive ? 'on' : ''}${isExamMicPaused ? ' is-exam-paused' : ''}"><i></i>${voiceBadgeLabel}</span>`);
+      : micUnavailable && !physicalAudioActive
+        ? 'الميكروفون غير متاح'
+        : (statuses[state.voiceAssistantStatus] ?? (physicalAudioActive ? 'صوت الروبوت جاهز' : 'جاهز'));
+    const voiceBadgeActive = (physicalAudioActive || state.voiceAssistantActive) && !state.voiceAssistantMuted && !isExamMicPaused && !micUnavailable;
+    const voiceBadgeClass = `product-status ${voiceBadgeActive ? 'on' : ''}${isExamMicPaused || (micUnavailable && !physicalAudioActive) ? ' is-exam-paused' : ''}`;
+    setHtmlIfChanged(root.querySelector('#product-voice-state'), `<span class="${voiceBadgeClass}"><i></i>${voiceBadgeLabel}</span>`);
     const caption = root.querySelector('#product-spoken-caption');
     const captionToggle = root.querySelector('#product-caption-toggle');
     if (captionToggle) captionToggle.setAttribute('aria-pressed', String(state.showVoiceCaptions));
@@ -7568,16 +7582,24 @@ export function mountApp(root, deps = {}) {
           </div>
           <div class="col-secondary">
             <div class="panel-slot" id="panel-slot-devices">${productExperience ? `<div class="card product-settings-intro">
-              <h2>الإعدادات والملف الصحي والخصوصية</h2>
-              <div class="product-settings-section">
+              <div class="product-settings-head">
+                <h2>الإعدادات والملف الصحي والخصوصية</h2>
+                <nav class="product-settings-quicknav" aria-label="أقسام الإعدادات">
+                  <a class="settings-jump-pill" href="#settings-sec-profile">الملف الصحي</a>
+                  <a class="settings-jump-pill" href="#settings-sec-reminders">التذكيرات</a>
+                  <a class="settings-jump-pill" href="#settings-sec-privacy">الخصوصية</a>
+                  <a class="settings-jump-pill" href="#settings-sec-station">المحطة والصوت</a>
+                </nav>
+              </div>
+              <div class="product-settings-section" id="settings-sec-profile">
                 <h3>الملف الصحي الشخصي (اختياري)</h3>
                 <div id="slot-health-profile"></div>
               </div>
-              <div class="product-settings-section">
+              <div class="product-settings-section" id="settings-sec-reminders">
                 <h3>التذكيرات والإشعارات والخصوصية</h3>
                 <div id="slot-reminder-preferences"></div>
               </div>
-              <div class="product-settings-section">
+              <div class="product-settings-section" id="settings-sec-privacy">
                 <h3>الخصوصية والملخصات</h3>
                 <div class="product-settings-privacy">${buildVoiceConsentControlsHtml()}</div>
                 <p class="muted-text">لا تُحفظ التسجيلات الصوتية أو النصوص الحرفية الكاملة أبدًا؛ تُحفظ ملخصات منظمة فقط عند تفعيل الخيار أعلاه.</p>
@@ -7589,16 +7611,16 @@ export function mountApp(root, deps = {}) {
                   <span>إظهار النص المرافق لصوت ${PRODUCT_IDENTITY.publicNameAr} أثناء المحادثة.</span>
                 </label>
               </div>
-              <div class="product-settings-section">
-                <h3>محطة يرعاني ومخرج الصوت (ESP32 #1 + #2)</h3>
+              <div class="product-settings-section" id="settings-sec-station">
+                <h3>محطة يرعاني ومخرج الصوت</h3>
                 <div id="slot-station-binding"></div>
               </div>
-              <details class="settings-advanced-details">
+              <details class="settings-advanced-details" data-technical-diagnostics="true">
                 <summary>خيارات متقدمة وإدارة الأجهزة والتشخيص التقني</summary>
                 <div class="settings-advanced-body">
                   <div id="product-speech-diagnostics" class="product-speech-diag"></div>
                   ${buildDevicesShellHtml(canManage)}
-                  <a href="?view=management">فتح لوحة الإدارة التقنية الكاملة</a>
+                  <a class="settings-admin-link" href="?view=management">فتح لوحة الإدارة التقنية الكاملة</a>
                 </div>
               </details>
             </div>` : buildDevicesShellHtml(canManage)}</div>

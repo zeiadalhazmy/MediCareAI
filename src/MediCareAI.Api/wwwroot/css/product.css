@@ -36,6 +36,8 @@
 .product-login-brand {
   display: flex;
   align-items: center;
+  justify-content: flex-start;
+  width: 100%;
   gap: 14px;
 }
 .product-login-emblem {
@@ -117,7 +119,7 @@
 .product-experience {
   max-width: 1440px;
   margin: 0 auto;
-  padding: 0 20px 88px;
+  padding: 0 20px 116px;
   min-height: 100dvh;
   display: flex;
   flex-direction: column;
@@ -316,8 +318,8 @@
 
 .product-stage {
   flex: 1 1 auto;
-  min-height: 310px;
-  height: clamp(310px, calc(100dvh - 256px), 648px);
+  min-height: 290px;
+  height: clamp(290px, calc(100dvh - 308px), 560px);
   position: relative;
   overflow: hidden;
   border: 1px solid #c9e1de;
@@ -414,15 +416,23 @@
   background: #d99116;
 }
 .product-caption-toggle {
-  min-height: 30px;
-  background: rgba(255, 255, 255, 0.94);
+  min-height: 38px;
+  min-width: 48px;
+  background: rgba(255, 255, 255, 0.96);
   border: 1px solid #cae2de;
   color: var(--yr-navy-800);
   border-radius: var(--yr-radius-pill);
-  padding: 4px 12px;
-  font-size: 0.78rem;
+  padding: 6px 14px;
+  font-size: 0.82rem;
   font-weight: 700;
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.product-caption-toggle:hover {
+  border-color: var(--yr-teal-500);
+  background: var(--yr-teal-50);
 }
 .product-caption-toggle[aria-pressed="true"] {
   background: var(--yr-teal-50);
@@ -1019,7 +1029,64 @@
 }
 
 .product-settings-intro {
-  margin-bottom: 14px;
+  margin-bottom: 20px;
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+.product-settings-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--yr-border);
+}
+.product-settings-head h2 {
+  margin: 0;
+  text-align: start;
+  font-size: 1.32rem;
+  color: var(--yr-navy-900);
+}
+.product-settings-quicknav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.settings-jump-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  padding: 6px 14px;
+  border-radius: var(--yr-radius-pill);
+  border: 1px solid var(--yr-teal-100);
+  background: var(--yr-teal-50);
+  color: var(--yr-teal-800);
+  font-size: 0.84rem;
+  font-weight: 700;
+  text-decoration: none;
+  transition: background-color var(--yr-dur-fast) var(--yr-ease), border-color var(--yr-dur-fast) var(--yr-ease);
+}
+.settings-jump-pill:hover {
+  background: var(--yr-teal-100);
+  border-color: var(--yr-teal-500);
+}
+.settings-admin-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 8px 14px;
+  border-radius: var(--yr-radius-sm);
+  border: 1px solid var(--yr-border);
+  background: var(--yr-surface-warm);
+  color: var(--yr-teal-800);
+  font-weight: 700;
+  text-decoration: none;
+  width: fit-content;
 }
 .product-settings-section {
   border: 1px solid var(--yr-border);
@@ -1028,6 +1095,7 @@
   background: var(--yr-surface-warm);
   display: grid;
   gap: 10px;
+  scroll-margin-top: 16px;
 }
 .product-settings-section h3 {
   margin: 0;
@@ -1046,7 +1114,10 @@
 }
 .settings-advanced-details summary {
   cursor: pointer;
-  font-size: 0.9rem;
+  min-height: 40px;
+  display: flex;
+  align-items: center;
+  font-size: 0.92rem;
   font-weight: 700;
   color: var(--yr-text-secondary);
 }
@@ -1284,7 +1355,7 @@
 
 @media (max-width: 680px) {
   .product-experience {
-    padding: 0 10px 92px;
+    padding: 0 10px 106px;
   }
   .product-header-main {
     padding: 8px 2px;
@@ -1307,8 +1378,8 @@
     grid-template-columns: 1fr;
   }
   .product-stage {
-    min-height: 280px;
-    height: clamp(290px, calc(100dvh - 260px), 480px);
+    min-height: 270px;
+    height: clamp(275px, calc(100dvh - 295px), 440px);
     border-radius: 22px;
   }
   /* Reserve top 46px for status pills and bottom 96px for caption/result so robot head & face NEVER overlap */
@@ -1325,9 +1396,10 @@
     padding: 4px 8px;
   }
   .product-caption-toggle {
-    min-height: 26px;
-    font-size: 0.72rem;
-    padding: 2px 8px;
+    min-height: 38px;
+    min-width: 44px;
+    font-size: 0.78rem;
+    padding: 4px 12px;
   }
   .product-subtitle {
     font-size: 0.82rem;
@@ -1486,7 +1558,7 @@
 
 @media (max-width: 360px) {
   .product-experience {
-    padding: 0 8px 88px;
+    padding: 0 8px 104px;
   }
   .product-brand-slogan {
     display: none;

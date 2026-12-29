@@ -801,23 +801,23 @@ export function renderStationControlSection({
   const audioOnline = Boolean(s.audioNodeSocketConnected);
   const activeOwnerLabel =
     s.activeAudioOwner === 'physical_device'
-      ? 'سماعة وميكروفون الروبوت (ESP32 #2)'
+      ? 'سماعة وميكروفون الروبوت'
       : s.activeAudioOwner === 'hybrid'
         ? 'ميكروفون الهاتف / اللابتوب · سماعة الروبوت'
         : 'سماعة وميكروفون المتصفح';
 
   const alerts = [];
   if (s.isBoundToCurrentUser && !sensorOnline) {
-    alerts.push('تنبيه: لوحة الحساسات (ESP32 #1) غير متصلة حاليًا — تبقى المحادثة والسجل متاحين.');
+    alerts.push('تنبيه: جهاز الحساسات غير متصل حاليًا — تبقى المحادثة والسجل متاحين.');
   }
   if (s.isBoundToCurrentUser && s.audioFallbackToBrowser) {
-    alerts.push('لوحة الصوت (ESP32 #2) غير متصلة حاليًا — يعمل الصوت تلقائيًا عبر المتصفح كمسار بديل.');
+    alerts.push('سماعة الروبوت غير متصلة حاليًا — يعمل الصوت تلقائيًا عبر المتصفح كمسار بديل.');
   }
 
   return `<div class="station-control-box" data-station-id="${escapeHtml(s.stationId)}">
     <div class="station-status-pills">
-      <span class="pill ${sensorOnline ? 'pill-ok' : 'pill-warn'}">لوحة الحساسات: ${sensorOnline ? 'متصلة' : 'غير متصلة'}</span>
-      <span class="pill ${audioOnline ? 'pill-ok' : 'pill-neutral'}">لوحة الصوت: ${audioOnline ? 'متصلة' : 'غير متصلة (بديل المتصفح)'}</span>
+      <span class="pill ${sensorOnline ? 'pill-ok' : 'pill-warn'}">جهاز الحساسات: ${sensorOnline ? 'متصل' : 'غير متصل'}</span>
+      <span class="pill ${audioOnline ? 'pill-ok' : 'pill-neutral'}">سماعة الروبوت: ${audioOnline ? 'متصلة' : 'بديل المتصفح نشط'}</span>
       <span class="pill pill-info">مخرج الصوت النشط: ${escapeHtml(activeOwnerLabel)}</span>
     </div>
     ${error ? `<div class="alert alert-danger" role="alert">${escapeHtml(error)}</div>` : ''}
@@ -831,7 +831,7 @@ export function renderStationControlSection({
               <select id="station-audio-owner-select" data-action="set-station-audio-owner" data-station-id="${escapeHtml(s.stationId)}" ${busy ? 'disabled' : ''}>
                 <option value="hybrid" ${s.audioOwnerPreference === 'hybrid' ? 'selected' : ''}>ميكروفون الهاتف / اللابتوب + سماعة الروبوت (موصى به)</option>
                 <option value="auto" ${s.audioOwnerPreference === 'auto' ? 'selected' : ''}>تلقائي (الروبوت عند اتصاله ثم المتصفح)</option>
-                <option value="physical_device" ${s.audioOwnerPreference === 'physical_device' ? 'selected' : ''}>ميكروفون وسماعة الروبوت (ESP32 #2)</option>
+                <option value="physical_device" ${s.audioOwnerPreference === 'physical_device' ? 'selected' : ''}>ميكروفون وسماعة الروبوت</option>
                 <option value="web_client" ${s.audioOwnerPreference === 'web_client' ? 'selected' : ''}>المتصفح / الهاتف فقط</option>
               </select>
             </label>

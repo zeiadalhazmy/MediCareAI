@@ -4458,3 +4458,63 @@ test('P27-B10: Arabic time & meter speech formatting preserves P18-R01 numeric p
   assert.match(out, /59 فاصلة 30 كيلوغرام/);
   assert.match(out, /36 فاصلة صفر 5 درجة مئوية/);
 });
+
+test('P29: 10 canonical robot visual states, no fake listening/phantom mouth, zero patient jargon, and design system a11y', async () => {
+  const {
+    ROBOT_STATES,
+    ROBOT_VISUAL_STATES,
+    resolveRobotAnimationState,
+    toCanonicalVisualState,
+  } = await import('../../src/MediCareAI.Api/wwwroot/js/robotStateMachine.js');
+  const { renderStationControlSection, renderDualEsp32DiagnosticsSection } = await import(
+    '../../src/MediCareAI.Api/wwwroot/js/productExperience.js'
+  );
+
+  // 1. All 10 canonical P29 visual states exist and map cleanly
+  assert.deepEqual(Object.values(ROBOT_VISUAL_STATES).sort(), [
+    'guiding', 'idle', 'listening', 'measuring', 'offline', 'speaking', 'success', 'thinking', 'warning', 'welcoming',
+  ]);
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.IDLE), 'idle');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.LISTENING), 'listening');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.THINKING), 'thinking');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.SPEAKING), 'speaking');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.GREETING), 'welcoming');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.GUIDING_EXAM), 'guiding');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.WAITING_MEASUREMENTS), 'measuring');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.PRESENTING_RESULTS), 'success');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.EMERGENCY), 'warning');
+  assert.equal(toCanonicalVisualState(ROBOT_STATES.CONNECTION_RECOVERY, { isOffline: true }), 'offline');
+
+  // 2. Honest mic/offline guards: NEVER show listening when mic is unavailable, suspended, muted, or offline
+  assert.equal(resolveRobotAnimationState({ voiceStatus: 'listening', micAvailable: false }), ROBOT_STATES.IDLE);
+  assert.equal(resolveRobotAnimationState({ voiceStatus: 'listening', micSuspended: true }), ROBOT_STATES.IDLE);
+  assert.equal(resolveRobotAnimationState({ voiceStatus: 'muted' }), ROBOT_STATES.IDLE);
+  assert.equal(resolveRobotAnimationState({ voiceStatus: 'listening', isOffline: true }), ROBOT_STATES.CONNECTION_RECOVERY);
+
+  // 3. Immediate mouth-stop guard in robotScene.js when speech ends
+  const sceneSrc = fs.readFileSync(path.join(WWWROOT, 'js/robotScene.js'), 'utf8');
+  assert.ok(sceneSrc.includes('smoothLevel = 0;'), 'robotScene must snap mouth closed immediately when speech stops');
+  assert.ok(sceneSrc.includes('dataset.robotVisualState'), 'robotScene must expose canonical data-robot-visual-state');
+
+  // 4. Zero technical jargon in patient-facing station controls; technical details stay in separate diagnostics
+  const patientStationHtml = renderStationControlSection({
+    station: {
+      stationId: 'station-01',
+      isBound: true,
+      isBoundToCurrentUser: true,
+      audioOwnerPreference: 'hybrid',
+      activeAudioOwner: 'hybrid',
+      audioNodeSocketConnected: true,
+      audioFallbackToBrowser: false,
+      sensorNode: { active: true, connectionStatus: 'online' },
+    },
+  });
+  assert.equal(/\b(ESP32|MQTT|WSS|GATT|GPIO|MAC|BLE|SignalR)\b/i.test(patientStationHtml), false,
+    'Patient-facing station control must not leak technical hardware/protocol jargon');
+  const diagHtml = renderDualEsp32DiagnosticsSection({ station: null, devices: [] });
+  assert.ok(diagHtml.includes('ESP32 #1') && diagHtml.includes('WSS'), 'Separate diagnostics section must preserve technical telemetry');
+
+  // 5. Design system tokens include keyboard :focus-visible and prefers-reduced-motion
+  const tokensCss = fs.readFileSync(path.join(WWWROOT, 'css/tokens.css'), 'utf8');
+  assert.ok(tokensCss.includes(':focus-visible') && tokensCss.includes('prefers-reduced-motion'));
+});
