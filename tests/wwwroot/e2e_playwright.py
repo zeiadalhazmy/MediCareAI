@@ -1723,7 +1723,7 @@ def main() -> int:
             for selector, expected_step_label in [
                 (".product-service[data-action='start-scoped-exam'][data-exam-scope='pulse'] >> nth=0", "الخطوة 1 من 1"),
                 (".product-service[data-action='start-scoped-exam'][data-exam-scope='pulse'] >> nth=1", "الخطوة 1 من 1"),
-                (".product-home-cta-row [data-action='start-scoped-exam'][data-exam-scope='full']", "الخطوة 1 من 3"),
+                (".product-home-cta-row [data-action='start-scoped-exam'][data-exam-scope='full']", "الخطوة 1 من 4"),
             ]:
                 # Keep simulated ESP32 alive within CI's short 5s online window
                 assert product.request.post(
