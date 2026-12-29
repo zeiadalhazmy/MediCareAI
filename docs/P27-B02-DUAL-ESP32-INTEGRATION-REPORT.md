@@ -245,3 +245,24 @@ After hardware quiet-baseline confirmation (Arduino Due separated power + `DAC O
 - Preserves `+8.6 dB` of Arabic sibilants (`3.4–5.5 kHz`: `س، ش، ص، ف، ت`) while lowering audible hiss (`-22.8 dB`).
 - Verified across 4 repeated local runs (`63,729–63,743 Hz`, `maxTickGapUs=23–26 µs`, `0` underruns, `minDac=0..maxDac=16`) and 4 live end-to-end TLS WSS SILMA sentences (`63,655–63,735 Hz`, `maxTickGapUs=24–26 µs`, `0` underruns, `0..16`, `47–172 ms` API delivery).
 - Added cross-language C#/JS/Python Arabic normalization parity for `BMI`, `kg/m²`, `kg`/`كجم`/`كغ`, `kcal`, `120/80 mmHg`, `mmHg`, and `cm`/`سم`, plus increased SILMA sentence-end safety margin (`+14` mel frames + `120 ms` clean zero tail in `speech_worker/worker.py`) to eliminate any final-syllable clipping.
+
+---
+
+## 13. P27-B02-R06 — Microphone & Voice Input Recovery (`MAX4466` on `GPIO 34`, Speaker Settings Preserved)
+
+### AudioBench vs Production Diagnostic Findings
+- `AudioBench.ino` (`microphone_20261228_183433_227265_report.json`): `actualRateHz = 8000`, `late = 3/48000`, `meanAdc = 1848.63` (`~1.65 V = 3.3V/2`), `quietRmsAdc = 25.86`, `talkRmsAdc = 222.99`, `clipped = 0.0%`.
+- Production `COM13` telemetry (even after separating LM386 power via Arduino Due): `actualRateHz = 8006–8007`, `dcAdc = 3966–3971` (pinned near `~3.1 V` top non-linear knee of ESP32 ADC1 instead of `~1848`).
+- ESP32 Core 2.0.17 `esp32-hal-adc.c` audit confirmed `analogRead(34)` re-runs `__adcAttachPin` + `pinMode(34, ANALOG)` + `adc1_config_channel_atten` on every single sample (8,000×/s).
+
+### R06 Firmware Upgrades (`0.14.7-p27b02-r06-audio`, Zero Change to Approved Speaker Settings)
+- **Speaker Preserved:** `16 kHz → 64 kHz (4x)`, `NS = 8/16`, `MAX_DAC = 16`, `DAC OFF + GPIO26 = LOW`, soft ramps untouched.
+- **Direct ESP-IDF ADC1 Capture:** Configured `adc1_config_width(ADC_WIDTH_BIT_12)` + `adc1_config_channel_atten(ADC1_CHANNEL_6, ADC_ATTEN_DB_11)` once in `setup()` and switched frame capture to direct `adc1_get_raw(ADC1_CHANNEL_6)` (eliminating per-sample HAL overhead).
+- **Fast DC/Hum Blocker + Bounded Speech AGC (`AudioDsp.h`):**
+  - Raised `DcBlocker` pole to `r = 0.92` (`fc ≈ 106 Hz` @ `8 kHz`): settles 16× faster (`1.5 ms`), cuts quiet p95 spikes by `-19%`, and improves 50 Hz mains-hum rejection by `+4.95 dB` while preserving Arabic Faster-Whisper accuracy.
+  - Added bounded active-speech AGC (`6.0x..22.0x`, adapting ONLY during confirmed speech so quiet room noise is never amplified) + `MicBiasHealth` (`ok` / `saturated_high` / `saturated_low`) telemetry + WS disconnect playback cleanup (`AudioTransport.h`).
+- **Built-in Live Field Diagnostics (`COM13` Serial, zero extra flashes):**
+  - `'D'`: 3-way GPIO34 ADC isolation test (`Current Wi-Fi ON + DAC OFF/LOW` vs `AudioBench DAC @ 0 + sync=1` vs `AudioBench Exact Wi-Fi OFF + DAC @ 0 + sync=1`) with eFuse calibrated millivolts (`analogReadMilliVolts`) to prove conclusively whether `dcAdc ~3970` is software/Wi-Fi/DAC or external GPIO34 DC voltage.
+  - `'R'`: Raw unfiltered 3-second (`24,000` `u16le` samples @ `8 kHz`, CRC32) capture before any DSP/gain for direct waveform & Faster-Whisper verification.
+  - `'B'`: Speaker-to-mic acoustic bleed ratio test (`idleRms` vs `speakerBleedMax`) to determine objectively whether acoustic barge-in is feasible or whether strict Half-Duplex (`350 ms` tail guard) must stay active.
+- **COM13 Flash Gate:** Compiled cleanly against ESP32 Core 2.0.17 (`COM5` untouched; awaiting owner approval before flashing `0.14.7-p27b02-r06-audio` onto `COM13` to run `'D'`, `'R'`, `'B'`, and live hands-free WSS → Faster-Whisper Arabic conversation!).

@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <driver/adc.h>
 #include <driver/dac_common.h>
 #include <driver/rtc_io.h>
 #include <hal/dac_ll.h>
@@ -36,6 +37,7 @@
 
 namespace AudioPins {
 constexpr uint8_t MicAdc = 34;     // MAX4466 OUT (ADC1_CH6, Wi-Fi safe)
+constexpr adc1_channel_t MicAdcChannel = ADC1_CHANNEL_6;
 constexpr uint8_t SpeakerDac = 26; // LM386 Audio IN (DAC2)
 }
 
@@ -419,18 +421,253 @@ void runLocalBenchClip(const char* modeName,
   halfDuplex.setPlaying(false, millis());
 }
 
+static bool micWasSuspendedOrPlaying = false;
+
+static uint32_t calcCrc32(const uint8_t* data, size_t n) {
+  uint32_t crc = 0xFFFFFFFFu;
+  for (size_t i = 0; i < n; ++i) {
+    crc ^= data[i];
+    for (int b = 0; b < 8; ++b) {
+      crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+  }
+  return ~crc;
+}
+
+static void initMicAdcDirect() {
+  analogReadResolution(12);
+  analogSetPinAttenuation(AudioPins::MicAdc, ADC_11db);
+  adc1_config_width(ADC_WIDTH_BIT_12);
+  adc1_config_channel_atten(AudioPins::MicAdcChannel, ADC_ATTEN_DB_12);
+}
+
+static void measureAdcBlock(const char* label, size_t samples = 1600) {
+  uint32_t minV = 4095, maxV = 0, clipped = 0;
+  double sum = 0.0, sumSq = 0.0;
+  uint32_t nextUs = micros();
+  for (size_t i = 0; i < samples; ++i) {
+    while (int32_t(micros() - nextUs) < 0) {}
+    const uint16_t v = static_cast<uint16_t>(adc1_get_raw(AudioPins::MicAdcChannel));
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+    if (v <= 4 || v >= 4091) clipped++;
+    sum += v;
+    sumSq += static_cast<double>(v) * v;
+    nextUs += SamplePeriodUs;
+  }
+  const double mean = sum / samples;
+  const double var = (sumSq / samples) - (mean * mean);
+  const double sd = var > 0.0 ? sqrt(var) : 0.0;
+  const uint32_t mv = analogReadMilliVolts(AudioPins::MicAdc);
+  // Restore direct ADC1 config after analogReadMilliVolts
+  initMicAdcDirect();
+  Serial.printf("[MIC-DIAG] %s: meanAdc=%.1f mV=%lu min=%lu max=%lu stdAdc=%.2f clipped=%lu/%u bias=%s\n",
+                label,
+                mean,
+                (unsigned long)mv,
+                (unsigned long)minV,
+                (unsigned long)maxV,
+                sd,
+                (unsigned long)clipped,
+                (unsigned)samples,
+                AudioDsp::micBiasHealthName(AudioDsp::classifyMicBias(static_cast<float>(mean))));
+}
+
+// Root-cause isolation test ('D'): compares GPIO34 ADC across Current vs AudioBench-DAC vs WiFi-OFF
+// to prove whether high dcAdc (~3970) is software/DAC/Wi-Fi or external electrical voltage on GPIO34.
+void runMicAdcIsolationDiag() {
+  halfDuplex.setPlaying(true, millis());
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+  AudioLan::setMicSpeechActive(false);
+#endif
+  Serial.println("=== [MIC-DIAG] GPIO34 ADC Isolation Test (AudioBench vs Production) ===");
+  measureAdcBlock("A_current_wifiON_dacOffLow_sync0");
+
+  // B: AudioBench-identical DAC state (DAC2 enabled @ 0, rtc_sync=true), Wi-Fi still ON
+  dac_ll_rtc_sync_by_adc(true);
+  applyDacIdleMode(AudioDsp::DacIdleMode::DacZero, false);
+  delay(80);
+  measureAdcBlock("B_audiobenchDAC_wifiON_dac0_sync1");
+
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+  // C: AudioBench-exact state (Wi-Fi OFF, DAC2 @ 0, rtc_sync=true)
+  AudioLan::setWorkerPaused(true);
+  delay(40);
+  WiFi.disconnect(false);
+  WiFi.mode(WIFI_OFF);
+  delay(150);
+  initMicAdcDirect();
+  measureAdcBlock("C_audiobenchExact_wifiOFF_dac0_sync1");
+
+  // Restore Wi-Fi STA and production silent DAC clamp cleanly
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  AudioLan::setWorkerPaused(false);
+#endif
+  dac_ll_rtc_sync_by_adc(false);
+  applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, false);
+  initMicAdcDirect();
+  micProcessor.resetDcOnly();
+  Serial.println("=== [MIC-DIAG] DONE (restored Wi-Fi STA + DAC-OFF GPIO26=LOW) ===");
+  halfDuplex.setPlaying(false, millis());
+}
+
+// Raw unfiltered 3-second ADC capture ('R'): captures 24,000 raw 12-bit samples @ 8 kHz BEFORE
+// any filter or gain, reports actualRate/late/mean/mV/std/clip, and streams u16le + CRC32 over Serial.
+void runRawMicCapture3s() {
+  constexpr size_t RawSamples = 8000 * 3; // 3.0 s @ 8 kHz = 48 KB temporary heap allocation
+  halfDuplex.setPlaying(true, millis());
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+  AudioLan::setMicSpeechActive(false);
+#endif
+  applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, false);
+
+  uint16_t* buf = static_cast<uint16_t*>(malloc(RawSamples * sizeof(uint16_t)));
+  if (!buf) {
+    Serial.println("[RAW-MIC] ERROR alloc failed");
+    halfDuplex.setPlaying(false, millis());
+    return;
+  }
+
+  Serial.println("[RAW-MIC] RECORDING 3.0s @ 8000Hz (unfiltered GPIO34)...");
+  Serial.flush();
+  const uint32_t startUs = micros();
+  uint32_t nextUs = startUs;
+  uint32_t late = 0;
+  uint32_t minV = 4095, maxV = 0, clipped = 0;
+  double sum = 0.0, sumSq = 0.0;
+  for (size_t i = 0; i < RawSamples; ++i) {
+    while (int32_t(micros() - nextUs) < 0) {}
+    const uint16_t v = static_cast<uint16_t>(adc1_get_raw(AudioPins::MicAdcChannel));
+    buf[i] = v;
+    if (v < minV) minV = v;
+    if (v > maxV) maxV = v;
+    if (v <= 4 || v >= 4091) clipped++;
+    sum += v;
+    sumSq += static_cast<double>(v) * v;
+    nextUs += SamplePeriodUs;
+    if (int32_t(micros() - nextUs) > 0) late++;
+  }
+  const uint32_t elapsedUs = micros() - startUs;
+  const uint32_t actualRate = elapsedUs > 0 ? static_cast<uint32_t>((uint64_t)RawSamples * 1000000ULL / elapsedUs) : 0;
+  const double mean = sum / RawSamples;
+  const double var = (sumSq / RawSamples) - (mean * mean);
+  const double sd = var > 0.0 ? sqrt(var) : 0.0;
+  const uint32_t mv = analogReadMilliVolts(AudioPins::MicAdc);
+  initMicAdcDirect();
+  const uint8_t* rawBytes = reinterpret_cast<const uint8_t*>(buf);
+  const uint32_t crc = calcCrc32(rawBytes, RawSamples * sizeof(uint16_t));
+
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+  AudioLan::setWorkerPaused(true);
+  delay(40);
+#endif
+  Serial.printf("RAW_MIC %lu %u %lu %lu %.2f %lu %lu %lu %.2f %lu\n",
+                (unsigned long)actualRate,
+                (unsigned)RawSamples,
+                (unsigned long)late,
+                (unsigned long)crc,
+                mean,
+                (unsigned long)mv,
+                (unsigned long)minV,
+                (unsigned long)maxV,
+                sd,
+                (unsigned long)clipped);
+  Serial.flush();
+  Serial.write(rawBytes, RawSamples * sizeof(uint16_t));
+  Serial.flush();
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+  AudioLan::setWorkerPaused(false);
+#endif
+  free(buf);
+  micProcessor.resetDcOnly();
+  halfDuplex.setPlaying(false, millis());
+}
+
+// Measures acoustic speaker-to-mic bleed during LM386 playback ('B') to objectively evaluate
+// whether acoustic barge-in is feasible without false self-interruption on this breadboard.
+void runBleedFeasibilityTest() {
+  halfDuplex.setPlaying(true, millis());
+#ifdef YARAANI_AUDIO_LAN_ENABLED
+  AudioLan::setMicSpeechActive(false);
+#endif
+  vad.resetTurnPreserveNoise();
+  clearPreRoll();
+
+  // 1. Measure quiet ambient mic RMS first (400 ms)
+  float idleRmsSum = 0.0f;
+  for (int f = 0; f < 10; ++f) {
+    uint32_t nextUs = micros();
+    for (size_t i = 0; i < FrameSamples; ++i) {
+      while (int32_t(micros() - nextUs) < 0) {}
+      rawAdcFrame[i] = static_cast<uint16_t>(adc1_get_raw(AudioPins::MicAdcChannel));
+      nextUs += SamplePeriodUs;
+    }
+    idleRmsSum += micProcessor.processFrameDetailed(rawAdcFrame, pcmFrame, FrameSamples).rms;
+  }
+  const float idleRms = idleRmsSum / 10.0f;
+
+  // 2. Play 1.6s of local 16kHz Arabic speech on LM386 while sampling MAX4466 for bleed ONLY
+  const size_t clipLen = 16000 + 9600; // 1.6 s
+  localBenchRing.clear();
+  resetIsrTelemetry(true, 2, 8, 16);
+  size_t fed = 0;
+  int8_t stage[256];
+  while (fed < clipLen && localBenchRing.freeSpace() >= sizeof(stage)) {
+    const size_t n = (clipLen - fed) < sizeof(stage) ? (clipLen - fed) : sizeof(stage);
+    for (size_t i = 0; i < n; ++i) stage[i] = static_cast<int8_t>(pgm_read_byte(LocalClip16k + fed + i));
+    fed += localBenchRing.write(stage, n);
+  }
+  beginDacOutputForPlayback();
+  timerAlarmWrite(dacTimer, resolveTimerTicks(16000, 2), true);
+  isrPlaybackRunning = true;
+  timerAlarmEnable(dacTimer);
+
+  float bleedMaxRms = 0.0f;
+  float bleedSumRms = 0.0f;
+  int bleedFrames = 0;
+  while (!isrPlaybackDone) {
+    if (fed < clipLen && localBenchRing.freeSpace() >= 256) {
+      const size_t n = (clipLen - fed) < sizeof(stage) ? (clipLen - fed) : sizeof(stage);
+      for (size_t i = 0; i < n; ++i) stage[i] = static_cast<int8_t>(pgm_read_byte(LocalClip16k + fed + i));
+      fed += localBenchRing.write(stage, n);
+      if (fed >= clipLen) isrLocalFeedEnded = true;
+    }
+    // Sample 10 ms (80 samples) quickly to measure bleed without starving ring feed
+    uint32_t nextUs = micros();
+    for (size_t i = 0; i < 80; ++i) {
+      while (int32_t(micros() - nextUs) < 0) {}
+      rawAdcFrame[i] = static_cast<uint16_t>(adc1_get_raw(AudioPins::MicAdcChannel));
+      nextUs += SamplePeriodUs;
+    }
+    const float r = micProcessor.processFrameDetailed(rawAdcFrame, pcmFrame, 80).rms;
+    if (r > bleedMaxRms) bleedMaxRms = r;
+    bleedSumRms += r;
+    bleedFrames++;
+  }
+  timerAlarmDisable(dacTimer);
+  isrPlaybackRunning = false;
+  applyDacIdleMode(activeIdleMode, false);
+  const float bleedAvgRms = bleedFrames > 0 ? (bleedSumRms / bleedFrames) : 0.0f;
+  const float ratio = idleRms > 1.0f ? (bleedMaxRms / idleRms) : 0.0f;
+  Serial.printf("[BLEED-TEST] idleRms=%.1f speakerBleedAvg=%.1f speakerBleedMax=%.1f bleedToIdleRatio=%.2fx recommendation=%s\n",
+                idleRms,
+                bleedAvgRms,
+                bleedMaxRms,
+                ratio,
+                ratio > 1.8f ? "keep_half_duplex_echo_gate" : "barge_in_candidate");
+  micProcessor.resetDcOnly();
+  halfDuplex.setPlaying(false, millis());
+}
+
 void printBenchMenu() {
-  Serial.println("=== Yaraani LM386 R05 Multi-Rate (8/12/16 kHz) Clarity Benchmark (MAX_DAC=16) ===");
-  Serial.println("  '1': Local 8kHz  -> 64kHz (8x) NS=12/16");
-  Serial.println("  '2': Local 12kHz -> 48kHz (4x) NS=12/16  (exact 24k/2)");
-  Serial.println("  '3': Local 12kHz -> 96kHz (8x) NS=12/16  (ultrasonic 8x test)");
-  Serial.println("  '4': Local 16kHz -> 64kHz (4x) NS=12/16");
-  Serial.println("  '5': Local 16kHz -> 64kHz (4x) NS=8/16   (gentler NS)");
-  Serial.println("  '6': Local 16kHz -> 64kHz (4x) NS=0/16   (No Noise Shaping)");
-  Serial.println("  '7': Local 16kHz -> 64kHz (4x) NS=12/16  (-3dB gentle LM386 drive)");
-  Serial.println("  'e'/'t'/'s': Live WSS playback rate -> 8kHz / 12kHz / 16kHz");
-  Serial.println("  'n'/'m'/'o': Live WSS NS alpha -> 12/16 / 8/16 / 0/16");
-  Serial.println("  'I': Idle silence A/B/C (DAC=8 -> DAC=0 -> DAC-OFF+GPIO26=LOW) | '?': Menu");
+  Serial.println("=== Yaraani R06 Mic Recovery & LM386 Benchmark (16kHz->64kHz NS8, MAX_DAC=16) ===");
+  Serial.println("  'D': GPIO34 ADC Isolation Diag (WiFi ON/OFF + DAC + eFuse mV)");
+  Serial.println("  'R': Raw Unfiltered 3s Mic Capture (24000 u16le + CRC32)");
+  Serial.println("  'B': Speaker-to-Mic Acoustic Bleed & Barge-In Feasibility Test");
+  Serial.println("  '1'..'7': Local Speaker Benchmarks (5 = default 16kHz->64kHz NS=8/16)");
+  Serial.println("  'e'/'t'/'s': WSS Rate 8k/12k/16k | 'n'/'m'/'o': NS 12/8/0 | 'I': Idle A/B/C | '?': Menu");
 }
 
 void pollSerialBenchCommands() {
@@ -439,7 +676,13 @@ void pollSerialBenchCommands() {
   if (AudioLan::isPlaybackActive()) return;
 #endif
   const int ch = Serial.read();
-  if (ch == 'I' || ch == 'i') {
+  if (ch == 'D' || ch == 'd') {
+    runMicAdcIsolationDiag();
+  } else if (ch == 'R' || ch == 'r') {
+    runRawMicCapture3s();
+  } else if (ch == 'B' || ch == 'b') {
+    runBleedFeasibilityTest();
+  } else if (ch == 'I' || ch == 'i') {
     runIdleNoiseAbTest();
   } else if (ch == '8') {
     applyDacIdleMode(AudioDsp::DacIdleMode::DacMidpoint, true);
@@ -498,8 +741,7 @@ void setup() {
   applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, false);
 
   Serial.begin(115200);
-  analogReadResolution(12);
-  analogSetPinAttenuation(AudioPins::MicAdc, ADC_11db);
+  initMicAdcDirect();
 
   micProcessor.reset();
   vad.reset();
@@ -512,7 +754,7 @@ void setup() {
   timerAlarmWrite(dacTimer, resolveTimerTicks(DefaultPlaybackRateHz, initShift), true);
   timerAlarmDisable(dacTimer);
 
-  Serial.printf("Yaraani Audio Node (yaraani-audio-01) ver=0.14.6-r05b mic=%uHz play=%uHz dacRate=%uHz(%ux) nsAlpha=%d/16 idle=%s frame=%u gain=%.1f safety=%s maxDac=%u\n",
+  Serial.printf("Yaraani Audio Node (yaraani-audio-01) ver=0.14.7-r06 mic=%uHz play=%uHz dacRate=%uHz(%ux) nsAlpha=%d/16 idle=%s frame=%u gain=%.1f safety=%s maxDac=%u\n",
                 (unsigned)SampleRateHz,
                 (unsigned)DefaultPlaybackRateHz,
                 (unsigned)(DefaultPlaybackRateHz * (1u << initShift)),
@@ -652,17 +894,23 @@ void runMicCaptureFrame() {
 #endif
     vad.resetTurnPreserveNoise();
     clearPreRoll();
+    micWasSuspendedOrPlaying = true;
     delay(10);
     return;
   }
 
-  // Deterministic paced 12-bit ADC capture on GPIO 34 (mirrors AudioBench.ino + measures actualRate & lateSamples).
+  if (micWasSuspendedOrPlaying) {
+    micWasSuspendedOrPlaying = false;
+    micProcessor.resetDcOnly();
+  }
+
+  // Deterministic paced 12-bit direct ADC1 capture on GPIO 34 (no per-sample pinMode overhead!).
   const uint32_t capStartUs = micros();
   uint32_t nextUs = capStartUs;
   uint32_t lateSamples = 0;
   for (size_t i = 0; i < FrameSamples; ++i) {
     while (int32_t(micros() - nextUs) < 0) {}
-    rawAdcFrame[i] = analogRead(AudioPins::MicAdc);
+    rawAdcFrame[i] = static_cast<uint16_t>(adc1_get_raw(AudioPins::MicAdcChannel));
     nextUs += SamplePeriodUs;
     if (int32_t(micros() - nextUs) > 0) lateSamples++;
   }
@@ -675,6 +923,9 @@ void runMicCaptureFrame() {
   const auto metrics = micProcessor.processFrameDetailed(rawAdcFrame, pcmFrame, FrameSamples);
   diagWindowAdcClipped += metrics.clippedAdcSamples;
   const auto action = vad.observeFrame(metrics.rms);
+  if (action == AudioDsp::VadAction::SpeechStarted || action == AudioDsp::VadAction::SpeechContinue) {
+    micProcessor.adaptGainOnActiveSpeech(metrics.rms, metrics.softLimitedSamples);
+  }
 
 #ifdef YARAANI_AUDIO_LAN_ENABLED
   AudioLan::setMicSpeechActive(vad.inSpeech());
@@ -762,11 +1013,13 @@ void runMicCaptureFrame() {
     const uint32_t pcmSent = 0;
     const uint32_t pcmDrop = 0;
 #endif
-    Serial.printf("{\"node\":\"audio\",\"rateHz\":%u,\"actualRateHz\":%lu,\"lateAdc\":%lu,\"dcAdc\":%.1f,\"rms\":%.1f,\"peak\":%d,\"clippedAdc\":%lu,\"noiseFloor\":%.1f,\"startThr\":%.1f,\"cal\":%s,\"inSpeech\":%s,\"starts\":%lu,\"ends\":%lu,\"pcmSent\":%lu,\"pcmDrop\":%lu,\"underruns\":%lu,\"safety\":\"%s\",\"maxDac\":%u,\"freeHeap\":%u}\n",
+    Serial.printf("{\"node\":\"audio\",\"rateHz\":%u,\"actualRateHz\":%lu,\"lateAdc\":%lu,\"dcAdc\":%.1f,\"bias\":\"%s\",\"gain\":%.1f,\"rms\":%.1f,\"peak\":%d,\"clippedAdc\":%lu,\"noiseFloor\":%.1f,\"startThr\":%.1f,\"cal\":%s,\"inSpeech\":%s,\"starts\":%lu,\"ends\":%lu,\"pcmSent\":%lu,\"pcmDrop\":%lu,\"underruns\":%lu,\"safety\":\"%s\",\"maxDac\":%u,\"freeHeap\":%u}\n",
                   (unsigned)SampleRateHz,
                   (unsigned long)diagLastActualRateHz,
                   (unsigned long)diagTotalAdcLate,
                   metrics.dcOffsetAdc,
+                  AudioDsp::micBiasHealthName(metrics.biasHealth),
+                  micProcessor.gain(),
                   metrics.rms,
                   (int)metrics.peakPcm,
                   (unsigned long)diagWindowAdcClipped,

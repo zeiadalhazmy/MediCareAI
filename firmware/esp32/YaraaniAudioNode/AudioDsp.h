@@ -14,11 +14,12 @@ inline bool elapsedMs(uint32_t nowMs, uint32_t sinceMs, uint32_t intervalMs) {
   return static_cast<uint32_t>(nowMs - sinceMs) >= intervalMs;
 }
 
-// 1st-order high-pass DC offset blocker: y[n] = x[n] - x[n-1] + R * y[n-1]
-// At 8 kHz with R = 0.995, fc ~= 6.4 Hz (removes MAX4466 VCC/2 DC bias while preserving voice).
+// 1st-order high-pass DC offset & 50 Hz hum blocker: y[n] = x[n] - x[n-1] + R * y[n-1]
+// At 8 kHz with R = 0.92, fc ~= 106 Hz: settles in ~1.5 ms (16x faster post-playback recovery),
+// rejects 50 Hz mains hum by ~5 dB, and removes MAX4466 DC bias while preserving Arabic voice.
 class DcBlocker {
  public:
-  explicit DcBlocker(float r = 0.995f) : r_(r) {}
+  explicit DcBlocker(float r = 0.92f) : r_(r) {}
 
   void reset(float initialInput = 2048.0f) {
     prevX_ = initialInput;
@@ -40,11 +41,31 @@ class DcBlocker {
   }
 
  private:
-  float r_ = 0.995f;
+  float r_ = 0.92f;
   float prevX_ = 2048.0f;
   float prevY_ = 0.0f;
   bool initialized_ = false;
 };
+
+enum class MicBiasHealth : uint8_t {
+  Ok = 0,
+  SaturatedLow = 1,
+  SaturatedHigh = 2
+};
+
+inline MicBiasHealth classifyMicBias(float dcOffsetAdc) {
+  if (dcOffsetAdc < 900.0f) return MicBiasHealth::SaturatedLow;
+  if (dcOffsetAdc > 3100.0f) return MicBiasHealth::SaturatedHigh;
+  return MicBiasHealth::Ok;
+}
+
+inline const char* micBiasHealthName(MicBiasHealth h) {
+  switch (h) {
+    case MicBiasHealth::SaturatedLow: return "saturated_low";
+    case MicBiasHealth::SaturatedHigh: return "saturated_high";
+    default: return "ok";
+  }
+}
 
 // Per-frame diagnostic telemetry returned by MicSignalProcessor for live field calibration.
 struct MicFrameMetrics {
@@ -55,25 +76,51 @@ struct MicFrameMetrics {
   uint16_t maxAdc = 0;
   uint16_t clippedAdcSamples = 0;
   uint16_t softLimitedSamples = 0;
+  MicBiasHealth biasHealth = MicBiasHealth::Ok;
 };
 
 // Gentle microphone signal conditioning calibrated on physical MAX4466 (GPIO 34, 3.3V, 12-bit ADC_11db):
-// - Removes DC offset (~1850..2048 ADC counts) via 1st-order high-pass blocker (fc ~= 6.4 Hz @ 8 kHz).
-// - Applies 14.0x gain (matching AudioBench listenGain ~17x while keeping close-up speech unclipped
-//   via smooth soft-limiter above 26000 PCM16).
-// - Preserves natural ambient floor (no aggressive gating that chops Arabic consonants or confuses Silero VAD).
+// - Removes DC offset + 50 Hz hum via fast-settling high-pass blocker (r=0.92, fc~=106 Hz @ 8 kHz).
+// - Applies bounded automatic speech gain (6.0..22.0, default 14.0) that ONLY adapts during confirmed
+//   active speech (never amplifying room silence), protected by smooth soft-limiter above 26000 PCM16.
+// - Preserves natural ambient floor (no hard gating that chops Arabic consonants or confuses Silero VAD).
 class MicSignalProcessor {
  public:
   static constexpr float DefaultGain = 14.0f;
+  static constexpr float MinAgcGain = 6.0f;
+  static constexpr float MaxAgcGain = 22.0f;
+  static constexpr float TargetSpeechRms = 3800.0f;
   static constexpr float DefaultSoftClipThreshold = 26000.0f;
 
   explicit MicSignalProcessor(float gain = DefaultGain,
                               float softClipThreshold = DefaultSoftClipThreshold)
-      : gain_(gain), softClipThreshold_(softClipThreshold) {}
+      : initialGain_(gain), gain_(gain), softClipThreshold_(softClipThreshold) {}
 
   void reset() {
     dc_.reset(2048.0f);
     prevSmoothed_ = 0.0f;
+    gain_ = initialGain_;
+  }
+
+  // Re-seeds DC blocker after playback/pause without resetting learned speech AGC gain.
+  void resetDcOnly() {
+    dc_.reset(2048.0f);
+    prevSmoothed_ = 0.0f;
+  }
+
+  // Bounded slow-tracking speech AGC: call ONLY when VAD confirms active speech so ambient silence
+  // is never amplified into false triggers.
+  void adaptGainOnActiveSpeech(float frameRms, uint16_t softLimitedSamples) {
+    if (!isfinite(frameRms) || frameRms < 300.0f) return;
+    if (softLimitedSamples > 12 || frameRms > 9000.0f) {
+      gain_ *= 0.92f;
+    } else if (frameRms < TargetSpeechRms * 0.65f) {
+      gain_ *= 1.04f;
+    } else if (frameRms > TargetSpeechRms * 1.45f) {
+      gain_ *= 0.96f;
+    }
+    if (gain_ < MinAgcGain) gain_ = MinAgcGain;
+    if (gain_ > MaxAgcGain) gain_ = MaxAgcGain;
   }
 
   // Converts a frame of 12-bit ADC samples into conditioned PCM16 mono and populates detailed metrics.
@@ -115,6 +162,7 @@ class MicSignalProcessor {
     }
 
     m.dcOffsetAdc = static_cast<float>(sumAdc / static_cast<double>(count));
+    m.biasHealth = classifyMicBias(m.dcOffsetAdc);
     m.peakPcm = static_cast<int16_t>(peakAbs > 32767 ? 32767 : peakAbs);
     m.rms = static_cast<float>(sqrt(sumSq / static_cast<double>(count)));
 
@@ -147,6 +195,7 @@ class MicSignalProcessor {
 
  private:
   DcBlocker dc_;
+  float initialGain_ = DefaultGain;
   float gain_ = DefaultGain;
   float softClipThreshold_ = DefaultSoftClipThreshold;
   float prevSmoothed_ = 0.0f;

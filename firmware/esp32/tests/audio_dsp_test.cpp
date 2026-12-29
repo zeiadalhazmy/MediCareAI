@@ -19,6 +19,23 @@ void testDcOffsetRemovalAndAntiClipping() {
   assert(silentMetrics.rms < 5.0f);
   assert(fabsf(silentMetrics.dcOffsetAdc - 1849.0f) < 1.0f);
   assert(silentMetrics.clippedAdcSamples == 0);
+  assert(silentMetrics.biasHealth == AudioDsp::MicBiasHealth::Ok);
+
+  // Abnormal rail-high bias (3970 observed on COM13) must be flagged as SaturatedHigh
+  assert(AudioDsp::classifyMicBias(3970.0f) == AudioDsp::MicBiasHealth::SaturatedHigh);
+  assert(AudioDsp::classifyMicBias(300.0f) == AudioDsp::MicBiasHealth::SaturatedLow);
+  assert(AudioDsp::classifyMicBias(1848.6f) == AudioDsp::MicBiasHealth::Ok);
+
+  // Bounded Speech AGC: adapts upward on soft active speech, downward on hot speech, stays within [6..22]
+  AudioDsp::MicSignalProcessor agcProc;
+  agcProc.reset();
+  const float g0 = agcProc.gain();
+  agcProc.adaptGainOnActiveSpeech(150.0f, 0); // too quiet -> ignored (never boosts room silence!)
+  assert(fabsf(agcProc.gain() - g0) < 0.01f);
+  for (int k = 0; k < 30; ++k) agcProc.adaptGainOnActiveSpeech(1200.0f, 0);
+  assert(agcProc.gain() > g0 && agcProc.gain() <= AudioDsp::MicSignalProcessor::MaxAgcGain);
+  for (int k = 0; k < 40; ++k) agcProc.adaptGainOnActiveSpeech(12000.0f, 20);
+  assert(agcProc.gain() < g0 && agcProc.gain() >= AudioDsp::MicSignalProcessor::MinAgcGain);
 
   // Realistic human voice sine wave (~300 Hz at 8 kHz, amplitude 500 counts around 1849)
   uint16_t voiceFrame[320];

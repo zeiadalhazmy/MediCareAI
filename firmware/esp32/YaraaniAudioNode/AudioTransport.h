@@ -72,6 +72,7 @@ static std::atomic<bool> helloResyncPending{false};
 static std::atomic<bool> conditioningVerifiedFlag{false};
 static std::atomic<uint32_t> uplinkPcmSentCount{0};
 static std::atomic<uint32_t> uplinkDroppedCount{0};
+static std::atomic<bool> workerPaused{false};
 
 inline bool isWsConnected() { return wsConnected.load(std::memory_order_relaxed); }
 inline bool isServerMicSuspended() { return serverMicSuspended.load(std::memory_order_relaxed); }
@@ -90,6 +91,7 @@ inline void setPlaybackRateHz(uint32_t rateHz) {
 inline uint32_t uplinkPcmFramesSent() { return uplinkPcmSentCount.load(std::memory_order_relaxed); }
 inline uint32_t uplinkFramesDropped() { return uplinkDroppedCount.load(std::memory_order_relaxed); }
 inline void setMicSpeechActive(bool active) { micSpeechActive.store(active, std::memory_order_relaxed); }
+inline void setWorkerPaused(bool paused) { workerPaused.store(paused, std::memory_order_release); }
 
 // Wait-free SPSC pop inlined directly into the 32 kHz hardware timer DAC ISR.
 inline __attribute__((always_inline)) bool popPlaybackPcmSample(int8_t& outSample) {
@@ -198,7 +200,7 @@ inline bool sendHeartbeat() {
   JsonDocument body;
   body["nodeRole"] = "audio";
   body["stationId"] = STATION_ID;
-  body["firmwareVersion"] = "0.14.6-p27b02-r05b-audio";
+  body["firmwareVersion"] = "0.14.7-p27b02-r06-audio";
   body["micReady"] = true;
   body["speakerReady"] = true;
   body["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
@@ -246,7 +248,7 @@ inline bool sendHelloFrame(WiFiClientSecure& wsClient) {
   hello["playbackSampleRateHz"] = configuredPlaybackRate.load(std::memory_order_acquire);
   hello["halfDuplex"] = true;
   hello["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
-  hello["firmwareVersion"] = "0.14.6-p27b02-r05b-audio";
+  hello["firmwareVersion"] = "0.14.7-p27b02-r06-audio";
   String helloJson;
   serializeJson(hello, helloJson);
   return wsSendText(wsClient, helloJson);
@@ -404,6 +406,10 @@ inline void worker(void*) {
   uint32_t lastPingAt = 0;
 
   for (;;) {
+    if (workerPaused.load(std::memory_order_acquire)) {
+      vTaskDelay(pdMS_TO_TICKS(25));
+      continue;
+    }
     if (WiFi.status() != WL_CONNECTED) {
       wsClient.stop();
       wsConnected.store(false);
@@ -438,7 +444,9 @@ inline void worker(void*) {
     }
 
     if (!wsConnected.load() || !wsClient.connected()) {
-      wsConnected.store(false);
+      if (wsConnected.exchange(false, std::memory_order_acq_rel)) {
+        clearPlaybackBuffer();
+      }
       if (wsRetryAt == 0 || due(now, wsRetryAt, wsBackoffMs)) {
         wsRetryAt = now;
         if (connectDeviceAudioWs(wsClient)) {
@@ -518,6 +526,7 @@ inline void worker(void*) {
       } else if (parsed.opcode == AudioDsp::WsCodec::OpClose) {
         wsClient.stop();
         wsConnected.store(false);
+        clearPlaybackBuffer();
         break;
       }
     }
