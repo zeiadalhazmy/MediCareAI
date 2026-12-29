@@ -624,11 +624,13 @@ public static class VoiceWebSocketEndpoint
                 }
 
                 // Selective authorized historical context (max 2 relevant user-owned summaries; never dumps entire history).
+                var ctxSw = Stopwatch.StartNew();
                 var historicalContext = memory.SelectHistoricalContext(ownerUsername, transcript, contId);
                 var optionalProfile = healthRecords.GetOptionalAiProfileContext(ownerUsername);
                 var previousComparison = sid.HasValue
                     ? healthRecords.GetPreviousComparisonForSession(ownerUsername, sid.Value)
                     : null;
+                var contextBuildMs = ctxSw.Elapsed.TotalMilliseconds;
 
                 var prepared = assistant.PrepareVoiceStream(
                     new VoiceConversationRequest(transcript, sid, aiConsent, histCopy),
@@ -867,6 +869,7 @@ public static class VoiceWebSocketEndpoint
                     turnId,
                     sttQueueMs = sttQ,
                     sttInferMs = sttInf,
+                    contextBuildMs = Math.Round(contextBuildMs, 1),
                     llmTtftMs = llmTtftMs is null ? (double?)null : Math.Round(llmTtftMs.Value, 1),
                     llmTotalMs = llmTotalMs is null ? (double?)null : Math.Round(llmTotalMs.Value, 1),
                     ttsQueueMs = firstTtsQueueMs,

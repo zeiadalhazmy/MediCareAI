@@ -32,7 +32,7 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
 
     private static readonly (string TopicAr, string[] Triggers)[] TopicCatalog =
     [
-        ("متابعة قياسات الفحص التجريبي", ["فحص", "قياس", "قياسات", "نتائج", "نتيجه", "نبض", "اكسجين", "حراره السطح", "شليت قياس", "exam", "pulse", "spo2"]),
+        ("متابعة قياسات الفحص التجريبي", ["فحص", "قياس", "قياسات", "نتائج", "نتيجه", "نبض", "اكسجين", "حراره السطح", "وزن", "وزني", "الوزن", "ميزان", "الميزان", "كتله الجسم", "شليت قياس", "exam", "pulse", "spo2", "weight", "bmi", "scale"]),
         ("توعية حول الأعراض التنفسية والحلق", ["سعال", "كحه", "حلق", "زكام", "زكمه", "رشح", "احتقان", "تنفس", "لوز", "cough", "cold"]),
         ("توعية حول الحرارة والصداع والإرهاق", ["صداع", "مصدع", "حمي", "سخونه", "سخانه", "حروره", "تعب", "ارهاق", "مالي حيل", "دوخه", "دوار", "دايخ", "headache", "fever", "fatigue"]),
         ("توعية حول النوم والتوتر ونمط الحياة", ["نوم", "ارق", "توتر", "قلق", "ماء", "سوائل", "تغذيه", "رياضه", "sleep", "stress"]),
@@ -43,8 +43,10 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
     private static readonly string[] HistoryReferenceTriggers =
     [
         "السابق", "السابقه", "المره الماضيه", "امس", "البارح", "البارحه", "تحدثنا", "حكينا", "قلنا", "ملخص",
-        "سجلي", "تاريخي", "المحادثه السابقه", "قبل ذلك", "متابعه", "تذكر", "تتذكر", "الماضي", "الماضيه",
-        "اخر محادثه", "اخر فحص", "فحصي السابق", "مقارنه", "مقارنه بالفحص", "هل تحسن", "هل ارتفع", "هل نزل",
+        "سجلي", "تاريخي", "المحادثه السابقه", "قبل ذلك", "من قبل", "قبل كذا", "اول", "كم كان",
+        "متابعه", "تذكر", "تتذكر", "الماضي", "الماضيه",
+        "اخر محادثه", "اخر فحص", "اخر وزن", "اخر مره", "فحصي السابق", "وزني السابق", "الوزن السابق",
+        "مقارنه", "مقارنه بالفحص", "هل تحسن", "هل ارتفع", "هل نزل", "هل تغير",
         "previous", "last time", "earlier", "history", "summary", "follow up", "remember", "yesterday", "compared"
     ];
 
@@ -298,13 +300,14 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
     {
         if (examIds.Count == 0) return [];
         var nowUtc = DateTimeOffset.UtcNow;
+        var profileHeightCm = store.GetHealthProfile(ownerUsername)?.HeightCm;
         var list = new List<ExamResultSnapshot>();
         foreach (var id in examIds)
         {
             var details = store.SessionDetails(id);
             if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, ownerUsername, allowLegacyUnowned: false))
                 continue;
-            var snap = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold);
+            var snap = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
             list.Add(forceHistorical ? snap with { IsLiveCurrent = false } : snap);
         }
         return list;

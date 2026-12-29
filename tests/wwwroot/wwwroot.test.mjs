@@ -4377,3 +4377,70 @@ test('P27-B07: Intelligent HC-SR04 positioning labels, short Arabic voice cues, 
     assert.equal(gScale.progress().results.weightKg, 59.45);
   }
 });
+
+test('P27-B09: Arabic/Yemeni context-aware intent routing, repeat/clarify/correction/exam-status, weight history queries, partial echo guard, and hybrid turn isolation', async () => {
+  const {
+    parseVoiceCommand,
+    isMeasurementQuery,
+    isLikelyRobotEcho,
+    hasEmergencySymptoms,
+  } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js');
+
+  // 1. Yemeni & MSA clear/indirect exam commands
+  assert.deepEqual(parseVoiceCommand('أشتي أفحص'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.deepEqual(parseVoiceCommand('نشتي نفحص'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.deepEqual(parseVoiceCommand('نشتي نقيس الوزن'), { type: 'start_exam', scope: 'weight', direct: true });
+  assert.deepEqual(parseVoiceCommand('خلينا نبدأ بالحرارة'), { type: 'start_exam', scope: 'temperature', direct: true });
+  assert.deepEqual(parseVoiceCommand('يلا نوزن'), { type: 'start_exam', scope: 'weight', direct: true });
+  assert.deepEqual(parseVoiceCommand('بغيت أوزن نفسي'), { type: 'start_exam', scope: 'weight', direct: true });
+
+  // 2. Context-aware corrections (strip negated exclusions cleanly)
+  assert.deepEqual(
+    parseVoiceCommand('لا، أقصد النبض', { offerActive: true, lastOfferedScope: 'temperature' }),
+    { type: 'correct_scope', scope: 'pulse' },
+  );
+  assert.deepEqual(
+    parseVoiceCommand('قصدي الحرارة مو الوزن', { lastRequestedScope: 'weight' }),
+    { type: 'correct_scope', scope: 'temperature' },
+  );
+  assert.deepEqual(
+    parseVoiceCommand('لا قصدي الأكسجين', { offerActive: true, lastOfferedScope: 'temperature' }),
+    { type: 'correct_scope', scope: 'pulse' },
+  );
+
+  // 3. Intentional repeat & clarify intents
+  assert.deepEqual(parseVoiceCommand('أعدها'), { type: 'repeat_last' });
+  assert.deepEqual(parseVoiceCommand('ما سمعت زين كررها'), { type: 'repeat_last' });
+  assert.deepEqual(parseVoiceCommand('ايش تقصد؟'), { type: 'clarify_last' });
+  assert.deepEqual(parseVoiceCommand('ما فهمت وضح أكثر'), { type: 'clarify_last' });
+
+  // 4. Active examination conversational commands
+  assert.deepEqual(parseVoiceCommand('قدني جاهز', { examActive: true, currentStep: 'presence' }), { type: 'exam_ready_ack', step: 'presence' });
+  assert.deepEqual(parseVoiceCommand('قد حطيت إصبعي', { examActive: true, currentStep: 'pulse' }), { type: 'exam_ready_ack', step: 'pulse' });
+  assert.deepEqual(parseVoiceCommand('ما بش ميزان', { examActive: true, currentStep: 'weight' }), { type: 'skip_step', reason: 'scale_unavailable' });
+  assert.deepEqual(parseVoiceCommand('ايش باقي؟', { examActive: true, currentStep: 'pulse' }), { type: 'exam_status' });
+  assert.deepEqual(parseVoiceCommand('خلاص وقف', { examActive: true }), { type: 'cancel_exam' });
+  assert.deepEqual(parseVoiceCommand('خلاص وقف', { examActive: false }), { type: 'stop_speaking' });
+
+  // 5. Negations, non-measurement weight questions, & emergency override NEVER misfire
+  assert.deepEqual(parseVoiceCommand('مش الآن', { offerActive: true }), { type: 'confirm_no' });
+  assert.equal(parseVoiceCommand('بلاش فحص اليوم'), null);
+  assert.equal(parseVoiceCommand('كيف أنقص وزني؟'), null);
+  assert.equal(parseVoiceCommand('ليش وزني زاد؟'), null);
+  assert.equal(isMeasurementQuery('كيف أنقص وزني؟'), false);
+  assert.equal(isMeasurementQuery('ليش وزني زاد؟'), false);
+  assert.equal(hasEmergencySymptoms('ابدأ الفحص وضيق نفس'), true);
+  assert.equal(parseVoiceCommand('ابدأ الفحص وضيق نفس'), null);
+
+  // 6. Historical weight & measurement queries trigger authoritative lookup without starting an exam
+  assert.equal(isMeasurementQuery('كم وزني؟'), true);
+  assert.equal(isMeasurementQuery('كم كان وزني أول؟'), true);
+  assert.equal(isMeasurementQuery('هل تغير وزني عن المرة الماضية؟'), true);
+  assert.equal(parseVoiceCommand('كم كان وزني أول؟'), null);
+
+  // 7. Partial acoustic echo guard catches partial robot echoes without rejecting genuine short user turns
+  const greeting = 'مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي. هل ترغب في إجراء فحص صحي؟';
+  assert.equal(isLikelyRobotEcho('مرحبا انا يرعاني رفيقك الصحي', greeting), true);
+  assert.equal(isLikelyRobotEcho('أشتي أفحص', greeting), false);
+  assert.equal(isLikelyRobotEcho('كم وزني', greeting), false);
+});

@@ -905,6 +905,7 @@ operatorGroup.MapPost("/assistant/voice", async (
     ILogger<AssistantUseCases> logger,
     CancellationToken cancellationToken) =>
 {
+    var ctxSw = System.Diagnostics.Stopwatch.StartNew();
     var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
     Guid? validatedContinueId = null;
     if (input.ContinueSummaryId is Guid cid && cid != Guid.Empty &&
@@ -919,6 +920,8 @@ operatorGroup.MapPost("/assistant/voice", async (
     var previousComparison = input.SessionId is Guid sid && sid != Guid.Empty
         ? records.GetPreviousComparisonForSession(actor.Username, sid)
         : null;
+    ctxSw.Stop();
+    var llmSw = System.Diagnostics.Stopwatch.StartNew();
     var outcome = await assistant.VoiceAsync(
         input,
         cancellationToken,
@@ -927,6 +930,9 @@ operatorGroup.MapPost("/assistant/voice", async (
         allowLegacyUnowned: false,
         optionalProfile,
         previousComparison);
+    llmSw.Stop();
+    context.Response.Headers["X-Context-Build-Ms"] = ctxSw.Elapsed.TotalMilliseconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
+    context.Response.Headers["X-Llm-Total-Ms"] = llmSw.Elapsed.TotalMilliseconds.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture);
     if (outcome.Status == AssistantChatStatus.Ok &&
         outcome.Response is not null &&
         input.ConversationId is Guid convId &&

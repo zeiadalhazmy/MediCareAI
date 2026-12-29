@@ -54,12 +54,12 @@ const CONFIRM_YES_PATTERNS = [
 ];
 
 const CONFIRM_NO_PATTERNS = [
-  /^(?:لا|كلا|تراجع|لا\s+تنفذ|لا\s+تنهي|لا\s+تلغي|لا\s+تبدا|الغاء\s+الامر|مش\s+الحين|مو\s+الحين|ليس\s+الان|no|cancel|abort|nevermind|stop)$/,
+  /^(?:لا|كلا|تراجع|لا\s+تنفذ|لا\s+تنهي|لا\s+تلغي|لا\s+تبدا|الغاء\s+الامر|مش\s+الحين|مش\s+الان|مو\s+الحين|مو\s+الان|ليس\s+الان|بعدين|بعدين\s+(?:مو|مش)\s+(?:الحين|الان)|خليها\s+بعدين|لاحقا|no|cancel|abort|nevermind|stop|not\s+now|later)$/,
 ];
 
 // MSA + Yemeni/Gulf/Levantine/Egyptian negation forms (including -ش suffix negations)
 const NEGATION_PATTERN =
-  /(?:^|\s)(?:لا\s+(?:اريد|ابغي|ابي|اشتي|ارغب|تبدا|تبدء|تعمل|تفحص|تقيس|تشغل|تفتح|احتاج|داعي)|ما\s+(?:اريد|اريدش|ابغي|ابغاش|ابي|ابيش|اشتي|اشتيش|بدي|بديش|عايز|عايزش|ودي|حابب|محتاج|اقيس|اقيسش|افحص|افحصش|في\s+داعي|داعي)|مشتي|مشتيش|مابغي|مابغاش|مابي|مابيش|ماريدش|مااريدش|ما\s+\S+ش|مش\s+(?:عايز|محتاج|حابب|اريد|ناوي|الان|الحين|هقيس|حاقيس|هفحص|حافحص)|مو\s+(?:حابب|محتاج|ناوي|الان|الحين|لازم)|لست\s+(?:اريد|راغبا)|بدون\s+(?:فحص|قياس)|بلا\s+(?:فحص|قياس)|لا\s+اريد\s+ان|don\s*t|do\s+not|not\s+now|no\s+exam|dont\s+start)(?=\s|$)/;
+  /(?:^|\s)(?:لا\s+(?:اريد|ابغي|ابي|اشتي|ارغب|تبدا|تبدء|تعمل|تفحص|تقيس|تشغل|تفتح|احتاج|داعي)|ما\s+(?:اريد|اريدش|ابغي|ابغاش|ابي|ابيش|اشتي|اشتيش|بدي|بديش|عايز|عايزش|ودي|حابب|محتاج|اقيس|اقيسش|افحص|افحصش|في\s+داعي|داعي)|مافي\s+داعي|مشتي|مشتيش|مابغي|مابغاش|مابي|مابيش|ماريدش|مااريدش|ما\s+\S+ش|مش\s+(?:عايز|محتاج|حابب|اريد|ناوي|الان|الحين|هقيس|حاقيس|هفحص|حافحص)|مو\s+(?:حابب|محتاج|ناوي|الان|الحين|لازم)|لست\s+(?:اريد|راغبا)|بلاش(?:\s+(?:فحص|قياس|وزن|حراره|نبض))?|بدون\s+(?:فحص|قياس)|بلا\s+(?:فحص|قياس)|لا\s+اريد\s+ان|don\s*t|do\s+not|not\s+now|no\s+exam|dont\s+start)(?=\s|$)/;
 
 const QUESTION_LEAD_PATTERN =
   /^(?:هل|كيف|ليش|لماذا|ايش|وش|شو|ما\s+هو|ما\s+هي|متي|كم|وين|اين|ايه\s+هو|should\s+i|do\s+i|how|what|why|when|can\s+you\s+explain|is\s+the\s+exam)(?=\s|$)/;
@@ -70,12 +70,12 @@ const QUESTION_ABOUT_EXAM_PATTERN =
 // Non-measurement health consultation intents (treatment, explanation, lowering fever, losing weight, symptom cause)
 // MUST NEVER be mistaken for a sensor measurement command.
 const NON_MEASUREMENT_INTENT_PATTERN =
-  /(?:^|\s)(?:علاج|اعالج|تعالج|دواء|ادويه|وصفه|مسكن|خافض|اخفض|خفض|تخفيض|انزل|تنزيل|تهدئه|تخفيف|انقص|انقاص|تنقيص|تخسيس|رجيم|دايت|حميه|زياده\s+الوزن|سبب|اسباب|لماذا|ليش|كيف\s+(?:اخفض|انزل|اعالج|اتعامل|انقص|ازيد)|ما\s+سبب|ايش\s+سبب|وش\s+سبب|treat|treatment|cure|lower|reduce|lose\s+weight|diet|medicine|medication|why\s+do\s+i\s+have|cause\s+of)(?=\s|$)/;
+  /(?:^|\s)(?:علاج|اعالج|تعالج|دواء|ادويه|وصفه|مسكن|خافض|اخفض|خفض|تخفيض|انزل|تنزيل|تهدئه|تخفيف|انقص|انقاص|تنقيص|تخسيس|رجيم|دايت|حميه|زياده\s+الوزن|زاد\s+وزني|وزني\s+زاد|سبب|اسباب|لماذا|ليش|كيف\s+(?:اخفض|انزل|اعالج|اتعامل|انقص|ازيد)|ما\s+سبب|ايش\s+سبب|وش\s+سبب|treat|treatment|cure|lower|reduce|lose\s+weight|diet|medicine|medication|why\s+do\s+i\s+have|cause\s+of)(?=\s|$)/;
 
 // Unclear mixed-intent statements (hesitation, competing conversation/advice requests, or conditional doubt)
 // MUST NEVER unsafely trigger exam initiation.
 const UNCLEAR_MIXED_INTENT_PATTERN =
-  /(?:^|\s)(?:لكن|ولكن|بس\s+(?:عندي|مو|مش|ما|سؤال|اريد|ابغي|ابي)|او\s+(?:اعطني|اخبرني|اشرح|قلي|قول\s+لي|نتكلم|نسولف|نصيحه)|ام\s+(?:اعطني|اخبرني|اشرح|نتكلم|نصيحه)|ولا\s+ادري|مو\s+متاكد|مش\s+متاكد|لست\s+متاكد|متردد|ربما|يمكن\s+بعدين|بعدين|لاحقا|not\s+sure|maybe\s+later|or\s+(?:explain|tell\s+me|advice|just\s+talk))(?=\s|$)/;
+  /(?:^|\s)(?:لكن|ولكن|بس\s+(?:عندي|مو|مش|ما|سؤال|اريد|ابغي|ابي)|او\s+(?:اعطني|اخبرني|اشرح|قلي|قول\s+لي|نتكلم|نسولف|نصيحه|ارتاح)|ام\s+(?:اعطني|اخبرني|اشرح|نتكلم|نصيحه|ارتاح)|ولا\s+(?:ادري|ارتاح|نتكلم|اجلس|لاحقا)|مو\s+متاكد|مش\s+متاكد|لست\s+متاكد|متردد|ربما|يمكن\s+بعدين|بعدين|لاحقا|not\s+sure|maybe\s+later|or\s+(?:explain|tell\s+me|advice|just\s+talk|rest))(?=\s|$)/;
 
 const FINISH_EXAM_PATTERNS = [
   /(?:^|\s)(?:انهي|انه|انهاء|اكمل|اكمال|اختم|خلص)\s+(?:الفحص|الجلسه|جلسه\s*الفحص)(?=\s|$)/,
@@ -83,8 +83,13 @@ const FINISH_EXAM_PATTERNS = [
 ];
 
 const CANCEL_EXAM_PATTERNS = [
-  /(?:^|\s)(?:الغي|الغ|الغاء|توقف\s+عن|اوقف)\s+(?:الفحص|الجلسه|جلسه\s*الفحص)(?=\s|$)/,
+  /(?:^|\s)(?:الغي|الغ|الغاء|كنسل|توقف\s+عن|اوقف|وقف)\s+(?:الفحص|الجلسه|جلسه\s*الفحص)(?=\s|$)/,
   /(?:^|\s)(?:cancel|abort|stop)\s+(?:the\s+)?(?:exam|examination|session)(?=\s|$)/,
+];
+
+// Context-sensitive short stop/halt cues ("خلاص وقف", "كفاية", "يكفي وقف الكلام")
+const CONTEXTUAL_STOP_PATTERNS = [
+  /^(?:خلاص\s+وقف|خلاص\s+كفايه|خلاص\s+يكفي|خلاص\s+توقف|خلاص\s+كنسل|وقف\s+خلاص|كفايه\s+خلاص)$/,
 ];
 
 const RETRY_STEP_PATTERNS = [
@@ -98,35 +103,66 @@ const SKIP_STEP_PATTERNS = [
   /^(?:skip|skip\s+(?:this\s+)?(?:step|measurement|weight|pulse|temperature))$/,
 ];
 
+// Yemeni/Arabic expressions indicating no scale available during a weight examination step
+const SCALE_UNAVAILABLE_PATTERNS = [
+  /(?:^|\s)(?:ما\s+بش|مابش|ما\s+فيش|مافيش|ما\s+في|مافي|ما\s+معي|ما\s+عندي|ماعندي|لا\s+يوجد|بدون)\s+(?:ال)?ميزان(?=\s|$)/,
+  /(?:^|\s)(?:ال)?ميزان\s+(?:مش|مو|ما|غير)\s+(?:شغال|يشتغل|متوفر|موجود|متصل|شابك)(?=\s|$)/,
+  /(?:^|\s)(?:no\s+scale|scale\s+(?:is\s+)?(?:not\s+working|unavailable|missing))(?=\s|$)/,
+];
+
 const STOP_SPEAKING_PATTERNS = [
-  /^(?:توقف|اسكت|اوقف\s+الصوت|هدوء|stop\s+speaking|quiet)$/,
+  /^(?:توقف|اسكت|اوقف\s+الصوت|وقف\s+الكلام|يكفي\s+وقف(?:\s+الكلام)?|هدوء|كفايه|stop\s+speaking|quiet)$/,
 ];
 
 const MUTE_PATTERNS = [
   /^(?:اكتم(?:\s+الصوت)?|كتم\s+الصوت|mute)$/,
 ];
 
+// Intentional repetition requests (MUST bypass anti-repetition dedup and replay last spoken prompt cleanly)
+const REPEAT_LAST_PATTERNS = [
+  /^(?:اعدها|عيدها|كررها|اعد|عيد|كرر|اعد\s+لي|عيد\s+لي|كرر\s+لي|اعد\s+الكلام|عيد\s+الكلام|كرر\s+الكلام|عيد\s+اللي\s+قلته|اعد\s+ما\s+قلت|ممكن\s+(?:تعيد|تكرر)(?:\s+(?:الكلام|اخر\s+جمله|الجمله))?|اعد\s+الكلام\s+لو\s+سمحت|عيد\s+لو\s+سمحت|ما\s+سمعت(?:\s+زين)?(?:\s+(?:اعدها|عيدها|كررها|عيد|اعد))?|لم\s+اسمع(?:\s+(?:اعد|كرر|جيدا))?|repeat(?:\s+that)?|say\s+that\s+again)$/,
+];
+
+// Explicit requests to clarify or explain the immediately preceding assistant response
+const CLARIFY_LAST_PATTERNS = [
+  /^(?:ايش\s+تقصد|وش\s+تقصد|شو\s+تقصد|ماذا\s+تقصد|ايش\s+يعني(?:\s+هذا)?|وش\s+يعني(?:\s+هذا)?|ما\s+فهمت(?:\s+وضح(?:\s+اكثر)?)?|لم\s+افهم(?:\s+وضح(?:\s+اكثر)?)?|وضح(?:\s+لي)?(?:\s+اكثر)?|اشرح(?:\s+لي)?(?:\s+اكثر)?|what\s+do\s+you\s+mean|clarify|explain\s+that)$/,
+];
+
+// Active examination status inquiry ("ايش باقي؟", "كم باقي خطوات؟", "وين وصلنا؟")
+const EXAM_STATUS_PATTERNS = [
+  /^(?:ايش\s+باقي|وش\s+باقي|شو\s+باقي|ماذا\s+بقي|ما\s+المتبقي|كم\s+باقي(?:\s+(?:خطوات|قياسات|للفحص|علينا))?|ايش\s+الخطوه\s+(?:الجايه|التاليه|الحاليه)|وين\s+وصلنا(?:\s+في\s+الفحص)?|what\s+is\s+left|what\s+next|exam\s+status)$/,
+];
+
+// Active examination user readiness / sensor-placement acknowledgements (NEVER restart exam!)
+const EXAM_READY_ACK_PATTERNS = [
+  /^(?:قدني\s+جاهز|انا\s+جاهز|جاهز(?:\s+يلا|\s+يللا|\s+الان|\s+الحين)?|قد\s+حطيت\s+اصبعي|حطيت\s+اصبعي|وضعت\s+اصبعي|اصبعي\s+(?:علي|فوق)\s+الحساس|قد\s+وقفت\s+علي\s+الميزان|وقفت\s+علي\s+الميزان|قد\s+اقتربت|اقتربت(?:\s+من\s+الحساس)?|انا\s+قريب|i\s*m\s+ready|im\s+ready|ready|finger\s+is\s+on)$/,
+];
+
+// Context-aware scope correction ("لا، أقصد النبض", "قصدي الحرارة مو الوزن", "لا أقصد الوزن", "أقصد الفحص الشامل")
+const CORRECTION_LEAD_PATTERN =
+  /^(?:(?:لا|غلط|خطا|مش\s+كذا|مو\s+كذا)\s+)?(?:اقصد|قصدي|اقصد\s+قياس|قصدي\s+قياس|ابي|ابغي|اشتي|اريد|اعني)\s+/;
+
 // Explicit full-exam start phrases (MSA + Yemeni/Gulf/Levantine/Egyptian + English)
 const FULL_EXAM_PATTERNS = [
   /^(?:فحص|الفحص|افحصني|فحصني|افحص|فحص\s+صحي|فحص\s+كامل|فحص\s+شامل|جلسه\s+فحص|exam|examination|checkup)$/,
   /(?:^|\s)(?:ابدا|ابدء|بدء|شغل|افتح|نبد[اأ]|لنبدا)\s+(?:لي\s+)?(?:الفحص|جلسه\s*فحص|فحص(?:\s+(?:صحي|كامل|شامل|جديد))?|جلسه)(?=\s|$)/,
-  /(?:^|\s)(?:اشتي|ابغي|ابي|بدي|عايز|اريد|ارغب\s+في|ودي|حابب|حابه|محتاج|محتاجه)\s+(?:ان\s+)?(?:افحص|فحص(?:\s+(?:صحي|كامل|شامل))?|اجراء\s+فحص|اجري\s+فحص|عمل\s+فحص|اعمل\s+فحص|ابدا\s+(?:الفحص|فحص|جلسه\s*فحص))(?=\s|$)/,
+  /(?:^|\s)(?:اشتي|نشتي|ابغي|بغيت|ابي|بدي|عايز|اريد|ارغب\s+في|ودي|ودنا|حابب|حابه|محتاج|محتاجه)\s+(?:ان\s+)?(?:افحص|نفحص|فحص(?:\s+(?:صحي|كامل|شامل))?|اجراء\s+فحص|اجري\s+فحص|عمل\s+فحص|اعمل\s+فحص|ابدا\s+(?:الفحص|فحص|جلسه\s*فحص))(?=\s|$)/,
   /(?:^|\s)(?:اعمل|سوي|سو|اجري|جري|قم\s+ب)\s*(?:لي\s+)?(?:فحص|الفحص|فحص\s+صحي|فحص\s+كامل|فحص\s+شامل|جلسه\s+فحص)(?=\s|$)/,
-  /(?:^|\s)(?:شيك|شييك|اطمئن|طمني)\s+(?:لي\s+)?(?:علي\s+)?(?:صحتي|حالتي|مؤشراتي)(?=\s|$)/,
-  /(?:^|\s)(?:خلينا|يلا|يللا|هيا|تعال)\s+(?:نفحص|نبدا\s+الفحص|نعمل\s+فحص|نسوي\s+فحص)(?=\s|$)/,
+  /(?:^|\s)(?:شيك|شييك|نشيك|اطمئن|طمني)\s+(?:لي\s+)?(?:علي\s+)?(?:صحتي|حالتي|مؤشراتي)(?=\s|$)/,
+  /(?:^|\s)(?:خلينا|خلنا|يلا|يللا|هيا|تعال)\s+(?:نفحص|نبدا\s+الفحص|نعمل\s+فحص|نسوي\s+فحص)(?=\s|$)/,
   /(?:^|\s)(?:start|begin|open|run|do)\s+(?:an?\s+|the\s+|my\s+)?(?:health\s+|full\s+)?(?:exam|examination|session|checkup)(?=\s|$)/,
 ];
 
 // Targeted single-metric measurement requests REQUIRE an explicit measurement action verb
 // (never bare "أريد + حرارة" which would falsely match "أريد علاج السخونة" or "أريد أخفض الحرارة").
 const EXPLICIT_MEASURE_VERB =
-  /(?:^|\s)(?:قيس|اقيس|نقيس|قس|قياس|افحص|فحص|اوزن|وزن\s+نفسي|اخذ\s+قياس|عمل\s+قياس|اعمل\s+قياس|سوي\s+قياس|ابدا\s+قياس|measure|weigh|check\s+(?:my|the)|test\s+(?:my|the))(?=\s|$)/;
+  /(?:^|\s)(?:قيس|اقيس|نقيس|قس|قياس|افحص|نفحص|فحص|اوزن|نوزن|وزن\s+نفسي|شيك|نشيك|(?:نبدا|ابدا)\s+ب(?:\S+)|اخذ\s+قياس|عمل\s+قياس|اعمل\s+قياس|سوي\s+قياس|ابدا\s+قياس|اشوف\s+وزني\s+(?:علي\s+|ب)الميزان|نشوف\s+وزني\s+(?:علي\s+|ب)الميزان|measure|weigh|check\s+(?:my|the)|test\s+(?:my|the))(?=\s|$)/;
 const TEMP_METRIC_NOUN =
   /(?:^|\s)(?:و|ب)?(?:الحراره|حراره|حرارتي|حراره\s+السطح|درجه\s+الحراره|السخونه|سخونتي|temperature|temp)(?=\s|$)/;
 const PULSE_METRIC_NOUN =
   /(?:^|\s)(?:و|ب)?(?:النبض|نبض|نبضي|نبض\s+القلب|دقات\s+القلب|ضربات\s+القلب|الاكسجين|اكسجين|تشبع\s+الاكسجين|النبض\s+والاكسجين|pulse|heart\s*rate|spo2|oxygen)(?=\s|$)/;
 const WEIGHT_METRIC_NOUN =
-  /(?:^|\s)(?:و|ب)?(?:الوزن|وزن|وزني|كتله\s+الجسم|تركيب\s+الجسم|الميزان|weight|body\s+composition|bmi|scale)(?=\s|$)/;
+  /(?:^|\s)(?:و|ب)?(?:الوزن|وزن|وزني|اوزن|نوزن|كتله\s+الجسم|تركيب\s+الجسم|الميزان|weight|body\s+composition|bmi|scale)(?=\s|$)/;
 
 // Robot self-utterance phrases that must NEVER be re-parsed as user commands if echoed
 const ROBOT_SELF_PHRASES = [
@@ -220,6 +256,20 @@ export function isExamOfferText(replyText) {
   return detectOfferedExamScope(replyText) !== null;
 }
 
+/**
+ * Identifies queries asking about recorded/previous physiological measurements
+ * (temperature, pulse, SpO2, weight, BMI) so historical confirmed exams and
+ * server comparisons are attached without initiating a new sensor examination.
+ */
+export function isMeasurementQuery(rawText) {
+  const norm = normalizeArabic(rawText);
+  if (!norm) return false;
+  if (NON_MEASUREMENT_INTENT_PATTERN.test(norm)) return false;
+  return /(?:^|\s)(?:نتائج|نتيجه|قياسات|قراءات|قراءه|اخر\s+(?:فحص|قياس|وزن|نتيجه)|فحصي\s+(?:السابق|الاخير|الماضي)|حرارتي\s+(?:السابقه|الاخيره)|وزني\s+(?:السابق|الاخير|اول|امس|كم\s+كان)|الوزن\s+السابق|مقارنه|شليت\s+قياس|ايش\s+(?:طلعت|كانت\s+اخر\s+نتيجه|نتيجه)|كم\s+(?:كان\s+)?(?:الحراره|حراره|حرارتي|النبض|نبضي|الاكسجين|اكسجيني|الوزن|وزني|طلع\s+(?:وزني|نبضي|حرارتي))|هل\s+(?:تغير|زاد|نزل|ارتفع|تحسن)\s+(?:وزني|نبضي|حرارتي|الاكسجين)|result|results|reading|readings|last\s+exam|previous\s+exam|my\s+weight|last\s+weight|compare)(?=\s|$)/.test(
+    norm,
+  );
+}
+
 export function isLikelyRobotEcho(transcript, lastSpokenText = '') {
   const norm = normalizeArabic(transcript);
   if (!norm) return false;
@@ -227,13 +277,57 @@ export function isLikelyRobotEcho(transcript, lastSpokenText = '') {
     return true;
   }
   const spokenNorm = normalizeArabic(lastSpokenText);
-  if (spokenNorm && norm.length >= 16 && spokenNorm.includes(norm)) {
+  if (!spokenNorm) return false;
+  if (norm.length >= 16 && spokenNorm.includes(norm)) {
     return true;
+  }
+  // Catch partial acoustic echoes with 1-2 STT word drops/substitutions (>= 4 tokens & >= 75% overlap).
+  const tTokens = norm.split(' ').filter((w) => w.length >= 2);
+  if (tTokens.length >= 4) {
+    const sSet = new Set(spokenNorm.split(' ').filter((w) => w.length >= 2));
+    let matches = 0;
+    for (const tok of tTokens) {
+      if (sSet.has(tok)) matches += 1;
+    }
+    if (matches / tTokens.length >= 0.75) {
+      return true;
+    }
   }
   return false;
 }
 
-export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
+function parseCorrectionScope(norm) {
+  if (!CORRECTION_LEAD_PATTERN.test(norm)) return null;
+  // Isolate only the positive target clause before any trailing exclusion ("مو الوزن" / "مش الحرارة" / "وليس ...").
+  const positiveClause = norm
+    .replace(CORRECTION_LEAD_PATTERN, '')
+    .split(/(?:^|\s)(?:مو|مش|وليس|وليست|ليس|لا|بدل|بدلا\s+من|غير|not|rather\s+than)(?=\s|$)/)[0]
+    .trim();
+  if (!positiveClause) return null;
+  if (/(?:فحص\s+(?:شامل|كامل)|الفحص\s+(?:الشامل|الكامل)|كل\s+القياسات|full\s+exam)/.test(positiveClause)) {
+    return 'full';
+  }
+  const wantsTemp = TEMP_METRIC_NOUN.test(positiveClause);
+  const wantsPulse = PULSE_METRIC_NOUN.test(positiveClause);
+  const wantsWeight = WEIGHT_METRIC_NOUN.test(positiveClause);
+  const groups = (wantsTemp ? 1 : 0) + (wantsPulse ? 1 : 0) + (wantsWeight ? 1 : 0);
+  if (groups >= 2) return 'full';
+  if (wantsWeight) return 'weight';
+  if (wantsTemp) return 'temperature';
+  if (wantsPulse) return 'pulse';
+  return null;
+}
+
+export function parseVoiceCommand(rawTranscript, ctx = {}) {
+  const {
+    lastSpokenText = '',
+    examActive = false,
+    currentStep = null,
+    offerActive = false,
+    lastOfferedScope = null,
+    lastRequestedScope = null,
+  } = ctx ?? {};
+
   const raw = String(rawTranscript ?? '').trim();
   const norm = normalizeArabic(raw);
   if (!norm) return null;
@@ -249,8 +343,41 @@ export function parseVoiceCommand(rawTranscript, { lastSpokenText = '' } = {}) {
 
   const wordCount = norm.split(' ').length;
 
-  // Short direct controls & confirmations (always safe & concise)
+  // 1. Intentional repetition & clarification requests (always safe; must NOT be blocked by negation/question guards)
+  if (wordCount <= 7 && REPEAT_LAST_PATTERNS.some((re) => re.test(norm))) {
+    return { type: 'repeat_last' };
+  }
+  if (wordCount <= 6 && CLARIFY_LAST_PATTERNS.some((re) => re.test(norm))) {
+    return { type: 'clarify_last' };
+  }
+
+  // 2. Context-aware scope corrections ("لا، أقصد النبض", "قصدي الحرارة مو الوزن")
+  // Checked BEFORE generic negation so leading "لا، أقصد ..." corrects scope cleanly.
+  if (wordCount <= 8) {
+    const correctedScope = parseCorrectionScope(norm);
+    if (correctedScope && (offerActive || lastOfferedScope || lastRequestedScope || examActive || /^(?:لا|غلط|خطا)?\s*(?:اقصد|قصدي)\s+/.test(norm))) {
+      return { type: 'correct_scope', scope: correctedScope };
+    }
+  }
+
+  // 3. Active examination context commands ("ايش باقي؟", "قدني جاهز", "قد حطيت إصبعي", "ما بش ميزان")
+  if (examActive) {
+    if (wordCount <= 6 && EXAM_STATUS_PATTERNS.some((re) => re.test(norm))) {
+      return { type: 'exam_status' };
+    }
+    if (wordCount <= 6 && EXAM_READY_ACK_PATTERNS.some((re) => re.test(norm))) {
+      return { type: 'exam_ready_ack', step: currentStep };
+    }
+    if (wordCount <= 7 && SCALE_UNAVAILABLE_PATTERNS.some((re) => re.test(norm))) {
+      return { type: 'skip_step', reason: 'scale_unavailable' };
+    }
+  }
+
+  // 4. Short direct controls, contextual stop/cancel, & confirmations (always safe & concise)
   if (wordCount <= 4) {
+    if (CONTEXTUAL_STOP_PATTERNS.some((re) => re.test(norm))) {
+      return examActive ? { type: 'cancel_exam' } : { type: 'stop_speaking' };
+    }
     if (CONFIRM_YES_PATTERNS.some((re) => re.test(norm))) return { type: 'confirm_yes' };
     if (CONFIRM_NO_PATTERNS.some((re) => re.test(norm))) return { type: 'confirm_no' };
     if (STOP_SPEAKING_PATTERNS.some((re) => re.test(norm))) return { type: 'stop_speaking' };

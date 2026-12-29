@@ -66,6 +66,8 @@ import {
   hasEmergencySymptoms,
   isExamOfferText,
   isLikelyRobotEcho,
+  isMeasurementQuery,
+  normalizeArabic,
   parseVoiceCommand,
 } from './voiceCommands.js';
 import { createVoiceSocketClient } from './voiceSocket.js';
@@ -81,7 +83,7 @@ import { createReminderDeliveryTracker } from './reminderDelivery.js';
 const DEVICE_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_MESSAGE_LENGTH = 1000;
 const MAX_NORMAL_TURNS = 20;
-const VOICE_DUPLICATE_WINDOW_MS = 1500;
+const VOICE_DUPLICATE_WINDOW_MS = 3000;
 const LOCAL_EMERGENCY_GUIDANCE_AR =
   'تنبيه سلامة فوري: إذا كنت تعاني أنت أو أي شخص معك من أعراض طارئة مثل ألم الصدر أو ضيق التنفس الشديد أو فقدان الوعي أو نزيف شديد، يرجى الاتصال فورًا بخدمات الطوارئ المحلية أو التوجه لأقرب قسم طوارئ. (ملاحظة: لا يكتشف النظام حالات الطوارئ تلقائيًا أثناء إيقاف الاستماع.)';
 
@@ -103,6 +105,8 @@ export function mountApp(root, deps = {}) {
   let voiceRequest = null;
   let stationSpeakRequest = null;
   let activeHybridConversationId = null;
+  let voiceTurnCounter = 0;
+  let lastRequestedExamScope = null;
   const voiceResumeDelayMs = deps.voiceResumeDelayMs ?? 400;
   const examGuidance = (productExperience ? createGuidedExamController : createExamGuidanceController)({ cooldownMs: deps.guidanceCooldownMs ?? 15000 });
   const voiceConfirm = createConfirmationGuard({ timeoutMs: deps.confirmTimeoutMs ?? 12000 });
@@ -579,10 +583,43 @@ export function mountApp(root, deps = {}) {
     }
   }
 
-  function isMeasurementQuery(text) {
-    return /(?:نتائج|نتيجة|قياسات|قراءات|قراءة|آخر\s+فحص|اخر\s+فحص|آخر\s+قياس|اخر\s+قياس|فحصي\s+(?:السابق|الاخير|الأخير|الماضي)|حرارتي\s+(?:السابقة|السابقه)|مقارن(?:ة|ه)|شل.?يت\s+قياس|ايش\s+طلعت|كم\s+(?:الحرارة|حرارة|النبض|نبضي|الأكسجين|الاكسجين)|result|results|reading|readings|last\s+exam|previous\s+exam|compare)/iu.test(
-      String(text ?? ''),
-    );
+  function rememberDeterministicAssistantTurn(userText, replyText) {
+    if (!productExperience) return;
+    const u = String(userText ?? '').trim().slice(0, MAX_MESSAGE_LENGTH);
+    const a = String(replyText ?? '').trim().slice(0, MAX_MESSAGE_LENGTH);
+    if (!u || !a) return;
+    ephemeralVoiceHistory = [...ephemeralVoiceHistory, { role: 'user', content: u }, { role: 'assistant', content: a }].slice(-6);
+  }
+
+  function buildActiveExamStatusReplyAr() {
+    const prog = examGuidance.progress?.();
+    if (!prog) return 'توجد جلسة فحص نشطة حاليًا، ويمكنك متابعة الخطوة الظاهرة أمامك.';
+    const labels = {
+      presence: 'التأكد من التموضع أمام الحساس',
+      temperature: 'قياس حرارة السطح',
+      pulse: 'قياس النبض وتشبع الأكسجين',
+      weight: 'قياس الوزن على الميزان',
+    };
+    const steps = Array.isArray(prog.steps) ? prog.steps : [];
+    const curIdx = Number.isInteger(prog.step) ? prog.step : 0;
+    const remaining = steps
+      .slice(curIdx)
+      .map((s) => labels[s?.key] ?? s?.key)
+      .filter(Boolean);
+    if (remaining.length === 0) {
+      return 'اكتملت خطوات الفحص وجارٍ تجهيز النتائج.';
+    }
+    if (remaining.length === 1) {
+      return `تبقّت خطوة واحدة فقط، وهي ${remaining[0]}.`;
+    }
+    return `تبقّى ${remaining.length} خطوات: ${remaining.join('، ثم ')}.`;
+  }
+
+  function buildExamReadyAckReplyAr(stepKey) {
+    if (stepKey === 'pulse') return 'ممتاز، أستقبل قراءة النبض والأكسجين الآن، أبقِ إصبعك ثابتًا لحظة.';
+    if (stepKey === 'temperature') return 'ممتاز، أستقبل قراءة حرارة السطح الآن، ابقَ ثابتًا لحظة.';
+    if (stepKey === 'weight') return 'ممتاز، قف بثبات على الميزان حتى تستقر القراءة.';
+    return 'ممتاز، أنا معك الآن، ابقَ أمام الحساس لحظة حتى نكمل الخطوة الحالية.';
   }
 
   function ensureHybridConversationId() {
@@ -2404,8 +2441,30 @@ export function mountApp(root, deps = {}) {
     const nowMs = serverNowMs();
     const sess = selectedSession();
     const dev = selectedDevice();
-    const dedupKey = `${sess?.id ?? ''}:${trimmed.toLowerCase()}`;
+    const actSess = activeSession();
+    const examProg = examGuidance.progress?.();
+    const normTrimmed = normalizeArabic(trimmed);
+
+    // 0. Deterministic emergency priority ALWAYS preempts exam commands, dedup, & pending confirmations!
+    // Never start an exam when urgent symptoms are mentioned (e.g. "عندي ألم شديد في الصدر ابدأ الفحص").
+    const isUrgentTranscript = hasEmergencySymptoms(trimmed);
+    const cmd = isUrgentTranscript
+      ? null
+      : parseVoiceCommand(trimmed, {
+          lastSpokenText: lastSpokenAssistantText,
+          examActive: Boolean(actSess),
+          currentStep: examProg?.stepKey ?? null,
+          offerActive: isExamOfferActive(nowMs),
+          lastOfferedScope: examOfferScope,
+          lastRequestedScope: lastRequestedExamScope,
+        });
+
+    // Context-aware anti-repetition dedup (uses normalized Arabic so punctuation differences don't bypass it,
+    // while NEVER blocking intentional repeat_last or urgent emergency requests).
+    const dedupKey = `${sess?.id ?? ''}:${normTrimmed}`;
     if (
+      !isUrgentTranscript &&
+      cmd?.type !== 'repeat_last' &&
       lastVoiceSubmission.key === dedupKey &&
       nowMs - lastVoiceSubmission.atMs < VOICE_DUPLICATE_WINDOW_MS
     ) {
@@ -2416,9 +2475,13 @@ export function mountApp(root, deps = {}) {
     }
     lastVoiceSubmission = { key: dedupKey, atMs: nowMs };
 
-    // 0. Deterministic emergency priority ALWAYS preempts exam commands & pending confirmations!
-    // Never start an exam when urgent symptoms are mentioned (e.g. "عندي ألم شديد في الصدر ابدأ الفحص").
-    const isUrgentTranscript = hasEmergencySymptoms(trimmed);
+    // Cancel any stale in-flight AI request before starting a new authorized user turn.
+    const turnSeq = ++voiceTurnCounter;
+    if (voiceRequest) {
+      try { voiceRequest.abort(); } catch {}
+      voiceRequest = null;
+    }
+
     if (isUrgentTranscript) {
       clearExamOffer();
       voiceConfirm.clear();
@@ -2433,10 +2496,6 @@ export function mountApp(root, deps = {}) {
       examGuidance.setInstructionSpeaking?.(false, nowMs);
       syncExamMicSuspension(false);
     }
-
-    const cmd = isUrgentTranscript
-      ? null
-      : parseVoiceCommand(trimmed, { lastSpokenText: lastSpokenAssistantText });
 
     // 1. Check pending explicit confirmation first (skipped when emergency preempts)
     const pendingResolution = isUrgentTranscript
@@ -2491,6 +2550,56 @@ export function mountApp(root, deps = {}) {
     }
 
     // 2. Direct voice controls & contextual/explicit exam lifecycle intents
+    if (cmd?.type === 'repeat_last') {
+      const toRepeat = String(lastSpokenAssistantText ?? '').trim();
+      speakVoiceAssistant(
+        toRepeat || 'لم أذكر شيئًا بعد لإعادته. كيف أستطيع مساعدتك؟',
+        {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.USER_REPLY,
+        },
+      );
+      return;
+    }
+    if (cmd?.type === 'exam_status' && actSess) {
+      const statusText = buildActiveExamStatusReplyAr();
+      rememberDeterministicAssistantTurn(trimmed, statusText);
+      speakVoiceAssistant(statusText, {
+        resumeAfter: false,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+      return;
+    }
+    if (cmd?.type === 'exam_ready_ack' && actSess) {
+      const ackText = buildExamReadyAckReplyAr(examProg?.stepKey ?? null);
+      speakVoiceAssistant(ackText, {
+        resumeAfter: false,
+        allowCloud: productExperience,
+        priority: SPEECH_PRIORITY.COMMAND,
+      });
+      return;
+    }
+    if (cmd?.type === 'correct_scope') {
+      const correctedScope = cmd.scope ?? 'full';
+      lastRequestedExamScope = correctedScope;
+      clearExamOffer();
+      if (productExperience && !actSess) {
+        await startProductExamFlow(correctedScope, opEpoch);
+        return;
+      }
+      if (actSess) {
+        const msg = 'توجد جلسة فحص نشطة حاليًا. يمكنك إلغاؤها أولًا إذا رغبت بتغيير نوع الفحص، أو إكمال الخطوة الحالية.';
+        rememberDeterministicAssistantTurn(trimmed, msg);
+        speakVoiceAssistant(msg, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+        return;
+      }
+    }
     if (cmd?.type === 'stop_speaking') {
       stopVoiceAssistantActivity('ready');
       render();
@@ -2508,13 +2617,16 @@ export function mountApp(root, deps = {}) {
     // ONLY when answering a current explicit exam offer (e.g., greeting or assistant suggestion).
     if (productExperience && cmd?.type === 'confirm_yes' && isExamOfferActive(nowMs)) {
       const offeredScope = examOfferScope;
+      lastRequestedExamScope = offeredScope;
       clearExamOffer();
       await startProductExamFlow(offeredScope, opEpoch);
       return;
     }
     if (productExperience && cmd?.type === 'confirm_no' && isExamOfferActive(nowMs)) {
       clearExamOffer();
-      speakVoiceAssistant('حسنًا، لا بأس. أخبرني بما تشعر به أو أي سؤال صحي تود الحديث عنه.', {
+      const declineReply = 'حسنًا، لا بأس. أخبرني بما تشعر به أو أي سؤال صحي تود الحديث عنه.';
+      rememberDeterministicAssistantTurn(trimmed, declineReply);
+      speakVoiceAssistant(declineReply, {
         resumeAfter: true,
         allowCloud: true,
         priority: SPEECH_PRIORITY.USER_REPLY,
@@ -2529,6 +2641,7 @@ export function mountApp(root, deps = {}) {
       if (activeSession() && executeSkipExamStep()) return;
     }
     if (cmd?.type === 'start_exam') {
+      lastRequestedExamScope = cmd.scope ?? 'full';
       clearExamOffer();
       if (productExperience) {
         if (activeSession()) {
@@ -2598,8 +2711,17 @@ export function mountApp(root, deps = {}) {
 
     // 3. Conversational health assistant over independent channel='voice'
     if (productExperience && PRODUCT_IDENTITY.identityQuestionPattern.test(trimmed)) {
+      rememberDeterministicAssistantTurn(trimmed, PRODUCT_IDENTITY.selfIntroductionAr);
       speakVoiceAssistant(PRODUCT_IDENTITY.selfIntroductionAr, { resumeAfter: true, allowCloud: true, cacheable: true });
       return;
+    }
+    // Ensure clarify_last ("ايش تقصد؟" / "وضح أكثر") carries the immediately preceding spoken text
+    // into ephemeralVoiceHistory even if that text came from a deterministic prompt or narration.
+    if (productExperience && cmd?.type === 'clarify_last' && lastSpokenAssistantText) {
+      const lastEntry = ephemeralVoiceHistory[ephemeralVoiceHistory.length - 1];
+      if (!lastEntry || lastEntry.role !== 'assistant' || lastEntry.content !== lastSpokenAssistantText) {
+        rememberDeterministicAssistantTurn('الرد السابق', lastSpokenAssistantText);
+      }
     }
     if (!sess && !productExperience) {
       speakVoiceAssistant('يرجى بدء أو اختيار جلسة فحص أولًا لأتمكن من مساعدتك صوتيًا حول القراءات.', {
@@ -2688,7 +2810,7 @@ export function mountApp(root, deps = {}) {
       } else {
         response = await api.sendAssistantChat(payload);
       }
-      if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
+      if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || turnSeq !== voiceTurnCounter || !state.voiceAssistantActive) return;
 
       if (productExperience) {
         ephemeralVoiceHistory = [...ephemeralVoiceHistory,
@@ -2727,7 +2849,7 @@ export function mountApp(root, deps = {}) {
         priority: isEmergency ? SPEECH_PRIORITY.EMERGENCY : SPEECH_PRIORITY.USER_REPLY,
       });
     } catch (err) {
-      if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
+      if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || turnSeq !== voiceTurnCounter || !state.voiceAssistantActive) return;
       setHybridTurnPaused(false);
       voiceSocket.setRobotBusy?.(false);
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;

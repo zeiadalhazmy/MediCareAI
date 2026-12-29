@@ -36,7 +36,8 @@ internal static class Program
             TestP27B04HybridSummariesContinuityAndPrivacy(Path.Combine(tempDir, "p27-b04-hybrid.db"));
             TestP27B06UnifiedFullExamination(Path.Combine(tempDir, "p27-b06-full-exam.db"));
             TestP27B07DistanceAndPositioning(Path.Combine(tempDir, "p27-b07-distance.db"));
-            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, HC-SR04 Intelligent Positioning, SQLite restart, and G0 backend fixture tests verified");
+            TestP27B09ConversationContextAndMemory(Path.Combine(tempDir, "p27-b09-conv.db"));
+            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, HC-SR04 Intelligent Positioning, P27-B09 Arabic/Yemeni Conversation Memory, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -981,5 +982,65 @@ internal static class Program
             "Pulse exam must complete cleanly regardless of HC-SR04 sensor_fault/no_target");
 
         Console.WriteLine("[PASS] P27-B07 HC-SR04 validation (20..4000 mm, 11 semantic states), idle heartbeat diagnostics & stale clear, and pulse independence verified");
+    }
+
+    private static void TestP27B09ConversationContextAndMemory(string dbPath)
+    {
+        var store = new SqliteSimulationStore(dbPath);
+        var telemetry = new TelemetryUseCases(store, TimeSpan.FromSeconds(60));
+        var memory = new ConversationMemoryUseCases(store, TimeSpan.FromSeconds(60));
+        var records = new HealthRecordsUseCases(store, TimeSpan.FromSeconds(60));
+
+        // 1. Create a confirmed weight exam for Alice (59.30 kg) with height 170 cm -> BMI 20.5
+        records.SaveHealthProfile("alice", new UserHealthProfileUpdateRequest(AgeYears: 25, HeightCm: 170.0m, ShareWithAiConsent: true));
+        var reg = telemetry.RegisterDevice("esp32-b09");
+        Assert(reg.Success && reg.DeviceKey is not null, "Device registration must succeed");
+        var start = telemetry.StartSession("esp32-b09", "alice", ExamScopeRule.Weight);
+        Assert(start.Status == SessionChange.Success && start.Session is not null, "Weight session must start");
+        var sid = start.Session!.Id;
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-b09", null, null, null, null, sid, "b09-w1", 59.30m, true, "ble_scale_if_fff0"), reg.DeviceKey!).Status == IngestResult.Accepted, "Weight must be accepted");
+        Assert(telemetry.EndSession(sid, "completed", "alice").Status == SessionChange.Success, "Session must complete");
+
+        // Save Alice's summary with AutoSave enabled
+        memory.UpdatePreferences("alice", new UserPreferencesUpdateRequest(AutoSaveVoiceSummaries: true, VoicePrivacyPromptCompleted: true));
+        var convId = Guid.NewGuid();
+        var saved = memory.TryPersistCheckpoint(
+            "alice",
+            convId,
+            DateTimeOffset.UtcNow.AddMinutes(-10),
+            DateTimeOffset.UtcNow.AddMinutes(-9),
+            [
+                new VoiceConversationTurn("user", "نشتي نقيس الوزن"),
+                new VoiceConversationTurn("assistant", "تم تثبيت قياس وزنك بنجاح 59.30 كيلوغرام."),
+            ],
+            [sid],
+            "completed");
+        Assert(saved is not null, "Alice summary must persist");
+
+        // 2. Yemeni/Arabic historical weight recall ("كم كان وزني أول؟") retrieves Alice's linked weight exam & BMI!
+        var hits = memory.SelectHistoricalContext("alice", "كم كان وزني أول؟");
+        Assert(hits.Count == 1, $"Expected 1 historical summary for 'كم كان وزني أول؟', got {hits.Count}");
+        Assert(hits[0].LinkedExams.Count == 1, "Historical summary must include linked weight exam");
+        Assert(hits[0].LinkedExams[0].WeightKg?.Value == 59.30m, "Linked historical exam must preserve confirmed 59.30 kg");
+        Assert(hits[0].LinkedExams[0].Bmi?.Value is > 20.0m and < 21.0m, "Linked historical exam must compute BMI from stored height");
+        Assert(hits[0].LinkedExams[0].IsLiveCurrent == false, "Historical linked exam must NEVER be marked live");
+
+        // 3. Cross-user isolation: Bob asking the exact same query MUST receive 0 summaries!
+        var bobHits = memory.SelectHistoricalContext("bob", "كم كان وزني أول؟");
+        Assert(bobHits.Count == 0, "Cross-user isolation failed: Bob must never receive Alice's weight history");
+
+        // 4. Non-historical ordinary symptom turn must NOT dump irrelevant summaries
+        var unrelated = memory.SelectHistoricalContext("alice", "عندي صداع خفيف الآن");
+        Assert(unrelated.Count == 0, "Fresh unrelated symptom turn must not pull historical weight summary");
+
+        // 5. Privacy opt-out respected strictly
+        memory.UpdatePreferences("bob", new UserPreferencesUpdateRequest(AutoSaveVoiceSummaries: false));
+        var optOut = memory.TryPersistCheckpoint(
+            "bob", Guid.NewGuid(), DateTimeOffset.UtcNow.AddMinutes(-2), DateTimeOffset.UtcNow,
+            [new VoiceConversationTurn("user", "أشتي أفحص"), new VoiceConversationTurn("assistant", "حسنًا")],
+            [], "completed");
+        Assert(optOut is null, "Opt-out user must persist zero conversation summaries");
+
+        Console.WriteLine("[PASS] P27-B09 Yemeni/Arabic historical weight recall, BMI linking, cross-user isolation, relevance gating, and privacy opt-out verified");
     }
 }

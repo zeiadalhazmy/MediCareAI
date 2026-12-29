@@ -83,10 +83,11 @@ MAX_PCM_BYTES = SAMPLE_RATE * 2 * 30  # 30 seconds of 16kHz 16-bit mono PCM
 MAX_TTS_CHARS = 1000
 STATIC_CACHE_MAX_ITEMS = 64
 
-# Concise Arabic/Yemeni health vocabulary hint for Whisper conditioning (non-private, domain-only).
+# Concise Arabic/Yemeni health & examination vocabulary hint for Whisper conditioning (non-private, domain-only).
 ARABIC_STT_INITIAL_PROMPT = (
-    "يرعاني، نرعاك بين أهلك، فحص، حرارة السطح، النبض، الأكسجين، صداع، دوخة، "
-    "سخونة، كحة، حلق، تعب، ألم، ايش، راسي يوجعني، بطني تمغصني."
+    "يرعاني، نرعاك بين أهلك، فحص، أشتي، نشتي، حرارة السطح، النبض، الأكسجين، الوزن، وزني، الميزان، "
+    "قدني جاهز، إصبعي، ما بش ميزان، مش الآن، خلاص وقف، أعدها، تخطي، ايش باقي، "
+    "صداع، دوخة، سخونة، كحة، حلق، تعب، ألم، ايش، راسي يوجعني، بطني تمغصني."
 )
 
 # Known Whisper silence hallucination phrases in Arabic/English (discarded safely).
@@ -525,7 +526,7 @@ class SpeechEngineState:
             return {"text": "", "language": language_hint, "elapsedMs": 0.0, "queueWaitMs": 0.0, "inferenceMs": 0.0}
 
         rms = float(np.sqrt(np.mean(audio * audio)))
-        if rms < 0.004:
+        if rms < 0.0025:
             return {"text": "", "language": language_hint, "elapsedMs": 0.0, "queueWaitMs": 0.0, "inferenceMs": 0.0}
 
         lang_code = "en" if language_hint == "en" else "ar"
