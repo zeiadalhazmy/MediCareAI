@@ -46,6 +46,8 @@ struct UplinkMessage {
   MicEventKind kind;
   uint16_t sampleCount;
   uint32_t turnId;
+  uint32_t playedSamples;
+  bool playbackCompleted;
   int16_t samples[MaxFrameSamples];
 };
 
@@ -59,7 +61,8 @@ static QueueHandle_t uplinkQueue = nullptr;
 // Producer: Core 0 WebSocket receiver. Consumer: Core 1 32 kHz hardware timer DAC ISR. Zero heap churn!
 static AudioDsp::SpscInt8RingBuffer<32768> pcmRing;
 static std::atomic<bool> wsConnected{false};
-static std::atomic<bool> serverMicSuspended{false};
+static std::atomic<bool> serverMicSuspended{true};
+static std::atomic<bool> serverDeviceMicAllowed{false};
 static std::atomic<bool> micSpeechActive{false};
 static std::atomic<bool> playbackActiveFlag{false};
 static std::atomic<bool> playbackStreamEnded{true};
@@ -75,7 +78,7 @@ static std::atomic<uint32_t> uplinkDroppedCount{0};
 static std::atomic<bool> workerPaused{false};
 
 inline bool isWsConnected() { return wsConnected.load(std::memory_order_relaxed); }
-inline bool isServerMicSuspended() { return serverMicSuspended.load(std::memory_order_relaxed); }
+inline bool isServerMicSuspended() { return !isWsConnected() || !serverDeviceMicAllowed.load(std::memory_order_relaxed) || serverMicSuspended.load(std::memory_order_relaxed); }
 inline bool isPlaybackActive() { return playbackActiveFlag.load(std::memory_order_acquire); }
 inline bool isPlaybackStreamEnded() { return playbackStreamEnded.load(std::memory_order_acquire); }
 inline bool isPlaybackAbortRequested() { return playbackAbortRequested.load(std::memory_order_acquire); }
@@ -200,8 +203,8 @@ inline bool sendHeartbeat() {
   JsonDocument body;
   body["nodeRole"] = "audio";
   body["stationId"] = STATION_ID;
-  body["firmwareVersion"] = "0.14.7-p27b02-r06-audio";
-  body["micReady"] = true;
+  body["firmwareVersion"] = "0.14.8-p27b03-hybrid-audio";
+  body["micReady"] = serverDeviceMicAllowed.load(std::memory_order_relaxed);
   body["speakerReady"] = true;
   body["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
   body["sampleRateHz"] = configuredSampleRate.load();
@@ -248,7 +251,7 @@ inline bool sendHelloFrame(WiFiClientSecure& wsClient) {
   hello["playbackSampleRateHz"] = configuredPlaybackRate.load(std::memory_order_acquire);
   hello["halfDuplex"] = true;
   hello["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
-  hello["firmwareVersion"] = "0.14.7-p27b02-r06-audio";
+  hello["firmwareVersion"] = "0.14.8-p27b03-hybrid-audio";
   String helloJson;
   serializeJson(hello, helloJson);
   return wsSendText(wsClient, helloJson);
@@ -381,6 +384,8 @@ inline void handleServerText(const uint8_t* data, size_t len) {
     clearPlaybackBuffer();
   } else if (strcmp(type, "ready") == 0) {
     const bool suspended = doc["micSuspended"] | false;
+    const char* owner = doc["activeAudioOwner"] | "";
+    serverDeviceMicAllowed.store((doc["bound"] | false) && strcmp(owner, "physical_device") == 0);
     serverMicSuspended.store(suspended);
     Serial.printf("Audio WSS ready: bound=%s audioOwner=%s\n",
                   (doc["bound"] | false) ? "yes" : "no",
@@ -449,6 +454,10 @@ inline void worker(void*) {
       }
       if (wsRetryAt == 0 || due(now, wsRetryAt, wsBackoffMs)) {
         wsRetryAt = now;
+        serverDeviceMicAllowed.store(false);
+        serverMicSuspended.store(true);
+        // Discard queued mic/playback messages belonging to the previous connection.
+        xQueueReset(uplinkQueue);
         if (connectDeviceAudioWs(wsClient)) {
           wsConnected.store(true);
           wsBackoffMs = 2000;
@@ -557,7 +566,9 @@ inline void worker(void*) {
       } else if (msg.kind == MicEventKind::PlaybackStarted) {
         ok = wsSendText(wsClient, String("{\"type\":\"playback_started\",\"turnId\":") + msg.turnId + "}");
       } else if (msg.kind == MicEventKind::PlaybackEnded) {
-        ok = wsSendText(wsClient, String("{\"type\":\"playback_ended\",\"turnId\":") + msg.turnId + "}");
+        ok = wsSendText(wsClient, String("{\"type\":\"playback_ended\",\"turnId\":") + msg.turnId +
+                        ",\"completed\":" + (msg.playbackCompleted ? "true" : "false") +
+                        ",\"playedSamples\":" + msg.playedSamples + "}");
       }
       if (!ok) {
         wsClient.stop();

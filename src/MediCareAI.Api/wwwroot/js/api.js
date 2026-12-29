@@ -30,6 +30,7 @@ function extractErrorMessage(status, payload) {
 export const API_TIMEOUTS_MS = Object.freeze({
   default: 25000,
   ai: 35000,
+  stationSpeech: 180000, // Includes device playback acknowledgement after synthesis.
   localSpeech: 40000, // Safely above server SpeechWorkerClient's 30s SILMA synthesis timeout
   cloudSpeech: 25000,
 });
@@ -49,6 +50,7 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
     default: timeoutOverrides.default ?? API_TIMEOUTS_MS.default,
     ai: timeoutOverrides.ai ?? API_TIMEOUTS_MS.ai,
     localSpeech: timeoutOverrides.localSpeech ?? API_TIMEOUTS_MS.localSpeech,
+    stationSpeech: timeoutOverrides.stationSpeech ?? API_TIMEOUTS_MS.stationSpeech,
     cloudSpeech: timeoutOverrides.cloudSpeech ?? API_TIMEOUTS_MS.cloudSpeech,
   };
 
@@ -460,14 +462,15 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
         method: 'PATCH',
         body: JSON.stringify({ audioOwnerPreference }),
       }),
-    speakOnStation: (stationId = 'station-01', payload = {}) =>
+    speakOnStation: (stationId = 'station-01', payload = {}, signal = undefined) =>
       request(
         `/api/v1/stations/${encodeURIComponent(stationId)}/speak`,
         {
           method: 'POST',
           body: JSON.stringify(payload),
+          signal,
         },
-        timeouts.localSpeech,
+        timeouts.stationSpeech,
       ),
   };
 }

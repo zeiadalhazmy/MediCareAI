@@ -3675,3 +3675,181 @@ test('P27-B02-R02: physical_device audioOwner blocks browser mic/WSS/TTS complet
 
   app.destroy?.();
 });
+
+test('P27-B03: hybrid keeps the browser mic, routes replies only to robot and waits for playback, then resumes', async () => {
+  const { mountApp } = await import('../../src/MediCareAI.Api/wwwroot/js/app.js');
+
+  const counts = {
+    wsConnect: 0,
+    wsStartMic: 0,
+    wsDisconnect: 0,
+    wsSpeakLocal: 0,
+    localPrepare: 0,
+    localSpeak: 0,
+    localStop: 0,
+    cloudSpeak: 0,
+    voiceSpeak: 0,
+    voiceListen: 0,
+    voiceStopSpeaking: 0,
+    stationSpeakCalls: [],
+  };
+
+  let hubHandlers = null;
+  let wsHandlers = null;
+  let connected = false;
+  let microphone = false;
+  let suspended = false;
+  let resolvePlayback = null;
+  let voiceConversationCalls = 0;
+  let wsUtteranceCalls = 0;
+  let clickHandler = null;
+  const mockRoot = {
+    innerHTML: '',
+    contains: () => true,
+    addEventListener: (type, fn) => {
+      if (type === 'click') clickHandler = fn;
+    },
+    removeEventListener: () => {},
+    querySelector: () => null,
+    querySelectorAll: () => [],
+  };
+
+  const stationHybrid = {
+    stationId: 'station-01',
+    sensorDeviceId: 'esp32-medical-demo',
+    audioDeviceId: 'yaraani-audio-01',
+    isBound: true,
+    isBoundToCurrentUser: true,
+    boundUsername: 'admin',
+    leaseMode: 'timed_session',
+    audioOwnerPreference: 'hybrid',
+    activeAudioOwner: 'hybrid',
+    audioNodeSocketConnected: true,
+    audioFallbackToBrowser: false,
+    sensorNode: { deviceId: 'esp32-medical-demo', active: true, connectionStatus: 'online', nodeRole: 'sensor' },
+    audioNode: { deviceId: 'yaraani-audio-01', active: true, connectionStatus: 'online', nodeRole: 'audio' },
+  };
+
+  const mockApi = {
+    getHealth: async () => ({ status: 'ready', serverTimeUtc: new Date().toISOString() }),
+    getCapabilities: async () => ({ localSpeechConfigured: true, aiExternalConsentRequired: false, deviceOnlineWindowSeconds: 60, serverTimeUtc: new Date().toISOString() }),
+    getCurrentAuth: async () => ({ authenticated: true, username: 'admin', role: 'admin', authMethod: 'cookie' }),
+    listDevices: async () => [stationHybrid.sensorNode, stationHybrid.audioNode],
+    listStations: async () => [stationHybrid],
+    getLatestReading: async () => null,
+    getReadingHistory: async () => [],
+    listSessions: async () => [],
+    getPreferences: async () => ({ autoSaveVoiceSummaries: false, externalAiConsentDefault: true, voicePrivacyPromptCompleted: true }),
+    listConversationSummaries: async () => [],
+    getHealthProfile: async () => null,
+    listPersonalExams: async () => ({ items: [], totalCount: 0, page: 1, pageSize: 15, hasMore: false }),
+    getLatestConfirmedExam: async () => ({ status: 'empty', record: null }),
+    listReminders: async () => [],
+    getPersonalFollowUp: async () => ({ items: [] }),
+    getSpeechStatus: async () => ({ localWorkerReady: true, sttEngine: 'faster-whisper', ttsEngine: 'silma-tts', device: 'cuda' }),
+    sendVoiceConversation: async () => { voiceConversationCalls++; return { reply: 'يمكنني مساعدتك في فهم القياسات.', safetyFlags: [] }; },
+    speakOnStation: (stationId, payload, signal) => {
+      counts.stationSpeakCalls.push({ stationId, payload });
+      return new Promise((resolve, reject) => {
+        resolvePlayback = () => resolve({ delivered: true, activeAudioOwner: 'hybrid', fallbackToBrowser: false, turnId: 1 });
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    },
+  };
+
+  const mockRealtime = {
+    start: async (handlers) => { hubHandlers = handlers; handlers.onStatusChange?.('connected'); },
+    stop: async () => {},
+  };
+
+  const mockVoiceSocket = {
+    connect: async (handlers) => { counts.wsConnect += 1; wsHandlers = handlers; connected = true; handlers.onReady?.({ localSpeechAvailable: true, ttsEngine: 'silma-tts' }); return { localSpeechAvailable: true }; },
+    disconnect: () => { counts.wsDisconnect += 1; connected = false; microphone = false; },
+    isConnected: () => connected,
+    isMicActive: () => microphone,
+    startMicCapture: async () => { counts.wsStartMic += 1; microphone = true; return true; },
+    sendUtteranceText: () => { wsUtteranceCalls++; },
+    setMuted: () => {},
+    setSuspended: (v) => { suspended = Boolean(v); },
+    setRobotSpeaking: () => {},
+    setRobotBusy: () => {},
+    updateConfig: () => {},
+    cancel: () => {},
+    speakLocal: () => { counts.wsSpeakLocal += 1; },
+  };
+
+  const mockLocalSpeech = {
+    prepare: async () => { counts.localPrepare += 1; return true; },
+    speak: async () => { counts.localSpeak += 1; },
+    stop: () => { counts.localStop += 1; },
+    dispose: () => {},
+    level: () => 0,
+  };
+
+  const mockCloudSpeech = {
+    prepare: async () => true,
+    speak: async () => { counts.cloudSpeak += 1; },
+    stop: () => {},
+    dispose: () => {},
+    level: () => 0,
+  };
+
+  const mockVoice = {
+    getCapabilities: () => ({ sttSupported: true, ttsSupported: true }),
+    startListening: () => { counts.voiceListen += 1; },
+    stopListening: () => {},
+    cancelListening: () => {},
+    speak: () => { counts.voiceSpeak += 1; },
+    stopSpeaking: () => { counts.voiceStopSpeaking += 1; },
+    dispose: () => {},
+  };
+
+  const app = mountApp(mockRoot, {
+    productExperience: true,
+    apiClient: mockApi,
+    realtimeClient: mockRealtime,
+    voiceSocketClient: mockVoiceSocket,
+    localSpeechPlayer: mockLocalSpeech,
+    cloudSpeechPlayer: mockCloudSpeech,
+    voiceAdapter: mockVoice,
+  });
+
+  const tick = () => new Promise(r => setTimeout(r, 35));
+  const click = (action) => {
+    const button = { dataset: { action }, closest: () => button };
+    clickHandler({ target: button, preventDefault: () => {} });
+  };
+  try {
+    await tick();
+    click('voice-toggle-active'); // real user gesture authorizes browser microphone
+    await tick();
+    assert.ok(counts.wsConnect >= 1 && counts.wsStartMic >= 1, 'Hybrid must use the browser microphone');
+    assert.ok(connected && microphone);
+    assert.ok(counts.stationSpeakCalls.length >= 1, 'Greeting dispatches to robot');
+    assert.equal(suspended, true, 'Microphone is suspended until robot finishes greeting');
+    const before = counts.stationSpeakCalls.length;
+    wsHandlers.onTranscript?.('أريد معلومات إضافية');
+    await tick();
+    assert.equal(counts.stationSpeakCalls.length, before, 'Echo while robot speaks is ignored');
+    resolvePlayback();
+    await tick();
+    assert.equal(suspended, false, 'Microphone resumes after robot playback ACK');
+    wsHandlers.onTranscript?.('حدثني عن القياسات');
+    await tick();
+    assert.equal(voiceConversationCalls, 1, 'Hybrid transcript uses existing authenticated voice conversation API');
+    assert.equal(wsUtteranceCalls, 0, 'Hybrid never dispatches browser WSS TTS');
+    assert.equal(counts.stationSpeakCalls.length, before + 1);
+    assert.equal(suspended, true);
+    assert.equal(counts.localSpeak + counts.cloudSpeak + counts.voiceSpeak + counts.wsSpeakLocal, 0);
+    resolvePlayback();
+    await tick();
+    assert.equal(suspended, false);
+    assert.ok(connected && microphone, 'Browser mic connection stays alive across robot playback');
+    // Disconnect changes future turns to browser mode, without replaying a delivered reply.
+    hubHandlers.onStationAudioEvent({stationId: 'station-01', state: 'disconnected', audioNodeSocketConnected: false, activeAudioOwner: 'web_client', audioFallbackToBrowser: true});
+    await tick();
+    wsHandlers.onTranscript?.('ما هي وظيفة الحساسات');
+    await tick();
+    assert.equal(wsUtteranceCalls, 1, 'Disconnected robot restores browser conversation path');
+  } finally { app.destroy(); }
+});

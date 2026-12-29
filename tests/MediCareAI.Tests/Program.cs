@@ -638,6 +638,14 @@ internal static class Program
         Assert(snapWebPref.ActiveAudioOwner == StationRule.AudioOwnerWeb && !snapWebPref.AudioFallbackToBrowser,
             "Explicit web_client preference must route audio to browser without duplicate physical playback");
 
+        // Hybrid keeps browser input while routing output to the connected robot.
+        var setHybrid = stations.SetAudioOwnerPreference("station-01", alice, StationRule.AudioOwnerHybrid, t0.AddMinutes(2));
+        Assert(setHybrid.Success, "Alice can select hybrid audio");
+        var hybridOnline = stations.ListStationsForActor(alice, _ => true, t0.AddMinutes(2)).Single();
+        Assert(hybridOnline.ActiveAudioOwner == StationRule.AudioOwnerHybrid && !hybridOnline.AudioFallbackToBrowser, "Connected hybrid station must retain hybrid routing");
+        var hybridOffline = stations.ListStationsForActor(alice, _ => false, t0.AddMinutes(2)).Single();
+        Assert(hybridOffline.ActiveAudioOwner == StationRule.AudioOwnerWeb && hybridOffline.AudioFallbackToBrowser, "Hybrid must fall back on disconnect");
+
         // Masking for Bob: Bob must NOT see Alice's username on the station status snapshot
         var bobView = stations.ListStationsForActor(bob, id => id == "yaraani-audio-01", t0.AddMinutes(2)).Single();
         Assert(bobView.IsBound && !bobView.IsBoundToCurrentUser && bobView.BoundUsername is null,

@@ -99,6 +99,7 @@ export function mountApp(root, deps = {}) {
   const voiceSocket = deps.voiceSocketClient ?? createVoiceSocketClient();
   let ephemeralVoiceHistory = [];
   let voiceRequest = null;
+  let stationSpeakRequest = null;
   const voiceResumeDelayMs = deps.voiceResumeDelayMs ?? 400;
   const examGuidance = (productExperience ? createGuidedExamController : createExamGuidanceController)({ cooldownMs: deps.guidanceCooldownMs ?? 15000 });
   const voiceConfirm = createConfirmationGuard({ timeoutMs: deps.confirmTimeoutMs ?? 12000 });
@@ -577,7 +578,26 @@ export function mountApp(root, deps = {}) {
     );
   }
 
+  function setHybridTurnPaused(paused) {
+    const reason = MIC_SUSPEND_REASONS.HYBRID_TURN;
+    if (paused) {
+      micSuspension.suspend(reason);
+      voiceSocket.setSuspended?.(true, reason);
+      bargeIn.stop();
+      clearVoiceResumeTimer();
+    } else {
+      const res = micSuspension.resume(reason);
+      if (res.changed && res.canListen && state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
+        voiceSocket.setSuspended?.(false);
+      }
+    }
+  }
+
   function stopTtsOps() {
+    const request = stationSpeakRequest;
+    stationSpeakRequest = null;
+    request?.abort();
+    setHybridTurnPaused(false);
     reminderDelivery.abort({ force: true, reason: 'tts_stopped' });
     bargeIn.stop();
     cloudSpeech.stop();
@@ -644,6 +664,7 @@ export function mountApp(root, deps = {}) {
   }
 
   let wasPhysicalAudioOwner = false;
+  let wasHybridAudioOwner = false;
 
   function getActivePhysicalStation() {
     if (!Array.isArray(state.stations) || state.stations.length === 0) return null;
@@ -656,6 +677,15 @@ export function mountApp(root, deps = {}) {
           s.audioNodeSocketConnected !== false,
       ) ?? null
     );
+  }
+
+  function getActiveRobotSpeakerStation() {
+    return state.stations?.find(s => s?.isBoundToCurrentUser && s.audioNodeSocketConnected !== false &&
+      ['physical_device', 'hybrid'].includes(s.activeAudioOwner)) ?? null;
+  }
+
+  function isHybridAudioOwnerActive() {
+    return getActiveRobotSpeakerStation()?.activeAudioOwner === 'hybrid';
   }
 
   function isPhysicalAudioOwnerActive() {
@@ -682,6 +712,14 @@ export function mountApp(root, deps = {}) {
   function syncPhysicalAudioRouting(opEpoch = authEpoch) {
     if (destroyed || opEpoch !== authEpoch) return;
     const physicalNow = isPhysicalAudioOwnerActive();
+    const hybridNow = isHybridAudioOwnerActive();
+    if (hybridNow && !wasHybridAudioOwner) {
+      // Discard pending browser speech/turns on explicit route change, not on playback events.
+      stopVoiceAssistantActivity();
+      stopTtsOps();
+    }
+    wasHybridAudioOwner = hybridNow;
+    if (physicalNow && wasPhysicalAudioOwner) return;
     if (physicalNow) {
       micSuspension.suspend(MIC_SUSPEND_REASONS.PHYSICAL_AUDIO_OWNER);
       bargeIn.stop();
@@ -767,13 +805,14 @@ export function mountApp(root, deps = {}) {
     if (activeSttOp?.owner === 'voice-assistant') {
       cancelListeningOps(false);
     }
-    if (activeTtsOp?.owner === 'voice-assistant') {
+    if (activeTtsOp?.owner === 'voice-assistant' || stationSpeakRequest) {
       stopTtsOps();
     } else {
       localSpeech.stop();
       cloudSpeech.stop();
       voiceSocket.setRobotSpeaking(false);
     }
+    setHybridTurnPaused(false);
     state.voiceInterimTranscript = '';
     if (nextStatus) {
       state.voiceAssistantStatus = nextStatus;
@@ -1792,12 +1831,17 @@ export function mountApp(root, deps = {}) {
     // P27-B02-R02: When ESP32 #2 Audio Node owns audio output (activeAudioOwner === 'physical_device'),
     // route ALL spoken guidance, replies, results, and reminders exclusively to ESP32 #2 via
     // POST /api/v1/stations/{stationId}/speak — NEVER play audio on the laptop speakers!
-    const physicalStation = getActivePhysicalStation();
+    const physicalStation = getActiveRobotSpeakerStation();
     if (physicalStation && typeof api.speakOnStation === 'function') {
       localSpeech.stop();
       cloudSpeech.stop();
       voice.stopSpeaking();
-      voiceSocket.disconnect();
+      const hybrid = physicalStation.activeAudioOwner === 'hybrid';
+      if (hybrid) setHybridTurnPaused(true);
+      else voiceSocket.disconnect();
+      const controller = new AbortController();
+      stationSpeakRequest = controller;
+      activeTtsOp = { opId: ++ttsSeq, authEpoch: opEpoch, owner: 'voice-assistant', speakToken };
       coordinator.setState('speaking', priority);
       state.voiceAssistantStatus = 'speaking';
       state.voiceAssistantError = null;
@@ -1809,15 +1853,25 @@ export function mountApp(root, deps = {}) {
           text: String(text ?? ''),
           language: langCode,
           priority: String(priority),
-        })
+        }, controller.signal)
         .then((res) => {
-          if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq) return;
+          if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq || stationSpeakRequest !== controller) return;
+          stationSpeakRequest = null;
+          setHybridTurnPaused(false);
           if (res?.delivered) {
             reminderDelivery.confirmPlaybackStarted({ speakToken, authEpoch: opEpoch });
             finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
             return;
           }
           if (res?.fallbackToBrowser) {
+            // A synthesis/worker failure is not evidence of a disconnected board.
+            // Keep its true status and surface the readable reply instead of inventing an offline state.
+            if (hybrid && res.reason !== 'audio_node_disconnected' && res.reason !== 'audio_owner_web_client') {
+              reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: res.reason ?? 'station_speak_unavailable' });
+              state.voiceAssistantError = 'الصوت غير متاح مؤقتًا على الروبوت. الرد ظاهر نصيًا؛ يمكنك المتابعة.';
+              recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, speakToken, res.reason ?? 'station_speak_unavailable');
+              return;
+            }
             state.stations = state.stations.map((s) =>
               s.stationId === physicalStation.stationId
                 ? { ...s, activeAudioOwner: 'web_client', audioNodeSocketConnected: false, audioFallbackToBrowser: true }
@@ -1828,10 +1882,14 @@ export function mountApp(root, deps = {}) {
             return;
           }
           reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: res?.reason ?? 'station_speak_failed' });
-          finishVoiceSpeakingCycle(opEpoch, modeSeq, resumeAfter, speakToken);
+          state.voiceAssistantError = 'تعذر تأكيد تشغيل الصوت على الروبوت. الرد ظاهر نصيًا؛ يمكنك المتابعة.';
+          recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, speakToken, res?.reason ?? 'station_speak_failed');
         })
         .catch(() => {
-          if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq) return;
+          if (destroyed || opEpoch !== authEpoch || speakToken !== speakCycleSeq || stationSpeakRequest !== controller) return;
+          stationSpeakRequest = null;
+          setHybridTurnPaused(false);
+          state.voiceAssistantError = 'تعذر تشغيل الصوت على الروبوت. الرد ظاهر نصيًا.';
           reminderDelivery.abort({ speakToken, authEpoch: opEpoch, reason: 'station_speak_error' });
           recoverActiveExamSpeakOnFailure(opEpoch, modeSeq, speakToken, 'station_speak_error');
         });
@@ -2369,7 +2427,7 @@ export function mountApp(root, deps = {}) {
 
     // When authenticated WSS /ws/voice is active in product mode, send directly over WSS
     // so AI reply + sentence-pipelined SILMA TTS WAV chunks stream back without HTTP round-trips.
-    if (productExperience && voiceSocket.isConnected()) {
+    if (productExperience && voiceSocket.isConnected() && !isHybridAudioOwnerActive()) {
       const ctxSession = voiceContextSession({ allowHistoricalLookup: asksMeasurements });
       state.voiceAssistantError = null;
       state.voiceAssistantStatus = 'processing';
@@ -2402,10 +2460,15 @@ export function mountApp(root, deps = {}) {
       if (productExperience) {
         const controller = new AbortController();
         voiceRequest = controller;
-        void bargeIn.start(lease => {
-          if (!destroyed && opEpoch === authEpoch && modeSeq === voiceModeSeq && voiceRequest === controller) interruptVoiceReply(lease);
-          else lease?.release();
-        });
+        if (isHybridAudioOwnerActive()) {
+          setHybridTurnPaused(true);
+          voiceSocket.setRobotBusy?.(true);
+        } else {
+          void bargeIn.start(lease => {
+            if (!destroyed && opEpoch === authEpoch && modeSeq === voiceModeSeq && voiceRequest === controller) interruptVoiceReply(lease);
+            else lease?.release();
+          });
+        }
         try {
           const ctxSession = voiceContextSession({ allowHistoricalLookup: asksMeasurements });
           response = await api.sendVoiceConversation({
@@ -2456,6 +2519,8 @@ export function mountApp(root, deps = {}) {
       });
     } catch (err) {
       if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || !state.voiceAssistantActive) return;
+      setHybridTurnPaused(false);
+      voiceSocket.setRobotBusy?.(false);
       if (handleAuthFailureIfUnauthorized(err, opEpoch)) return;
       state.voiceAssistantError = err instanceof Error ? err.message : 'تعذر الحصول على رد المساعد الصوتي.';
       state.voiceAssistantStatus = state.voiceAssistantMuted ? 'muted' : 'ready';
@@ -2507,7 +2572,7 @@ export function mountApp(root, deps = {}) {
           }
         },
         onState: (nextSt) => {
-          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || micSuspension.has(MIC_SUSPEND_REASONS.HYBRID_TURN)) return;
           if (nextSt === 'transcribing') {
             state.voiceAssistantStatus = 'transcribing';
             coordinator.setState('transcribing');
@@ -2557,7 +2622,7 @@ export function mountApp(root, deps = {}) {
           if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted || micSuspension.isSuspended()) return;
           const cleaned = String(text ?? '').trim();
           if (!cleaned) return;
-          if (productExperience && !isLikelyRobotEcho(cleaned, lastSpokenAssistantText)) {
+          if (productExperience && !isHybridAudioOwnerActive() && !isLikelyRobotEcho(cleaned, lastSpokenAssistantText)) {
             ephemeralVoiceHistory = [
               ...ephemeralVoiceHistory,
               { role: 'user', content: cleaned.slice(0, MAX_MESSAGE_LENGTH) },
@@ -2568,7 +2633,7 @@ export function mountApp(root, deps = {}) {
           void handleVoiceAssistantTranscript(cleaned, opEpoch, voiceModeSeq);
         },
         onReply: (msg) => {
-          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || isHybridAudioOwnerActive()) return;
           state.voiceEmergencyActive = Boolean(msg.isEmergency);
           const replyText = msg.spokenReply || msg.reply || '';
           if (replyText) {
@@ -2599,7 +2664,7 @@ export function mountApp(root, deps = {}) {
           render();
         },
         onAudioStart: (msg) => {
-          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted || isPhysicalAudioOwnerActive()) {
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || state.voiceAssistantMuted || getActiveRobotSpeakerStation()) {
             voiceSocket.cancel();
             return;
           }
@@ -2719,7 +2784,7 @@ export function mountApp(root, deps = {}) {
           refreshSpeechDiagnostics({ lastMetrics: msg });
         },
         onTtsFallback: (text, lang, turnId, reason) => {
-          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive) return;
+          if (destroyed || opEpoch !== authEpoch || !state.voiceAssistantActive || getActiveRobotSpeakerStation()) return;
           clearExamSpeakWatchdog();
           state.voiceCaption = text;
           const voiceCaps = voice.getCapabilities();
@@ -4411,17 +4476,31 @@ export function mountApp(root, deps = {}) {
     }
 
     const opId = ++ttsSeq;
-    const physicalSt = getActivePhysicalStation();
+    const physicalSt = getActiveRobotSpeakerStation();
     if (physicalSt && typeof api.speakOnStation === 'function') {
+      stopTtsOps();
+      const controller = new AbortController();
+      stationSpeakRequest = controller;
+      activeTtsOp = { opId: ++ttsSeq, authEpoch: opEpoch, owner: 'text-chat', sessionId: targetSessionId, messageId };
+      if (physicalSt.activeAudioOwner === 'hybrid') setHybridTurnPaused(true);
       state.speakingMessageId = messageId;
       render();
       void api
         .speakOnStation(physicalSt.stationId, {
           text: String(text ?? ''),
           language: detectSpokenLang(text) === 'en-US' ? 'en' : 'ar',
+        }, controller.signal)
+        .then(res => {
+          if (stationSpeakRequest === controller && !res?.delivered) state.voiceError = 'تعذر تشغيل الرسالة على سماعة الروبوت.';
+        })
+        .catch(() => {
+          if (stationSpeakRequest === controller) state.voiceError = 'تعذر تشغيل الرسالة على سماعة الروبوت.';
         })
         .finally(() => {
-          if (!destroyed && state.speakingMessageId === messageId) {
+          if (stationSpeakRequest === controller) {
+            stationSpeakRequest = null;
+            activeTtsOp = null;
+            setHybridTurnPaused(false);
             state.speakingMessageId = null;
             render();
           }
@@ -7579,7 +7658,7 @@ export function mountApp(root, deps = {}) {
           .bindStation(stationId, {
             ...(sensorDeviceId ? { sensorDeviceId } : {}),
             leaseMode: 'timed_session',
-            audioOwnerPreference: 'auto',
+            audioOwnerPreference: 'hybrid',
           })
           .then((snap) => {
             if (destroyed) return;

@@ -851,6 +851,7 @@ void runPlaybackStep() {
   isrPlaybackRunning = false;
   const uint32_t elapsedUs = micros() - playStartUs;
 
+  const bool playbackCompleted = isrPlaybackDone && !AudioLan::isPlaybackAbortRequested() && AudioLan::isPlaybackStreamEnded();
   // Pop-free smooth ramp down to 0, power OFF DAC2, and clamp GPIO26 OUTPUT LOW (GND)!
   applyDacIdleMode(activeIdleMode, false);
 
@@ -878,6 +879,8 @@ void runPlaybackStep() {
   AudioLan::UplinkMessage doneEv{};
   doneEv.kind = AudioLan::MicEventKind::PlaybackEnded;
   doneEv.turnId = turnId;
+  doneEv.playedSamples = inSamples;
+  doneEv.playbackCompleted = playbackCompleted;
   AudioLan::enqueueUplink(doneEv, 10);
 #endif
 }

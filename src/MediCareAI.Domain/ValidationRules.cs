@@ -18,6 +18,7 @@ public static class StationRule
     public const string AudioOwnerAuto = "auto";
     public const string AudioOwnerPhysical = "physical_device";
     public const string AudioOwnerWeb = "web_client";
+    public const string AudioOwnerHybrid = "hybrid"; // Browser microphone, robot speaker.
 
     public static bool IsValidStationId(string? id) => DeviceIdRule.IsValid(id);
 
@@ -32,6 +33,8 @@ public static class StationRule
             return AudioOwnerPhysical;
         if (string.Equals(pref?.Trim(), AudioOwnerWeb, StringComparison.OrdinalIgnoreCase))
             return AudioOwnerWeb;
+        if (string.Equals(pref?.Trim(), AudioOwnerHybrid, StringComparison.OrdinalIgnoreCase))
+            return AudioOwnerHybrid;
         return AudioOwnerAuto;
     }
 
@@ -47,9 +50,12 @@ public static class StationRule
     {
         if (!IsLeaseActive(binding, nowUtc) || !audioNodeSocketConnected)
             return AudioOwnerWeb;
-        return string.Equals(binding!.AudioOwnerPreference, AudioOwnerWeb, StringComparison.OrdinalIgnoreCase)
-            ? AudioOwnerWeb
-            : AudioOwnerPhysical;
+        return NormalizeAudioOwnerPreference(binding!.AudioOwnerPreference) switch
+        {
+            AudioOwnerWeb => AudioOwnerWeb,
+            AudioOwnerHybrid => AudioOwnerHybrid,
+            _ => AudioOwnerPhysical
+        };
     }
 }
 

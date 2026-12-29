@@ -656,11 +656,13 @@ export function renderStationControlSection({
   };
 
   const sensorOnline = s.sensorNode?.active && s.sensorNode?.connectionStatus === 'online';
-  const audioOnline = Boolean(s.audioNodeSocketConnected || (s.audioNode?.active && s.audioNode?.connectionStatus === 'online'));
+  const audioOnline = Boolean(s.audioNodeSocketConnected);
   const activeOwnerLabel =
     s.activeAudioOwner === 'physical_device'
       ? 'سماعة وميكروفون الروبوت (ESP32 #2)'
-      : 'سماعة وميكروفون المتصفح';
+      : s.activeAudioOwner === 'hybrid'
+        ? 'ميكروفون الهاتف / اللابتوب · سماعة الروبوت'
+        : 'سماعة وميكروفون المتصفح';
 
   const alerts = [];
   if (s.isBoundToCurrentUser && !sensorOnline) {
@@ -683,10 +685,11 @@ export function renderStationControlSection({
       ${
         s.isBoundToCurrentUser
           ? `<label class="field-group">
-              <span>اختيار مخرج الصوت (لمنع تكرار النطق بين الهاتف والروبوت)</span>
+              <span>طريقة المحادثة</span>
               <select id="station-audio-owner-select" data-action="set-station-audio-owner" data-station-id="${escapeHtml(s.stationId)}" ${busy ? 'disabled' : ''}>
+                <option value="hybrid" ${s.audioOwnerPreference === 'hybrid' ? 'selected' : ''}>ميكروفون الهاتف / اللابتوب + سماعة الروبوت (موصى به)</option>
                 <option value="auto" ${s.audioOwnerPreference === 'auto' ? 'selected' : ''}>تلقائي (الروبوت عند اتصاله ثم المتصفح)</option>
-                <option value="physical_device" ${s.audioOwnerPreference === 'physical_device' ? 'selected' : ''}>سماعة الروبوت (ESP32 #2)</option>
+                <option value="physical_device" ${s.audioOwnerPreference === 'physical_device' ? 'selected' : ''}>ميكروفون وسماعة الروبوت (ESP32 #2)</option>
                 <option value="web_client" ${s.audioOwnerPreference === 'web_client' ? 'selected' : ''}>المتصفح / الهاتف فقط</option>
               </select>
             </label>
@@ -765,7 +768,7 @@ export function renderDualEsp32DiagnosticsSection({
         WSS /ws/device-audio: <code>${station?.audioNodeSocketConnected ? 'connected' : 'disconnected'}</code>
         ${audioNode?.firmwareVersion ? ` • FW: <code>${escapeHtml(audioNode.firmwareVersion)}</code>` : ''}
       </div>
-      <div>MAX4466 (GPIO34): <code>${aDiag.micReady === true ? 'ready' : 'n/a'}</code> •
+      <div>MAX4466 (GPIO34): <code>${station?.activeAudioOwner === 'hybrid' ? 'disabled (browser mic)' : aDiag.micReady === true ? 'ready' : 'n/a'}</code> •
         LM386 (GPIO26): <code>${aDiag.speakerReady === true ? 'ready' : 'n/a'}</code> •
         Rate: <code>${aDiag.sampleRateHz ? `${aDiag.sampleRateHz} Hz` : 'n/a'}</code> •
         Heap: <code>${aDiag.freeHeapBytes != null ? `${aDiag.freeHeapBytes} B` : 'n/a'}</code>

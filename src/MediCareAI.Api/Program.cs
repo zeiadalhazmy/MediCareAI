@@ -479,7 +479,7 @@ operatorGroup.MapPost("/stations/{stationId}/speak", async (
 
     var connected = audioRegistry.IsDeviceConnected(binding.AudioDeviceId);
     var activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, connected, now);
-    if (!string.Equals(activeOwner, StationRule.AudioOwnerPhysical, StringComparison.OrdinalIgnoreCase))
+    if (activeOwner != StationRule.AudioOwnerPhysical && activeOwner != StationRule.AudioOwnerHybrid)
     {
         return Results.Ok(new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: connected ? "audio_owner_web_client" : "audio_node_disconnected"));
     }

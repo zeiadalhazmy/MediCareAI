@@ -10,6 +10,7 @@
 export const MIC_SUSPEND_REASONS = Object.freeze({
   EXAM_MEASUREMENT: 'exam_measurement',
   PHYSICAL_AUDIO_OWNER: 'physical_audio_owner',
+  HYBRID_TURN: 'hybrid_turn',
   USER_MUTE: 'user_mute',
   USER_STOP: 'user_stop',
   LOGOUT: 'logout',

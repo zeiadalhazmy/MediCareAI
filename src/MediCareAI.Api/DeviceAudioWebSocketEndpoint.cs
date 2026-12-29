@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Net.WebSockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -152,7 +153,7 @@ public sealed class DeviceAudioSocketRegistry
                 type = "ready",
                 bound,
                 activeAudioOwner,
-                micSuspended
+                micSuspended = micSuspended || activeAudioOwner == StationRule.AudioOwnerHybrid
             }, ct);
         }
         catch
@@ -285,7 +286,9 @@ public static class DeviceAudioWebSocketEndpoint
             registry.Unregister(deviceId!, socketCts);
             PublishOwnerStationStatus(stations, realtime, deviceId!, stationId, "disconnected", audioConnected: false);
             registry.ReleaseSlot();
-            sendLock.Dispose();
+            // Pending speak requests may still be unwinding; cancel their linked tokens.
+            socketCts.Cancel();
+            // The semaphore is reclaimed once all pending send closures are released.
         }
     }
 
@@ -343,6 +346,10 @@ public static class DeviceAudioWebSocketEndpoint
         string safetyMode = "bench_limited";
         long turnSeq = 0;
         var speakSerializeLock = new SemaphoreSlim(1, 1);
+        var playbackCompletions = new ConcurrentDictionary<long, (int ExpectedSamples, TaskCompletionSource<bool> Completion)>();
+
+        bool IsHybridOwner() => StationRule.ResolveEffectiveAudioOwner(
+            stations.FindStationForAudioDevice(deviceId, stationId), true, DateTimeOffset.UtcNow) == StationRule.AudioOwnerHybrid;
         var ephemeralHistory = new List<VoiceConversationTurn>();
         using var pcmBuffer = new MemoryStream(capacity: 32768);
         bool capturingUtterance = false;
@@ -363,7 +370,7 @@ public static class DeviceAudioWebSocketEndpoint
             var binding = stations.FindStationForAudioDevice(deviceId, stationId);
             var bound = StationRule.IsLeaseActive(binding, now);
             var activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, audioNodeSocketConnected: true, now);
-            var micSuspended = IsExamActiveForStation();
+            var micSuspended = IsExamActiveForStation() || activeOwner == StationRule.AudioOwnerHybrid;
             await sendJsonAsync(new
             {
                 type = "ready",
@@ -380,7 +387,7 @@ public static class DeviceAudioWebSocketEndpoint
 
         await SendReadyAsync();
 
-        async Task<StationSpeakResult> SpeakReplyAsync(string spokenText, string lang, string? boundUser, long turnId, string? transcriptForUi = null, string? startedScope = null, CancellationToken? overrideCt = null)
+        async Task<StationSpeakResult> SpeakReplyAsync(string spokenText, string lang, string? boundUser, long turnId, string? transcriptForUi = null, string? startedScope = null, CancellationToken? overrideCt = null, bool awaitPlayback = false)
         {
             var token = overrideCt ?? ct;
             var formatted = SpeechTextFormatter.FormatForSpeech(spokenText, lang);
@@ -388,6 +395,8 @@ public static class DeviceAudioWebSocketEndpoint
                 return new StationSpeakResult(false, StationRule.AudioOwnerPhysical, false, turnId, Reason: "empty_text");
 
             await speakSerializeLock.WaitAsync(token);
+            bool audioStarted = false;
+            string activeOwner = StationRule.AudioOwnerWeb;
             try
             {
                 PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "speaking", true, transcriptForUi, formatted, startedScope);
@@ -402,7 +411,7 @@ public static class DeviceAudioWebSocketEndpoint
                 // Check audioOwner: if user explicitly routed audio to web_client, do not play duplicate audio on ESP32 #2.
                 var now = DateTimeOffset.UtcNow;
                 var binding = stations.FindStationForAudioDevice(deviceId, stationId);
-                var activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, audioNodeSocketConnected: true, now);
+                activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, audioNodeSocketConnected: true, now);
                 var isEmergency = string.IsNullOrEmpty(boundUser) && formatted.Contains("الطوارئ", StringComparison.Ordinal);
                 if (!isEmergency && boundUser is not null && string.Equals(activeOwner, StationRule.AudioOwnerWeb, StringComparison.OrdinalIgnoreCase))
                 {
@@ -441,6 +450,17 @@ public static class DeviceAudioWebSocketEndpoint
                     "Device audio TTS streaming to {DeviceId}: turn={TurnId} wavRate={SrcRate}Hz -> pcmRate={DstRate}Hz pcmBytes={Bytes} durMs={DurMs:0} rms={PreRms:0}->{PostRms:0} peak={PrePeak}->{PostPeak} safety={Safety}",
                     deviceId, turnId, srcRate, playbackRateHz, pcmBytes.Length, postStats.DurationMs, preStats.Rms, postStats.Rms, preStats.PeakAbs, postStats.PeakAbs, safetyMode);
 
+                // In hybrid mode the HTTP caller must remain paused until the device actually plays the last sample.
+                // Register before sending audio_start so even a fast acknowledgement cannot be lost.
+                if (awaitPlayback)
+                {
+                    var latest = stations.FindStationForAudioDevice(deviceId, stationId);
+                    if (!StationRule.IsLeaseActive(latest, DateTimeOffset.UtcNow) || latest?.BoundUsername != boundUser || !IsHybridOwner())
+                        return new StationSpeakResult(false, activeOwner, false, turnId, Reason: "station_route_changed");
+                }
+                var completion = awaitPlayback ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+                if (completion is not null) playbackCompletions[turnId] = (pcmBytes.Length / 2, completion);
+                audioStarted = true;
                 await sendJsonAsync(new
                 {
                     type = "audio_start",
@@ -459,22 +479,37 @@ public static class DeviceAudioWebSocketEndpoint
                 }
 
                 await sendJsonAsync(new { type = "audio_end", turnId }, token);
-                return new StationSpeakResult(true, StationRule.AudioOwnerPhysical, false, turnId, tts.Provider ?? "local-worker");
+                if (completion is not null && !await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(Math.Clamp(postStats.DurationMs + 5000, 5000, 120000)), token))
+                    return new StationSpeakResult(false, activeOwner, false, turnId, Reason: "playback_incomplete");
+                return new StationSpeakResult(true, activeOwner, false, turnId, tts.Provider ?? "local-worker");
+            }
+            catch (Exception) when (audioStarted)
+            {
+                // Do not replay a possibly partially heard response on the browser.
+                try
+                {
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    stop.CancelAfter(TimeSpan.FromSeconds(2));
+                    await sendJsonAsync(new { type = "audio_stop", turnId }, stop.Token);
+                }
+                catch { /* Connection already closed or unavailable. */ }
+                return new StationSpeakResult(false, activeOwner, false, turnId, Reason: "playback_not_confirmed");
             }
             finally
             {
+                playbackCompletions.TryRemove(turnId, out _);
                 speakSerializeLock.Release();
             }
         }
 
-        registerSpeakHandler((text, lang, reqCt) =>
+        registerSpeakHandler(async (text, lang, reqCt) =>
         {
             var tid = Interlocked.Increment(ref turnSeq);
             var now = DateTimeOffset.UtcNow;
             var binding = stations.FindStationForAudioDevice(deviceId, stationId);
             var boundUser = StationRule.IsLeaseActive(binding, now) ? binding!.BoundUsername : null;
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, reqCt);
-            return SpeakReplyAsync(text, string.IsNullOrWhiteSpace(lang) ? "ar" : lang, boundUser, tid, null, null, linked.Token);
+            return await SpeakReplyAsync(text, string.IsNullOrWhiteSpace(lang) ? "ar" : lang, boundUser, tid, null, null, linked.Token, IsHybridOwner());
         });
 
         async Task HandleTranscriptAsync(string transcript)
@@ -598,7 +633,7 @@ public static class DeviceAudioWebSocketEndpoint
 
             if (result.MessageType == WebSocketMessageType.Binary)
             {
-                if (!capturingUtterance) continue;
+                if (!capturingUtterance || IsHybridOwner()) continue;
                 var bytes = msgBuffer.ToArray();
                 utteranceFrames++;
                 if (pcmBuffer.Length + bytes.Length <= MaxPcmUtteranceBytes)
@@ -631,9 +666,9 @@ public static class DeviceAudioWebSocketEndpoint
                     break;
 
                 case "speech_start":
-                    if (IsExamActiveForStation())
+                    if (IsHybridOwner() || IsExamActiveForStation())
                     {
-                        await sendJsonAsync(new { type = "suspend_mic", reason = "exam_measurement" }, ct);
+                        await sendJsonAsync(new { type = "suspend_mic", reason = IsHybridOwner() ? "hybrid_browser_mic" : "exam_measurement" }, ct);
                         capturingUtterance = false;
                         utteranceFrames = 0;
                         pcmBuffer.SetLength(0);
@@ -652,6 +687,7 @@ public static class DeviceAudioWebSocketEndpoint
                     capturingUtterance = false;
                     var capturedFrames = utteranceFrames;
                     utteranceFrames = 0;
+                    if (IsHybridOwner()) { pcmBuffer.SetLength(0); break; }
                     if (pcmBuffer.Length < 1600)
                     {
                         logger.LogInformation("Device audio speech_end ignored (too short: bytes={Bytes}, frames={Frames}) from {DeviceId}", pcmBuffer.Length, capturedFrames, deviceId);
@@ -694,7 +730,7 @@ public static class DeviceAudioWebSocketEndpoint
 
                 case "text_turn":
                     // Deterministic authenticated device turn hook (used for automated protocol verification).
-                    if (root.TryGetProperty("text", out var txtEl) && txtEl.GetString() is string textTurn && !string.IsNullOrWhiteSpace(textTurn))
+                    if (!IsHybridOwner() && root.TryGetProperty("text", out var txtEl) && txtEl.GetString() is string textTurn && !string.IsNullOrWhiteSpace(textTurn))
                     {
                         await HandleTranscriptAsync(textTurn);
                     }
@@ -705,6 +741,9 @@ public static class DeviceAudioWebSocketEndpoint
                     break;
 
                 case "playback_ended":
+                    if (root.TryGetProperty("turnId", out var playedTurn) && playedTurn.TryGetInt64(out var playedId) && playbackCompletions.TryGetValue(playedId, out var played))
+                        played.Completion.TrySetResult(root.TryGetProperty("completed", out var completedEl) && completedEl.ValueKind == JsonValueKind.True &&
+                            root.TryGetProperty("playedSamples", out var samplesEl) && samplesEl.TryGetInt32(out var samples) && samples == played.ExpectedSamples);
                     PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "idle", true);
                     break;
             }

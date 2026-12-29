@@ -357,6 +357,26 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
         evs_skip, skip_pcm = await recv_until(ws, {"audio_skipped"})
         assert skip_pcm == 0 and evs_skip[-1]["reason"] == "audio_owner_web_client"
 
+        # Hybrid: browser owns microphone, ESP32 owns speaker and must acknowledge playback.
+        st_h, hybrid_snap = alice.request("PATCH", "/api/v1/stations/station-01/audio-owner", {"audioOwnerPreference": "hybrid"})
+        assert st_h == 200 and hybrid_snap["activeAudioOwner"] == "hybrid"
+        ready_events, _ = await recv_until(ws, {"ready"})
+        assert ready_events[-1]["micSuspended"] is True
+        await ws.send(json.dumps({"type": "speech_start"}))
+        suspend_events, _ = await recv_until(ws, {"suspend_mic"})
+        assert suspend_events[-1]["reason"] == "hybrid_browser_mic"
+        await ws.send(json.dumps({"type": "speech_end"}))
+        hybrid_task = asyncio.create_task(asyncio.to_thread(
+            alice.request, "POST", "/api/v1/stations/station-01/speak", {"text": "اختبار الصوت الهجين", "language": "ar"}
+        ))
+        hybrid_events, hybrid_pcm = await recv_until(ws, {"audio_end"})
+        turn = next(e["turnId"] for e in hybrid_events if e.get("type") == "audio_start")
+        await asyncio.sleep(0.15)
+        assert not hybrid_task.done(), "Hybrid must wait for device playback completion"
+        await ws.send(json.dumps({"type": "playback_ended", "turnId": turn, "completed": True, "playedSamples": hybrid_pcm // 2}))
+        st_h, hybrid_result = await hybrid_task
+        assert st_h == 200 and hybrid_result["delivered"] is True and hybrid_result["activeAudioOwner"] == "hybrid"
+
         # Switch back to auto for disconnect fallback test
         st, _ = alice.request("PATCH", "/api/v1/stations/station-01/audio-owner", {"audioOwnerPreference": "auto"})
         assert st == 200
