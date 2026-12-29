@@ -699,4 +699,208 @@ inline ServerFrameHeader parseServerFrameHeader(const uint8_t* buf, size_t len, 
 }
 
 }  // namespace WsCodec
+
+// P27-B08: Real-time audio-reactive dual-LED (parallel on single GPIO18 PWM channel) envelope tracker.
+// Driven strictly by ACTUAL played PCM samples clocked out to DAC2 (never backend state alone,
+// never random blink). Pure C++11, zero heap allocation, host-CI testable and IRAM-safe.
+struct AudioEnvelopeSample {
+  float rmsNorm = 0.0f;      // DC-removed RMS normalized to [0.0 .. 1.0]
+  float peakNorm = 0.0f;     // DC-removed half peak-to-peak amplitude normalized to [0.0 .. 1.0]
+  float blendedNorm = 0.0f;  // 0.75 * rmsNorm + 0.25 * peakNorm
+};
+
+struct ReactiveLedOutput {
+  uint16_t pwmDuty = 0;      // Single LEDC PWM channel duty driving both parallel LEDs (0 .. pwmMaxDuty)
+  float envelope = 0.0f;     // Smoothed envelope [0.0 .. 1.0]
+  bool gateOpen = false;     // True while speech energy exceeds noise gate
+};
+
+class AudioReactiveLedController {
+ public:
+  struct Config {
+    uint16_t pwmMaxDuty = 1023;      // 10-bit LEDC @ 25 kHz (ultrasonic — zero audible LM386 whine)
+    uint16_t minActiveDuty = 55;     // ~5.4% gentle glow on quiet syllables (strictly 0 when gated OFF)
+    uint16_t maxActiveDuty = 920;    // ~90% bright vivid peak without glare or VDD rail droop
+    float noiseGateOpen = 0.032f;    // ~-30 dBFS blended energy to open gate
+    float noiseGateClose = 0.018f;   // ~-35 dBFS hysteresis close threshold
+    float referenceFullLevel = 0.38f;// Speech level mapped to maxActiveDuty
+    float attackTimeMs = 22.0f;      // Fast natural syllable attack
+    float releaseTimeMs = 125.0f;    // Smooth organic decay to OFF during pauses
+    float gamma = 1.65f;             // Perceptual LED gamma curve
+    uint16_t silenceHoldMs = 35;     // Brief hold across stop-consonant gaps (<35 ms)
+  };
+
+  AudioReactiveLedController() = default;
+  explicit AudioReactiveLedController(const Config& cfg) : cfg_(cfg) {
+    sanitizeConfig();
+  }
+
+  void setConfig(const Config& cfg) {
+    cfg_ = cfg;
+    sanitizeConfig();
+  }
+
+  const Config& config() const { return cfg_; }
+
+  void reset() {
+    envelope_ = 0.0f;
+    gateOpen_ = false;
+    silenceHoldAccumMs_ = 0.0f;
+    lastOutput_ = ReactiveLedOutput{};
+  }
+
+  // Immediate deterministic shutdown for playback end, abort, disconnect, browser fallback, or boot.
+  ReactiveLedOutput forceOff() {
+    reset();
+    return lastOutput_;
+  }
+
+  // Computes exact DC-removed RMS and DC-removed peak from integer ISR block accumulators
+  // (where each sample was scaled by `>> 6` into [-512..+511], fullScale = 512.0f).
+  static AudioEnvelopeSample computeEnvelopeFromAccumulators(int32_t sumScaled,
+                                                             uint32_t sumSqScaled,
+                                                             int32_t minScaled,
+                                                             int32_t maxScaled,
+                                                             uint16_t sampleCount,
+                                                             float fullScale = 512.0f) {
+    AudioEnvelopeSample out{};
+    if (sampleCount == 0 || fullScale <= 0.0f) return out;
+    const float invN = 1.0f / static_cast<float>(sampleCount);
+    const float mean = static_cast<float>(sumScaled) * invN;
+    const float meanSq = static_cast<float>(sumSqScaled) * invN;
+    float var = meanSq - (mean * mean);
+    if (var < 0.0f) var = 0.0f;
+    float rms = sqrtf(var) / fullScale;
+    if (rms > 1.0f) rms = 1.0f;
+
+    float halfP2p = 0.0f;
+    if (maxScaled > minScaled) {
+      halfP2p = 0.5f * static_cast<float>(maxScaled - minScaled) / fullScale;
+    }
+    if (halfP2p > 1.0f) halfP2p = 1.0f;
+
+    out.rmsNorm = rms;
+    out.peakNorm = halfP2p;
+    out.blendedNorm = 0.75f * rms + 0.25f * halfP2p;
+    if (out.blendedNorm > 1.0f) out.blendedNorm = 1.0f;
+    return out;
+  }
+
+  // Convenience helper for direct PCM16 buffers (exact mathematical match with ISR accumulators).
+  static AudioEnvelopeSample computeEnvelopeFromPcm16(const int16_t* samples, size_t count) {
+    if (!samples || count == 0) return AudioEnvelopeSample{};
+    int32_t sum = 0;
+    uint32_t sumSq = 0;
+    int32_t minS = 512;
+    int32_t maxS = -512;
+    for (size_t i = 0; i < count; ++i) {
+      const int32_t s = static_cast<int32_t>(samples[i]) >> 6;
+      sum += s;
+      sumSq += static_cast<uint32_t>(s * s);
+      if (s < minS) minS = s;
+      if (s > maxS) maxS = s;
+    }
+    return computeEnvelopeFromAccumulators(
+        sum, sumSq, minS, maxS, static_cast<uint16_t>(count), 512.0f);
+  }
+
+  // Advances envelope tracking by dtMs using the latest DC-removed envelope measurement.
+  ReactiveLedOutput update(const AudioEnvelopeSample& sample, bool playbackActive, float dtMs) {
+    if (dtMs < 1.0f) dtMs = 1.0f;
+    if (dtMs > 250.0f) dtMs = 250.0f;
+
+    float targetNorm = 0.0f;
+    if (!playbackActive) {
+      gateOpen_ = false;
+      silenceHoldAccumMs_ = 0.0f;
+      targetNorm = 0.0f;
+    } else {
+      const float level = sample.blendedNorm;
+      if (!gateOpen_) {
+        if (level >= cfg_.noiseGateOpen) {
+          gateOpen_ = true;
+          silenceHoldAccumMs_ = 0.0f;
+        }
+      } else {
+        if (level < cfg_.noiseGateClose) {
+          silenceHoldAccumMs_ += dtMs;
+          if (silenceHoldAccumMs_ >= static_cast<float>(cfg_.silenceHoldMs)) {
+            gateOpen_ = false;
+          }
+        } else {
+          silenceHoldAccumMs_ = 0.0f;
+        }
+      }
+
+      if (gateOpen_ && level > cfg_.noiseGateClose) {
+        const float span = cfg_.referenceFullLevel - cfg_.noiseGateClose;
+        if (span > 0.001f) {
+          targetNorm = (level - cfg_.noiseGateClose) / span;
+          if (targetNorm < 0.0f) targetNorm = 0.0f;
+          if (targetNorm > 1.0f) targetNorm = 1.0f;
+        }
+      }
+    }
+
+    // Asymmetric 1-pole exponential smoothing (fast attack, smooth release).
+    const float tau = (targetNorm > envelope_)
+                          ? cfg_.attackTimeMs
+                          : (playbackActive ? cfg_.releaseTimeMs : (cfg_.releaseTimeMs * 0.35f));
+    const float alpha = (tau > 0.5f) ? (1.0f - expf(-dtMs / tau)) : 1.0f;
+    envelope_ += alpha * (targetNorm - envelope_);
+
+    if (envelope_ < 0.005f && !gateOpen_) {
+      envelope_ = 0.0f;
+    } else if (envelope_ > 1.0f) {
+      envelope_ = 1.0f;
+    }
+
+    uint16_t duty = 0;
+    if (envelope_ > 0.0f) {
+      if (gateOpen_) {
+        const float perceptual = powf(envelope_, cfg_.gamma);
+        const float spanDuty = static_cast<float>(cfg_.maxActiveDuty - cfg_.minActiveDuty);
+        const float rawDuty = static_cast<float>(cfg_.minActiveDuty) + perceptual * spanDuty;
+        duty = static_cast<uint16_t>(rawDuty + 0.5f);
+      } else {
+        // Smooth tail fade strictly down to 0 after speech pauses or stop.
+        const float perceptual = powf(envelope_, cfg_.gamma);
+        const float rawDuty = perceptual * static_cast<float>(cfg_.maxActiveDuty);
+        duty = static_cast<uint16_t>(rawDuty + 0.5f);
+        if (duty < 4) {
+          duty = 0;
+          envelope_ = 0.0f;
+        }
+      }
+      if (duty > cfg_.maxActiveDuty) duty = cfg_.maxActiveDuty;
+      if (duty > cfg_.pwmMaxDuty) duty = cfg_.pwmMaxDuty;
+    }
+
+    lastOutput_.pwmDuty = duty;
+    lastOutput_.envelope = envelope_;
+    lastOutput_.gateOpen = gateOpen_;
+    return lastOutput_;
+  }
+
+  ReactiveLedOutput lastOutput() const { return lastOutput_; }
+
+ private:
+  void sanitizeConfig() {
+    if (cfg_.pwmMaxDuty == 0) cfg_.pwmMaxDuty = 1023;
+    if (cfg_.maxActiveDuty > cfg_.pwmMaxDuty) cfg_.maxActiveDuty = cfg_.pwmMaxDuty;
+    if (cfg_.minActiveDuty > cfg_.maxActiveDuty) cfg_.minActiveDuty = cfg_.maxActiveDuty;
+    if (cfg_.noiseGateClose > cfg_.noiseGateOpen) cfg_.noiseGateClose = cfg_.noiseGateOpen * 0.6f;
+    if (cfg_.referenceFullLevel <= cfg_.noiseGateOpen + 0.02f) {
+      cfg_.referenceFullLevel = cfg_.noiseGateOpen + 0.25f;
+    }
+    if (cfg_.gamma < 1.0f) cfg_.gamma = 1.0f;
+  }
+
+  Config cfg_{};
+  float envelope_ = 0.0f;
+  bool gateOpen_ = false;
+  float silenceHoldAccumMs_ = 0.0f;
+  ReactiveLedOutput lastOutput_{};
+};
+
 }  // namespace AudioDsp

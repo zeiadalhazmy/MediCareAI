@@ -203,7 +203,7 @@ inline bool sendHeartbeat() {
   JsonDocument body;
   body["nodeRole"] = "audio";
   body["stationId"] = STATION_ID;
-  body["firmwareVersion"] = "0.14.8-p27b03-hybrid-audio";
+  body["firmwareVersion"] = "0.16.1-p27b08-audio-led";
   body["micReady"] = serverDeviceMicAllowed.load(std::memory_order_relaxed);
   body["speakerReady"] = true;
   body["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
@@ -251,7 +251,7 @@ inline bool sendHelloFrame(WiFiClientSecure& wsClient) {
   hello["playbackSampleRateHz"] = configuredPlaybackRate.load(std::memory_order_acquire);
   hello["halfDuplex"] = true;
   hello["audioOutputSafetyMode"] = conditioningVerifiedFlag.load() ? "conditioned" : "bench_limited";
-  hello["firmwareVersion"] = "0.14.8-p27b03-hybrid-audio";
+  hello["firmwareVersion"] = "0.16.1-p27b08-audio-led";
   String helloJson;
   serializeJson(hello, helloJson);
   return wsSendText(wsClient, helloJson);
@@ -449,7 +449,8 @@ inline void worker(void*) {
     }
 
     if (!wsConnected.load() || !wsClient.connected()) {
-      if (wsConnected.exchange(false, std::memory_order_acq_rel)) {
+      const bool wasConnected = wsConnected.exchange(false, std::memory_order_acq_rel);
+      if (wasConnected || playbackActiveFlag.load(std::memory_order_acquire)) {
         clearPlaybackBuffer();
       }
       if (wsRetryAt == 0 || due(now, wsRetryAt, wsBackoffMs)) {

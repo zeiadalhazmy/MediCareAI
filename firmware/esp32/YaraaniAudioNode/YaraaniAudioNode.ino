@@ -7,9 +7,12 @@
 #include "LocalSpeechClip.h"
 
 // Yaraani ESP32 #2 — Audio Node Firmware (Device ID: yaraani-audio-01, Expected Port: COM13)
-// Hardware verified on AudioBench.ino:
+// Hardware verified on AudioBench.ino + P27-B08 Dual Parallel Reactive LEDs:
 //   - MAX4466 Microphone OUT -> GPIO 34 (ADC1_CH6, input-only, Wi-Fi safe, 3.3V VCC)
 //   - LM386 Amplifier Audio IN -> GPIO 26 (DAC2)
+//   - Dual Reactive LEDs (parallel, independent series resistor per LED, common GND)
+//       -> GPIO 18 (single LEDC ch0, 25 kHz 10-bit ultrasonic PWM); GPIO 19 left unused.
+//   NEVER connect LEDs directly to GPIO 26 or LM386 speaker output!
 //
 // CRITICAL ELECTRICAL SAFETY:
 //   Keep YARAANI_LM386_CONDITIONING_VERIFIED = 0 (bench_limited: MAX_DAC = 16) until physical
@@ -30,6 +33,10 @@
 #define YARAANI_PLAYBACK_SAMPLE_RATE 16000
 #endif
 
+#ifndef YARAANI_AUDIO_LED_PIN
+#define YARAANI_AUDIO_LED_PIN 18
+#endif
+
 #if __has_include("AudioSecrets.h")
 #include "AudioTransport.h"
 #define YARAANI_AUDIO_LAN_ENABLED 1
@@ -39,6 +46,14 @@ namespace AudioPins {
 constexpr uint8_t MicAdc = 34;     // MAX4466 OUT (ADC1_CH6, Wi-Fi safe)
 constexpr adc1_channel_t MicAdcChannel = ADC1_CHANNEL_6;
 constexpr uint8_t SpeakerDac = 26; // LM386 Audio IN (DAC2)
+constexpr uint8_t ReactiveLed = YARAANI_AUDIO_LED_PIN; // Single safe PWM GPIO driving both parallel LEDs (GPIO19 unused)
+}
+
+namespace AudioLedPwm {
+constexpr uint8_t Channel = 0;          // Single LEDC channel for dual parallel LEDs on GPIO18
+constexpr uint32_t FrequencyHz = 25000; // 25 kHz ultrasonic PWM: above human hearing, zero LM386 audible whine!
+constexpr uint8_t ResolutionBits = 10;  // 0..1023 smooth gamma-corrected fades
+constexpr uint16_t MaxDuty = (1u << ResolutionBits) - 1u;
 }
 
 constexpr uint32_t SampleRateHz = YARAANI_AUDIO_SAMPLE_RATE;
@@ -73,8 +88,37 @@ AudioDsp::MicSignalProcessor micProcessor;
 AudioDsp::AdaptiveVad vad;
 AudioDsp::HalfDuplexGate halfDuplex;
 AudioDsp::NoiseShapedDacMapper dacShaper(YARAANI_LM386_CONDITIONING_VERIFIED != 0);
+AudioDsp::AudioReactiveLedController reactiveLedController;
 // Dedicated wait-free RAM ring for local PROGMEM A/B clips so ISR stays 100% IRAM-only (zero flash reads).
 static AudioDsp::SpscInt8RingBuffer<4096> localBenchRing;
+
+enum class LedMode : uint8_t {
+  Auto = 0,
+  ManualOff = 1
+};
+static LedMode activeLedMode = LedMode::Auto;
+static uint16_t currentLedDuty = 0;
+static uint32_t lastLedServiceMs = 0;
+static uint32_t lastConsumedEnvSeq = 0;
+static float diagLastPlaybackPeakEnv = 0.0f;
+static uint16_t diagLastPlaybackMaxDuty = 0;
+static uint32_t diagLastPlaybackEnvBlocks = 0;
+static uint32_t diagLastPlaybackActiveBlocks = 0;
+
+// Wait-free ISR -> Core 1 envelope block accumulators (exact 16 ms blocks of played PCM samples).
+// Updated ONLY when isrSubStep == 0 (input sample rate) with pure integer ops (zero float/div/lock!).
+static volatile uint16_t isrEnvBlockTarget = 256; // 256 @ 16kHz, 192 @ 12kHz, 128 @ 8kHz (~16 ms)
+static volatile int32_t isrEnvSum = 0;
+static volatile uint32_t isrEnvSumSq = 0;
+static volatile int32_t isrEnvMin = 512;
+static volatile int32_t isrEnvMax = -512;
+static volatile uint16_t isrEnvCount = 0;
+static volatile int32_t isrPubSum = 0;
+static volatile uint32_t isrPubSumSq = 0;
+static volatile int32_t isrPubMin = 512;
+static volatile int32_t isrPubMax = -512;
+static volatile uint16_t isrPubCount = 0;
+static volatile uint32_t isrPubSeq = 0;
 
 static hw_timer_t* dacTimer = nullptr;
 static bool dacHardwareEnabled = false;
@@ -180,6 +224,27 @@ void IRAM_ATTR onDacTimerIsr() {
       isrPrevPcm = isrCurPcm;
       isrCurPcm = static_cast<int16_t>(isrCurPcm / 2);
       isrUnderruns++;
+    }
+
+    // Track exact played PCM sample (scaled >> 6 into [-512..+511]) for real-time audio-reactive LEDs.
+    const int32_t s10 = static_cast<int32_t>(isrCurPcm) >> 6;
+    isrEnvSum += s10;
+    isrEnvSumSq += static_cast<uint32_t>(s10 * s10);
+    if (s10 < isrEnvMin) isrEnvMin = s10;
+    if (s10 > isrEnvMax) isrEnvMax = s10;
+    isrEnvCount++;
+    if (isrEnvCount >= isrEnvBlockTarget) {
+      isrPubSum = isrEnvSum;
+      isrPubSumSq = isrEnvSumSq;
+      isrPubMin = isrEnvMin;
+      isrPubMax = isrEnvMax;
+      isrPubCount = isrEnvCount;
+      isrPubSeq = isrPubSeq + 1;
+      isrEnvSum = 0;
+      isrEnvSumSq = 0;
+      isrEnvMin = 512;
+      isrEnvMax = -512;
+      isrEnvCount = 0;
     }
   }
 
@@ -315,6 +380,192 @@ void runIdleNoiseAbTest() {
   halfDuplex.setPlaying(false, millis());
 }
 
+void writeReactiveLedDuty(uint16_t duty) {
+  if (duty > AudioLedPwm::MaxDuty) duty = AudioLedPwm::MaxDuty;
+  if (duty != currentLedDuty) {
+    ledcWrite(AudioLedPwm::Channel, duty);
+    currentLedDuty = duty;
+  }
+}
+
+void initReactiveLedsOff() {
+  // Clamp GPIO18 LOW before attaching LEDC so there is zero boot glitch or flash (GPIO19 untouched).
+  digitalWrite(AudioPins::ReactiveLed, LOW);
+  pinMode(AudioPins::ReactiveLed, OUTPUT);
+  ledcSetup(AudioLedPwm::Channel, AudioLedPwm::FrequencyHz, AudioLedPwm::ResolutionBits);
+  ledcAttachPin(AudioPins::ReactiveLed, AudioLedPwm::Channel);
+  ledcWrite(AudioLedPwm::Channel, 0);
+  currentLedDuty = 0;
+  reactiveLedController.forceOff();
+}
+
+void forceReactiveLedsOff() {
+  reactiveLedController.forceOff();
+  writeReactiveLedDuty(0);
+}
+
+void resetLedPlaybackTracking(uint32_t inputRateHz) {
+  // ~16 ms block size at all supported playback rates (256 @ 16kHz, 192 @ 12kHz, 128 @ 8kHz).
+  uint16_t target = static_cast<uint16_t>((inputRateHz * 16u) / 1000u);
+  if (target < 64) target = 64;
+  if (target > 256) target = 256;
+  isrEnvBlockTarget = target;
+  isrEnvSum = 0;
+  isrEnvSumSq = 0;
+  isrEnvMin = 512;
+  isrEnvMax = -512;
+  isrEnvCount = 0;
+  isrPubSum = 0;
+  isrPubSumSq = 0;
+  isrPubMin = 512;
+  isrPubMax = -512;
+  isrPubCount = 0;
+  lastConsumedEnvSeq = isrPubSeq;
+  lastLedServiceMs = millis();
+  diagLastPlaybackPeakEnv = 0.0f;
+  diagLastPlaybackMaxDuty = 0;
+  diagLastPlaybackEnvBlocks = 0;
+  diagLastPlaybackActiveBlocks = 0;
+  forceReactiveLedsOff();
+}
+
+// Called periodically (~4..16 ms) on Core 1 during active playback — NEVER inside ISR!
+void serviceAudioReactiveLeds(bool playbackActive) {
+  if (activeLedMode == LedMode::ManualOff || !playbackActive || !isrPlaybackRunning) {
+    forceReactiveLedsOff();
+    return;
+  }
+
+  // Wait-free seqlock snapshot of the latest completed 16 ms played-PCM block.
+  const uint32_t seq1 = isrPubSeq;
+  if (seq1 == lastConsumedEnvSeq) {
+    // No new block yet; if stalled > 40 ms without fresh audio samples, decay smoothly to OFF.
+    const uint32_t nowMs = millis();
+    const uint32_t dtMs = nowMs - lastLedServiceMs;
+    if (dtMs >= 40) {
+      lastLedServiceMs = nowMs;
+      const AudioDsp::AudioEnvelopeSample zeroSample{};
+      const auto out = reactiveLedController.update(zeroSample, false, static_cast<float>(dtMs));
+      writeReactiveLedDuty(out.pwmDuty);
+    }
+    return;
+  }
+
+  int32_t sum = isrPubSum;
+  uint32_t sumSq = isrPubSumSq;
+  int32_t minS = isrPubMin;
+  int32_t maxS = isrPubMax;
+  uint16_t cnt = isrPubCount;
+  const uint32_t seq2 = isrPubSeq;
+  if (seq1 != seq2) {
+    // ISR updated concurrently; next loop iteration (~2..4 ms) reads the clean snapshot.
+    return;
+  }
+  lastConsumedEnvSeq = seq2;
+
+  const uint32_t nowMs = millis();
+  uint32_t dtMs = nowMs - lastLedServiceMs;
+  if (dtMs == 0) dtMs = 16;
+  lastLedServiceMs = nowMs;
+
+  const auto envSample = AudioDsp::AudioReactiveLedController::computeEnvelopeFromAccumulators(
+      sum, sumSq, minS, maxS, cnt, 512.0f);
+  const auto out = reactiveLedController.update(envSample, true, static_cast<float>(dtMs));
+  writeReactiveLedDuty(out.pwmDuty);
+
+  diagLastPlaybackEnvBlocks++;
+  if (out.gateOpen) diagLastPlaybackActiveBlocks++;
+  if (out.envelope > diagLastPlaybackPeakEnv) diagLastPlaybackPeakEnv = out.envelope;
+  if (out.pwmDuty > diagLastPlaybackMaxDuty) diagLastPlaybackMaxDuty = out.pwmDuty;
+}
+
+void printLedDiagnostics() {
+  const auto lastOut = reactiveLedController.lastOutput();
+  const auto& cfg = reactiveLedController.config();
+  Serial.printf("[LED] mode=%s topology=dual_parallel gpio=%u(ch%u) pwmHz=%lu resBits=%u duty=%u/%u env=%.3f gate=%s lastPlayPeakEnv=%.3f lastPlayMaxDuty=%u blocks=%lu activeBlocks=%lu noiseGate=%.3f/%.3f\n",
+                activeLedMode == LedMode::Auto ? "auto_reactive" : "manual_off",
+                (unsigned)AudioPins::ReactiveLed,
+                (unsigned)AudioLedPwm::Channel,
+                (unsigned long)AudioLedPwm::FrequencyHz,
+                (unsigned)AudioLedPwm::ResolutionBits,
+                (unsigned)currentLedDuty,
+                (unsigned)AudioLedPwm::MaxDuty,
+                lastOut.envelope,
+                lastOut.gateOpen ? "open" : "closed",
+                diagLastPlaybackPeakEnv,
+                (unsigned)diagLastPlaybackMaxDuty,
+                (unsigned long)diagLastPlaybackEnvBlocks,
+                (unsigned long)diagLastPlaybackActiveBlocks,
+                cfg.noiseGateOpen,
+                cfg.noiseGateClose);
+}
+
+void runLedPulseTest() {
+  const uint16_t steps[4] = {256, 614, 1023, 0};
+  const char* labels[4] = {"25%", "60%", "100%", "OFF"};
+  Serial.printf("[LED-TEST] Dual parallel LEDs on GPIO%u (ch%u) pulse check (DAC2 disabled)...\n",
+                (unsigned)AudioPins::ReactiveLed,
+                (unsigned)AudioLedPwm::Channel);
+  applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, false);
+  forceReactiveLedsOff();
+  for (int i = 0; i < 4; ++i) {
+    writeReactiveLedDuty(steps[i]);
+    Serial.printf("[LED-TEST] GPIO%u level=%s duty=%u/%u\n",
+                  (unsigned)AudioPins::ReactiveLed,
+                  labels[i],
+                  (unsigned)steps[i],
+                  (unsigned)AudioLedPwm::MaxDuty);
+    if (i < 3) delay(550);
+  }
+  Serial.println("[LED-TEST] Pulse test DONE (LEDs OFF).");
+}
+
+void runLedPwmLevelsTest() {
+  const uint16_t steps[5] = {102, 358, 716, 1023, 0};
+  const char* labels[5] = {"10%", "35%", "70%", "100%", "OFF"};
+  Serial.printf("[LED-TEST] Dual parallel PWM levels on GPIO%u (DAC2 disabled — verify zero LM386 PWM noise)...\n",
+                (unsigned)AudioPins::ReactiveLed);
+  applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, false);
+  for (int i = 0; i < 5; ++i) {
+    writeReactiveLedDuty(steps[i]);
+    Serial.printf("[LED-TEST] GPIO%u level=%s duty=%u/%u\n",
+                  (unsigned)AudioPins::ReactiveLed,
+                  labels[i],
+                  (unsigned)steps[i],
+                  (unsigned)AudioLedPwm::MaxDuty);
+    if (i < 4) delay(650);
+  }
+  Serial.println("[LED-TEST] PWM levels test DONE (LEDs OFF).");
+}
+
+void runLedSmoothFadeTest() {
+  Serial.printf("[LED-TEST] Smooth 25 kHz PWM fade ramp on GPIO%u (2 cycles 0->100%%->0, DAC2 disabled for LM386 noise check)...\n",
+                (unsigned)AudioPins::ReactiveLed);
+  applyDacIdleMode(AudioDsp::DacIdleMode::DisabledLow, false);
+  forceReactiveLedsOff();
+
+  for (int cycle = 1; cycle <= 2; ++cycle) {
+    Serial.printf("[LED-TEST] Fade cycle %d/2 (0 -> 100%% -> 0)...\n", cycle);
+    for (int step = 0; step <= 64; ++step) {
+      const float x = static_cast<float>(step) / 64.0f;
+      const uint16_t d = static_cast<uint16_t>(powf(x, 1.8f) * AudioLedPwm::MaxDuty + 0.5f);
+      writeReactiveLedDuty(d);
+      delay(15);
+    }
+    for (int step = 64; step >= 0; --step) {
+      const float x = static_cast<float>(step) / 64.0f;
+      const uint16_t d = static_cast<uint16_t>(powf(x, 1.8f) * AudioLedPwm::MaxDuty + 0.5f);
+      writeReactiveLedDuty(d);
+      delay(15);
+    }
+    writeReactiveLedDuty(0);
+    delay(200);
+  }
+
+  forceReactiveLedsOff();
+  Serial.println("[LED-TEST] Smooth fade ramp DONE (LEDs OFF).");
+}
+
 void resetIsrTelemetry(bool useLocal, uint8_t osrShift, int32_t alphaNum, int16_t scaleNum) {
   dacShaper.setAlphaNum(alphaNum);
   dacShaper.reset();
@@ -358,6 +609,7 @@ void runLocalBenchClip(const char* modeName,
 
   localBenchRing.clear();
   resetIsrTelemetry(true, osrShift, alphaNum, scaleNum);
+  resetLedPlaybackTracking(clipRateHz);
 
   // Pre-fill 2048 samples from PROGMEM into RAM ring before starting hardware timer
   size_t fed = 0;
@@ -386,6 +638,7 @@ void runLocalBenchClip(const char* modeName,
   timerAlarmEnable(dacTimer);
 
   while (!isrPlaybackDone) {
+    serviceAudioReactiveLeds(true);
     if (fed < clipLen && localBenchRing.freeSpace() >= 128) {
       const size_t n = (clipLen - fed) < sizeof(stage) ? (clipLen - fed) : sizeof(stage);
       for (size_t i = 0; i < n; ++i) stage[i] = static_cast<int8_t>(pgm_read_byte(progmemClip + fed + i));
@@ -398,6 +651,7 @@ void runLocalBenchClip(const char* modeName,
 
   timerAlarmDisable(dacTimer);
   isrPlaybackRunning = false;
+  forceReactiveLedsOff();
   const uint32_t elapsedUs = micros() - playStartUs;
   // Pop-free ramp down + disable DAC2 + clamp GPIO26 OUTPUT LOW (or active diagnostic idle mode)
   applyDacIdleMode(activeIdleMode, false);
@@ -406,7 +660,7 @@ void runLocalBenchClip(const char* modeName,
 
   const uint32_t ticks = isrDacTicksPlayed;
   const uint32_t actualDacHz = elapsedUs > 1000 ? static_cast<uint32_t>((uint64_t)ticks * 1000000ULL / elapsedUs) : 0;
-  Serial.printf("[DAC] playback_end src=%s inRateHz=%lu targetDacHz=%lu actualDacHz=%lu maxTickGapUs=%lu inSamples=%lu dacTicks=%lu underruns=%lu minDac=%u maxDac=%u\n",
+  Serial.printf("[DAC] playback_end src=%s inRateHz=%lu targetDacHz=%lu actualDacHz=%lu maxTickGapUs=%lu inSamples=%lu dacTicks=%lu underruns=%lu minDac=%u maxDac=%u ledPeakEnv=%.3f ledMaxDuty=%u ledBlocks=%lu/%lu\n",
                 modeName,
                 (unsigned long)clipRateHz,
                 (unsigned long)targetDacHz,
@@ -416,7 +670,11 @@ void runLocalBenchClip(const char* modeName,
                 (unsigned long)ticks,
                 (unsigned long)isrUnderruns,
                 (unsigned)isrMinDacObserved,
-                (unsigned)isrMaxDacObserved);
+                (unsigned)isrMaxDacObserved,
+                diagLastPlaybackPeakEnv,
+                (unsigned)diagLastPlaybackMaxDuty,
+                (unsigned long)diagLastPlaybackActiveBlocks,
+                (unsigned long)diagLastPlaybackEnvBlocks);
 
   halfDuplex.setPlaying(false, millis());
 }
@@ -662,10 +920,10 @@ void runBleedFeasibilityTest() {
 }
 
 void printBenchMenu() {
-  Serial.println("=== Yaraani R06 Mic Recovery & LM386 Benchmark (16kHz->64kHz NS8, MAX_DAC=16) ===");
-  Serial.println("  'D': GPIO34 ADC Isolation Diag (WiFi ON/OFF + DAC + eFuse mV)");
-  Serial.println("  'R': Raw Unfiltered 3s Mic Capture (24000 u16le + CRC32)");
-  Serial.println("  'B': Speaker-to-Mic Acoustic Bleed & Barge-In Feasibility Test");
+  Serial.println("=== Yaraani P27-B08 Audio Node (16kHz->64kHz NS8, MAX_DAC=16, Dual Parallel LEDs GPIO18) ===");
+  Serial.println("  'L': LED status & envelope | 'X': Pulse Test GPIO18 | 'F': Smooth PWM Fade Ramp");
+  Serial.println("  'P': PWM Steps (10/35/70/100/OFF) | 'K': LEDs OFF | 'A': Auto Reactive");
+  Serial.println("  'D': GPIO34 ADC Isolation Diag | 'R': Raw 3s Mic Capture | 'B': Bleed Test");
   Serial.println("  '1'..'7': Local Speaker Benchmarks (5 = default 16kHz->64kHz NS=8/16)");
   Serial.println("  'e'/'t'/'s': WSS Rate 8k/12k/16k | 'n'/'m'/'o': NS 12/8/0 | 'I': Idle A/B/C | '?': Menu");
 }
@@ -728,12 +986,31 @@ void pollSerialBenchCommands() {
   } else if (ch == 'o' || ch == 'O') {
     wssPreferredAlphaNum = 0;
     Serial.println("[WSS-CFG] Noise shaping disabled (0/16)");
+  } else if (ch == 'L' || ch == 'l') {
+    printLedDiagnostics();
+  } else if (ch == 'X' || ch == 'x') {
+    runLedPulseTest();
+  } else if (ch == 'F' || ch == 'f') {
+    runLedSmoothFadeTest();
+  } else if (ch == 'P' || ch == 'p') {
+    runLedPwmLevelsTest();
+  } else if (ch == 'K' || ch == 'k') {
+    activeLedMode = LedMode::ManualOff;
+    forceReactiveLedsOff();
+    Serial.println("[LED] Forced OFF (manual_off). Send 'A' to re-enable auto audio-reactive mode.");
+  } else if (ch == 'A' || ch == 'a') {
+    activeLedMode = LedMode::Auto;
+    forceReactiveLedsOff();
+    Serial.println("[LED] Mode set to auto_reactive (LEDs remain OFF until playback starts).");
   } else if (ch == '?') {
     printBenchMenu();
   }
 }
 
 void setup() {
+  // Initialize dual reactive LEDs strictly OFF before anything else so boot has zero flash.
+  initReactiveLedsOff();
+
   // Start immediately in silent hardware ground-clamp idle (DAC2 OFF + GPIO26 OUTPUT LOW)
   // so LM386 sees zero RTC DAC rail hiss at boot and between utterances!
   dac_output_disable(DAC_CHANNEL_2);
@@ -754,7 +1031,7 @@ void setup() {
   timerAlarmWrite(dacTimer, resolveTimerTicks(DefaultPlaybackRateHz, initShift), true);
   timerAlarmDisable(dacTimer);
 
-  Serial.printf("Yaraani Audio Node (yaraani-audio-01) ver=0.14.7-r06 mic=%uHz play=%uHz dacRate=%uHz(%ux) nsAlpha=%d/16 idle=%s frame=%u gain=%.1f safety=%s maxDac=%u\n",
+  Serial.printf("Yaraani Audio Node (yaraani-audio-01) ver=0.16.1-p27b08-audio-led mic=%uHz play=%uHz dacRate=%uHz(%ux) nsAlpha=%d/16 idle=%s frame=%u gain=%.1f safety=%s maxDac=%u led=GPIO%u(dual_parallel,ch%u) ledPwm=%luHz\n",
                 (unsigned)SampleRateHz,
                 (unsigned)DefaultPlaybackRateHz,
                 (unsigned)(DefaultPlaybackRateHz * (1u << initShift)),
@@ -764,7 +1041,10 @@ void setup() {
                 (unsigned)FrameSamples,
                 micProcessor.gain(),
                 dacShaper.safetyModeName(),
-                (unsigned)dacShaper.maxLevel());
+                (unsigned)dacShaper.maxLevel(),
+                (unsigned)AudioPins::ReactiveLed,
+                (unsigned)AudioLedPwm::Channel,
+                (unsigned long)AudioLedPwm::FrequencyHz);
   printBenchMenu();
 
 #ifdef YARAANI_AUDIO_LAN_ENABLED
@@ -804,6 +1084,7 @@ void runPlaybackStep() {
 
   if (!AudioLan::isPlaybackActive() || AudioLan::isPlaybackAbortRequested()) {
     const uint32_t abortedTurn = AudioLan::currentTurnId();
+    forceReactiveLedsOff();
     AudioLan::finishPlaybackTurn(abortedTurn);
     return;
   }
@@ -818,6 +1099,7 @@ void runPlaybackStep() {
   clearPreRoll();
 
   resetIsrTelemetry(false, osrShift, wssPreferredAlphaNum, wssPreferredScaleNum);
+  resetLedPlaybackTracking(streamRateHz);
   timerAlarmWrite(dacTimer, ticksPerSample, true);
 
   beginDacOutputForPlayback();
@@ -844,11 +1126,13 @@ void runPlaybackStep() {
   timerAlarmEnable(dacTimer);
 
   while (!isrPlaybackDone && AudioLan::isPlaybackActive() && !AudioLan::isPlaybackAbortRequested()) {
-    delay(5);
+    serviceAudioReactiveLeds(true);
+    delay(4);
   }
 
   timerAlarmDisable(dacTimer);
   isrPlaybackRunning = false;
+  forceReactiveLedsOff();
   const uint32_t elapsedUs = micros() - playStartUs;
 
   const bool playbackCompleted = isrPlaybackDone && !AudioLan::isPlaybackAbortRequested() && AudioLan::isPlaybackStreamEnded();
@@ -861,7 +1145,7 @@ void runPlaybackStep() {
   diagTotalUnderruns += underruns;
   const uint32_t actualDacHz = elapsedUs > 1000 ? static_cast<uint32_t>((uint64_t)ticks * 1000000ULL / elapsedUs) : 0;
 
-  Serial.printf("[DAC] playback_end src=wss turn=%lu inRateHz=%lu targetDacHz=%lu actualDacHz=%lu maxTickGapUs=%lu inSamples=%lu dacTicks=%lu underruns=%lu minDac=%u maxDac=%u\n",
+  Serial.printf("[DAC] playback_end src=wss turn=%lu inRateHz=%lu targetDacHz=%lu actualDacHz=%lu maxTickGapUs=%lu inSamples=%lu dacTicks=%lu underruns=%lu minDac=%u maxDac=%u ledPeakEnv=%.3f ledMaxDuty=%u ledBlocks=%lu/%lu\n",
                 (unsigned long)turnId,
                 (unsigned long)streamRateHz,
                 (unsigned long)targetDacHz,
@@ -871,7 +1155,11 @@ void runPlaybackStep() {
                 (unsigned long)ticks,
                 (unsigned long)underruns,
                 (unsigned)isrMinDacObserved,
-                (unsigned)isrMaxDacObserved);
+                (unsigned)isrMaxDacObserved,
+                diagLastPlaybackPeakEnv,
+                (unsigned)diagLastPlaybackMaxDuty,
+                (unsigned long)diagLastPlaybackActiveBlocks,
+                (unsigned long)diagLastPlaybackEnvBlocks);
 
   AudioLan::finishPlaybackTurn(turnId);
   halfDuplex.setPlaying(false, millis());
@@ -1049,6 +1337,11 @@ void loop() {
     return;
   }
 #endif
+  // Guarantee LEDs stay strictly OFF whenever no audio playback is active on COM13
+  // (covers standby, browser fallback audio, disconnect recovery, and mic listening).
+  if (currentLedDuty != 0) {
+    forceReactiveLedsOff();
+  }
   pollSerialBenchCommands();
   runMicCaptureFrame();
 }

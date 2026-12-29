@@ -242,6 +242,92 @@ void testWsFrameCodecRoundTrip() {
   }
 }
 
+void testAudioReactiveDualLedController() {
+  AudioDsp::AudioReactiveLedController ctrl;
+  const auto& cfg = ctrl.config();
+
+  // 1. Boot / initial state must be strictly OFF (duty = 0).
+  assert(ctrl.lastOutput().pwmDuty == 0);
+  assert(!ctrl.lastOutput().gateOpen);
+
+  // 2. Pure constant non-zero DC offset PCM (+12000) must produce 0 envelope and 0 duty.
+  int16_t dcBlock[256];
+  for (size_t i = 0; i < 256; ++i) dcBlock[i] = 12000;
+  const auto dcEnv = AudioDsp::AudioReactiveLedController::computeEnvelopeFromPcm16(dcBlock, 256);
+  assert(dcEnv.rmsNorm < 0.001f);
+  assert(dcEnv.peakNorm < 0.001f);
+  const auto dcOut = ctrl.update(dcEnv, true, 16.0f);
+  assert(dcOut.pwmDuty == 0 && !dcOut.gateOpen);
+
+  // 3. Low-level silence / quantization noise below noise gate stays strictly OFF.
+  int16_t quietNoise[256];
+  for (size_t i = 0; i < 256; ++i) {
+    quietNoise[i] = static_cast<int16_t>((i & 1u) ? 256 : -256);
+  }
+  const auto noiseEnv = AudioDsp::AudioReactiveLedController::computeEnvelopeFromPcm16(quietNoise, 256);
+  assert(noiseEnv.blendedNorm < cfg.noiseGateOpen);
+  for (int f = 0; f < 10; ++f) {
+    const auto out = ctrl.update(noiseEnv, true, 16.0f);
+    assert(out.pwmDuty == 0 && !out.gateOpen);
+  }
+
+  // 4. Quiet speech (amplitude 4500 PCM16 + DC offset +3000) must open gate, rise smoothly
+  //    (monotonic attack), and stay within [min..max] on the single GPIO18 PWM channel.
+  int16_t quietSpeech[256];
+  for (size_t i = 0; i < 256; ++i) {
+    quietSpeech[i] = static_cast<int16_t>(3000.0f + 4500.0f * sinf(2.0f * 3.1415926f * 350.0f * static_cast<float>(i) / 16000.0f));
+  }
+  const auto quietEnv = AudioDsp::AudioReactiveLedController::computeEnvelopeFromPcm16(quietSpeech, 256);
+  assert(quietEnv.blendedNorm > cfg.noiseGateOpen);
+  uint16_t prevDuty = 0;
+  AudioDsp::ReactiveLedOutput quietSettled{};
+  for (int f = 0; f < 10; ++f) {
+    quietSettled = ctrl.update(quietEnv, true, 16.0f);
+    assert(quietSettled.gateOpen);
+    assert(quietSettled.pwmDuty >= cfg.minActiveDuty);
+    assert(quietSettled.pwmDuty <= cfg.maxActiveDuty);
+    assert(quietSettled.pwmDuty >= prevDuty);
+    prevDuty = quietSettled.pwmDuty;
+  }
+
+  // 5. Loud speech (amplitude 18000 PCM16) must drive strictly higher duty than quiet speech,
+  //    still capped at maxActiveDuty.
+  int16_t loudSpeech[256];
+  for (size_t i = 0; i < 256; ++i) {
+    loudSpeech[i] = static_cast<int16_t>(18000.0f * sinf(2.0f * 3.1415926f * 500.0f * static_cast<float>(i) / 16000.0f));
+  }
+  const auto loudEnv = AudioDsp::AudioReactiveLedController::computeEnvelopeFromPcm16(loudSpeech, 256);
+  AudioDsp::ReactiveLedOutput loudSettled{};
+  for (int f = 0; f < 12; ++f) {
+    loudSettled = ctrl.update(loudEnv, true, 16.0f);
+    assert(loudSettled.pwmDuty <= cfg.maxActiveDuty);
+  }
+  assert(loudSettled.pwmDuty > quietSettled.pwmDuty + 150);
+
+  // 6. Speech pause / buffer underrun silence must release smoothly and turn completely OFF.
+  const AudioDsp::AudioEnvelopeSample silenceSample{};
+  uint16_t decayPrev = loudSettled.pwmDuty;
+  AudioDsp::ReactiveLedOutput afterPause{};
+  for (int f = 0; f < 40; ++f) { // 640 ms pause
+    afterPause = ctrl.update(silenceSample, true, 16.0f);
+    assert(afterPause.pwmDuty <= decayPrev);
+    decayPrev = afterPause.pwmDuty;
+  }
+  assert(afterPause.pwmDuty == 0 && !afterPause.gateOpen);
+
+  // 7. Immediate shutdown on playback end / cancel / WSS disconnect / browser fallback.
+  for (int f = 0; f < 6; ++f) {
+    ctrl.update(loudEnv, true, 16.0f);
+  }
+  assert(ctrl.lastOutput().pwmDuty > 200);
+  const auto stopped = ctrl.forceOff();
+  assert(stopped.pwmDuty == 0 && !stopped.gateOpen);
+
+  // 8. Browser fallback / idle (playbackActive = false) keeps LEDs strictly OFF even if non-zero sample passed.
+  const auto fallbackOut = ctrl.update(loudEnv, false, 16.0f);
+  assert(fallbackOut.pwmDuty == 0 && !fallbackOut.gateOpen);
+}
+
 }  // namespace
 
 int main() {
@@ -250,6 +336,7 @@ int main() {
   testHalfDuplexGateAndExamSuspension();
   testSafeDacMapperElectricalSafetyAndRingBuffer();
   testWsFrameCodecRoundTrip();
-  printf("audio_dsp_test: ALL PASS (P27-B02 ESP32 #2 Audio Node)\n");
+  testAudioReactiveDualLedController();
+  printf("audio_dsp_test: ALL PASS (P27-B08 ESP32 #2 Audio Node + Dual Reactive LEDs)\n");
   return 0;
 }
