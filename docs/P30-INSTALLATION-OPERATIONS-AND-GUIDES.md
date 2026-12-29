@@ -29,11 +29,17 @@ cd "D:\IoT Project\MediCareAI"
 dotnet build MediCareAI.slnx -c Release
 ```
 
-### 2. تجهيز بيئة محرك الصوت المحلي ونماذج الذكاء الاصطناعي (مرة واحدة)
+### 2. تجهيز بيئة محرك الصوت المحلي ونماذج الذكاء الاصطناعي والمرجع الصوتي لـ SILMA (مرة واحدة)
 ```powershell
-.\scripts\speech\install_speech_env.ps1 -BaseDir "D:\IoT Project\MediCareAI-Speech"
+# يلزم توفير ≥ 10 GB مساحة فارغة على القرص المستهدف وتمرير العلم -WithSilmaTts إلزاميًا لتثبيت PyTorch وSILMA TTS:
+.\scripts\speech\install_speech_env.ps1 -BaseDir "D:\IoT Project\MediCareAI-Speech" -WithSilmaTts
 ```
-يقوم السكربت بإنشاء بيئة Python المعزولة وتحميل نماذج `Silero VAD v6 ONNX` و`Faster-Whisper large-v3-turbo-ct2` و`SILMA TTS v1` محليًا في `hf-cache` دون خلطها بملفات المستودع.
+- **استعادة اعتماديات Python المثبّتة:** ينشئ السكربت بيئة `.venv` معزولة ويثبّت الحزم المقيّدة بالإصدار (`faster-whisper==1.2.1`، `onnxruntime==1.21.1`، `fastapi==0.115.12`، `uvicorn==0.34.0`، ومع `-WithSilmaTts`: `torch==2.6.0` و`torchaudio==2.6.0` لـ CUDA 12.4، و`silma-tts==1.0.5`، `catt-tashkeel==1.0.2`، `vocos==0.1.0`، `transformers==4.49.0`). *(بدون العلم `-WithSilmaTts` لن يُثبّت PyTorch ولا SILMA TTS.)*
+- **استعادة نماذج الذكاء الاصطناعي (أول تشغيل بالإنترنت مرة واحدة فقط، ثم تعمل محليًا بالكامل):** عند تشغيل `.\scripts\speech\start_speech_worker.ps1` أو `Launch-Yaraani.bat --skip-flash` لأول مرة، يقوم `speech_worker/worker.py` تلقائيًا بتحميل وتخزين الأوزان داخل `D:\IoT Project\MediCareAI-Speech\hf-cache`:
+  - **STT:** `deepdml/faster-whisper-large-v3-turbo-ct2` على GPU (أو `Systran/faster-whisper-small` تلقائيًا على CPU).
+  - **VAD:** `Silero VAD v6 ONNX` (مدمج داخل حزمة `faster-whisper` دون تحميل يدوي منفصل).
+  - **TTS:** `silma-ai/silma-tts` مع مُرمّز الصوت `charactr/vocos-mel-24khz`.
+- **المرجع الصوتي المطلوب لتشغيل SILMA (`ar.ref.24k.wav`):** لا يحتاج إلى نسخ ملف صوتي خارجي من حزمة التسليم؛ فالعينة المرجعية العربية الأنثوية **مدمجة تلقائيًا داخل حزمة `silma-tts==1.0.5`** على المسار `silma_tts/infer/ref_audio_samples/ar.ref.24k.wav`، ويقصّها `worker.py` تلقائيًا إلى `3.64` ثانية ويثبّت طيفها في VRAM (`fp16-vram-ref`). كما يمكن اختياريًا تخصيصها عبر متغيري البيئة `MEDICARE_SILMA_REF_AUDIO` و`MEDICARE_SILMA_REF_TEXT`.
 
 ### 3. إعداد الشبكة والشهادات ومتغيرات البيئة وحساب المسؤول
 - تُحفظ الشهادات المحلية (`ca.pem`, `server.pem`, `server.key`) وقاعدة البيانات (`demo.db`) خارج Git في:

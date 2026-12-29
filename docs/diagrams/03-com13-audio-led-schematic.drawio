@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net" modified="2026-12-29T21:00:00.000Z" agent="MediCareAI-P30-D01" version="24.7.17">
+  <diagram id="p30-d01-03" name="03 - COM13 Audio &amp; Quad-LED Schematic">
+    <mxGraphModel dx="1422" dy="794" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1680" pageHeight="1188" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="n2" value="&lt;b&gt;03 — المخطط الكهربائي للوحة الصوت والليدات COM13 (ESP32 #2 — yaraani-audio-01)&lt;/b&gt;&lt;br/&gt;GPIO26 → 2× LM386 + 2× Speakers (MAX_DAC=16) | GPIO18 → 4× LEDs (25 kHz PWM) | MAX4466 مستثنى" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#B45309;strokeColor=#78350F;strokeWidth=2;fontColor=#FFFFFF;fontSize=13;fontFamily=Segoe UI;fontStyle=1;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="65" as="geometry"/>
+        </mxCell>
+        <mxCell id="n3" value="&lt;b&gt;تغذية 5V منفصلة للمضخمين&lt;/b&gt;&lt;br/&gt;موثّقة في R05 (Arduino Due 5V)&lt;br/&gt;تغذي VCC لمضخمي LM386 فقط&lt;br/&gt;(أرضي مشترك GND فقط مع COM13)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FEF2F2;strokeColor=#D92D20;strokeWidth=2;fontColor=#7F1D1D;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="60" y="130" width="300" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="n4" value="&lt;b&gt;✕ MAX4466 (GPIO 34) — مستثنى&lt;/b&gt;&lt;br/&gt;مفصول ومعطّل في Hybrid Audio&lt;br/&gt;(عطل كهربائي داخلي في الوحدة الحالية)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FEF2F2;strokeColor=#EF4444;strokeWidth=2;fontColor=#991B1B;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="60" y="300" width="300" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n5" value="&lt;b&gt;ESP32 #2 Classic (COM13)&lt;/b&gt;&lt;br/&gt;yaraani-audio-01 | 0c:dc:7e:63:04:d0&lt;br/&gt;---&lt;br/&gt;USB 5V Power&lt;br/&gt;GPIO26 (DAC2, 64kHz, MAX_DAC=16)&lt;br/&gt;GPIO18 (LEDC PWM 25 kHz ch0)&lt;br/&gt;GPIO19 (غير مستخدم NC)&lt;br/&gt;GPIO34 (MAX4466 مستثنى)&lt;br/&gt;Common GND" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0F172A;strokeColor=#334155;strokeWidth=2;fontColor=#FFFFFF;fontSize=11;fontFamily=Segoe UI;fontStyle=1;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="440" y="150" width="290" height="440" as="geometry"/>
+        </mxCell>
+        <mxCell id="n6" value="&lt;b&gt;LM386 Amplifier #1&lt;/b&gt;&lt;br/&gt;مضخم مستقل (VCC / IN / GND / OUT)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#1E3A8A;strokeColor=#1D4ED8;strokeWidth=2;fontColor=#FFFFFF;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="870" y="140" width="230" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="n7" value="&lt;b&gt;سماعة #1 (مستقلة)&lt;/b&gt;&lt;br/&gt;الأوم / الواط: غير مؤكدة" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#334155;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="1220" y="140" width="240" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="n8" value="&lt;b&gt;LM386 Amplifier #2&lt;/b&gt;&lt;br/&gt;مضخم مستقل (VCC / IN / GND / OUT)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#1E3A8A;strokeColor=#1D4ED8;strokeWidth=2;fontColor=#FFFFFF;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="870" y="290" width="230" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="n9" value="&lt;b&gt;سماعة #2 (مستقلة)&lt;/b&gt;&lt;br/&gt;الأوم / الواط: غير مؤكدة" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#334155;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="1220" y="290" width="240" height="110" as="geometry"/>
+        </mxCell>
+        <mxCell id="n10" value="&lt;b&gt;4× ليدات متفاعلة مع الصوت بالتوازي على GPIO 18 (25 kHz PWM)&lt;/b&gt;&lt;br/&gt;• R1 (غير مؤكدة) → LED #1 → GND&lt;br/&gt;• R2 (غير مؤكدة) → LED #2 → GND&lt;br/&gt;• R3 (غير مؤكدة) → LED #3 → GND&lt;br/&gt;• R4 (غير مؤكدة) → LED #4 → GND&lt;br/&gt;(توصية هندسية منفصلة: ≥ 220–330 Ω لكل ليد، مجموع التيار ≤ 24 mA)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FDF2F8;strokeColor=#DB2777;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="870" y="450" width="590" height="210" as="geometry"/>
+        </mxCell>
+        <mxCell id="e11" value="5V منفصل" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#D92D20;strokeWidth=2;fontColor=#D92D20;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n3" target="n6">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e12" value="5V منفصل" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#D92D20;strokeWidth=2;fontColor=#D92D20;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n3" target="n8">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e13" value="Common GND فقط" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#1E293B;strokeWidth=2;fontColor=#1E293B;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=classic;dashed=0;" edge="1" parent="1" source="n3" target="n5">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e14" value="مفصول (GPIO34)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#94A3B8;strokeWidth=2;fontColor=#94A3B8;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=1;" edge="1" parent="1" source="n4" target="n5">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e15" value="GPIO26 (DAC2 مشترك)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#B45309;strokeWidth=2;fontColor=#B45309;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n5" target="n6">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e16" value="GPIO26 (DAC2 مشترك)" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#B45309;strokeWidth=2;fontColor=#B45309;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n5" target="n8">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e17" value="OUT+ / OUT-" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#B45309;strokeWidth=2;fontColor=#B45309;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n6" target="n7">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e18" value="OUT+ / OUT-" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#B45309;strokeWidth=2;fontColor=#B45309;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n8" target="n9">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e19" value="GPIO18 (25 kHz PWM) + GND" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#DB2777;strokeWidth=2;fontColor=#DB2777;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n5" target="n10">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

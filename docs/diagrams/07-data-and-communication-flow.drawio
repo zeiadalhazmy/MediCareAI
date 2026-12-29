@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net" modified="2026-12-29T21:00:00.000Z" agent="MediCareAI-P30-D01" version="24.7.17">
+  <diagram id="p30-d01-07" name="07 - Data &amp; Communication Flow">
+    <mxGraphModel dx="1422" dy="794" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1680" pageHeight="1188" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="n2" value="&lt;b&gt;07 — مخطط تدفق البيانات والاتصالات (Hybrid Voice Turn &amp;amp; 4/4 Exam Flow)&lt;/b&gt;" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#08767B;strokeColor=#054D52;strokeWidth=2;fontColor=#FFFFFF;fontSize=14;fontFamily=Segoe UI;fontStyle=1;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="65" as="geometry"/>
+        </mxCell>
+        <mxCell id="n3" value="&lt;b&gt;1) Browser Mic&lt;/b&gt;&lt;br/&gt;WSS /ws/voice&lt;br/&gt;Pre-roll 700ms" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F0FDFA;strokeColor=#08767B;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="1300" y="130" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n4" value="&lt;b&gt;2) Local STT&lt;/b&gt;&lt;br/&gt;Silero VAD + Whisper&lt;br/&gt;127.0.0.1:5109 (~1.38s)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F0F9FF;strokeColor=#0284C7;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="990" y="130" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n5" value="&lt;b&gt;3) Policy + Groq&lt;/b&gt;&lt;br/&gt;طوارئ 25ms | ذاكرة&lt;br/&gt;Groq SSE (~0.63s)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFBEB;strokeColor=#D97706;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="680" y="130" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n6" value="&lt;b&gt;4) SILMA TTS&lt;/b&gt;&lt;br/&gt;Pipelined NFE=12&lt;br/&gt;TTFA ~2.56s" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FAF5FF;strokeColor=#7C3AED;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="370" y="130" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n7" value="&lt;b&gt;5) COM13 Playback&lt;/b&gt;&lt;br/&gt;WSS ≤2048B | 64kHz&lt;br/&gt;2× LM386 + 4× LEDs" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="60" y="130" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="e8" value="PCM16" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#0284C7;strokeWidth=2;fontColor=#0284C7;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n3" target="n4">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e9" value="Arabic Text" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#0D9488;strokeWidth=2;fontColor=#0D9488;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n4" target="n5">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e10" value="Reply Segments" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#B45309;strokeWidth=2;fontColor=#B45309;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n5" target="n6">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e11" value="WSS /ws/device-audio" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#DB2777;strokeWidth=2;fontColor=#DB2777;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n6" target="n7">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="n12" value="&lt;b&gt;1) Start Exam&lt;/b&gt;&lt;br/&gt;POST /sessions (full)&lt;br/&gt;تعليق الميكروفون" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F0FDFA;strokeColor=#0D9488;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="1300" y="380" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n13" value="&lt;b&gt;2) COM5 Acquisition&lt;/b&gt;&lt;br/&gt;MLX + MAX + HC-SR04&lt;br/&gt;+ BLE IF_B2A Scale" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#EFF6FF;strokeColor=#2563EB;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="990" y="380" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n14" value="&lt;b&gt;3) MQTT TLS 8883&lt;/b&gt;&lt;br/&gt;X-Device-Key&lt;br/&gt;measurementId فريد" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#059669;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="680" y="380" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n15" value="&lt;b&gt;4) SQLite WAL&lt;/b&gt;&lt;br/&gt;measurement_dedup&lt;br/&gt;BMI + Owner Isolation" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFBEB;strokeColor=#D97706;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="370" y="380" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n16" value="&lt;b&gt;5) SignalR + Speech&lt;/b&gt;&lt;br/&gt;عرض التقرير + نطق النتائج&lt;br/&gt;استئناف الميكروفون" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FDF2F8;strokeColor=#DB2777;strokeWidth=2;fontColor=#0F172A;fontSize=11;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="60" y="380" width="260" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="e17" value="Session Active" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#0D9488;strokeWidth=2;fontColor=#0D9488;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n12" target="n13">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e18" value="Validated Telemetry" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#16A34A;strokeWidth=2;fontColor=#16A34A;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n13" target="n14">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e19" value="Persist &amp; Dedup" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#B45309;strokeWidth=2;fontColor=#B45309;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n14" target="n15">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e20" value="SignalR + TTS" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#DB2777;strokeWidth=2;fontColor=#DB2777;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n15" target="n16">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

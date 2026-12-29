@@ -1,0 +1,173 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1680 1188" width="1680" height="1188" role="img" aria-label="04 — مخطط توزيع الطاقة والأرضي (Power &amp; Ground Distribution Diagram)">
+  <defs>
+    <style>
+      text { font-family: "Segoe UI", "Tahoma", "Arial", sans-serif; }
+      .mono { font-family: "Consolas", "Courier New", monospace; }
+      .ar { direction: rtl; unicode-bidi: embed; }
+    </style>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E2E8F0" stroke-width="0.7"/>
+    </pattern>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D92D20"/>
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#EA580C"/>
+    </marker>
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1E293B"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#B45309"/>
+    </marker>
+    <marker id="arrow-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#DB2777"/>
+    </marker>
+    <linearGradient id="pcb-dark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/><stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="metal-can" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E2E8F0"/><stop offset="50%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="hdr-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#054D52"/><stop offset="100%" stop-color="#08767B"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1680" height="1188" fill="#F8FAFC"/>
+  <rect x="16" y="16" width="1648" height="1156" rx="12" fill="url(#grid)" stroke="#94A3B8" stroke-width="2"/>
+  <rect x="24" y="24" width="1632" height="84" rx="10" fill="url(#hdr-grad)"/>
+  <text x="1632" y="58" text-anchor="start" fill="#FFFFFF" font-size="24" font-weight="800" class="ar">04 — مخطط توزيع الطاقة والأرضي (Power &amp; Ground Distribution Diagram)</text>
+  <text x="1632" y="86" text-anchor="start" fill="#CCFBF1" font-size="13.5" font-weight="600" class="ar">توزيع التغذية الموثّق فعليًا بين منافذ USB والمنظمات الداخلية والتغذية المنفصلة 5V للمضخمين وبطاريات الميزان وعزل الضوضاء الأرضية</text>
+  <rect x="42" y="37" width="320" height="58" rx="8" fill="#043A3E" stroke="#14B8A6" stroke-width="1.2"/>
+  <text x="56" y="57" fill="#5EEAD4" font-size="12" font-weight="700" class="mono">P30-D01-04  |  A3 LANDSCAPE  |  REV P30-D01</text>
+  <text x="56" y="75" fill="#FFFFFF" font-size="12.5" font-weight="700">04 — Power &amp; Ground Distribution</text>
+  <text x="56" y="90" fill="#99F6E4" font-size="10.5" class="mono">MediCareAI / Yaraani  |  Base: f04a6aa7</text>
+  <g filter="url(#shadow)">
+    <rect x="70" y="145" width="500" height="130" rx="12" fill="#FFFFFF" stroke="#08767B" stroke-width="2.4"/>
+    <rect x="70" y="145" width="500" height="38" rx="12" fill="#0F172A"/>
+    <text x="320" y="170" text-anchor="middle" fill="#FFFFFF" font-size="13.5" font-weight="800" class="ar">مصدر 1: منافذ USB في الحاسوب / اللابتوب</text>
+    <text x="320" y="215" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="700" class="ar">منفذ USB #1 (COM5) — 5V  |  منفذ USB #2 (COM13) — 5V</text>
+    <text x="320" y="245" text-anchor="middle" fill="#475569" font-size="11" class="ar">يغذّي لوحتي ESP32 والبيانات التسلسلية فقط (لا يغذّي مضخمي LM386)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="615" y="145" width="500" height="130" rx="12" fill="#FFFFFF" stroke="#D92D20" stroke-width="2.4"/>
+    <rect x="615" y="145" width="500" height="38" rx="12" fill="#7F1D1D"/>
+    <text x="865" y="170" text-anchor="middle" fill="#FFFFFF" font-size="13.5" font-weight="800" class="ar">مصدر 2: تغذية 5V منفصلة ونظيفة (موثّقة في R05)</text>
+    <text x="865" y="215" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="700" class="ar">مخرج 5V مستقل (Arduino Due 5V rail)</text>
+    <text x="865" y="245" text-anchor="middle" fill="#475569" font-size="11" class="ar">مخصص لـ VCC مضخّمي LM386 فقط — يعزل وشوشة Wi-Fi وUSB عن الصوت</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1160" y="145" width="450" height="130" rx="12" fill="#FFFFFF" stroke="#0284C7" stroke-width="2.4"/>
+    <rect x="1160" y="145" width="450" height="38" rx="12" fill="#0369A1"/>
+    <text x="1385" y="170" text-anchor="middle" fill="#FFFFFF" font-size="13.5" font-weight="800" class="ar">مصدر 3: بطاريات الميزان الداخلية (مستقل تمامًا)</text>
+    <text x="1385" y="215" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="700" class="ar">الميزان الذكي IF_B2A (بطاريات ذاتية)</text>
+    <text x="1385" y="245" text-anchor="middle" fill="#475569" font-size="11" class="ar">لا يوجد أي توصيل كهربائي أو أرضي مع لوحتي ESP32 — اتصال BLE لاسلكي فقط</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="70" y="345" width="500" height="390" rx="14" fill="#FFFFFF" stroke="#0D9488" stroke-width="2.2"/>
+    <rect x="70" y="345" width="500" height="38" rx="14" fill="#0D9488"/>
+    <text x="320" y="370" text-anchor="middle" fill="#FFFFFF" font-size="14" font-weight="800" class="ar">نطاق طاقة COM5 — ESP32 #1 (منظم داخلي 5V → 3.3V LDO)</text>
+    <rect x="92" y="402" width="225" height="170" rx="10" fill="#FFF7ED" stroke="#EA580C" stroke-width="1.8"/>
+    <text x="204" y="426" text-anchor="middle" fill="#C2410C" font-size="13" font-weight="800" class="mono">3.3V Rail (Onboard LDO)</text>
+    <text x="204" y="454" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700">• MLX90614 VCC</text>
+    <text x="204" y="478" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700">• MAX30100 VCC (IR=14.2mA)</text>
+    <text x="204" y="502" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700">• HW-511 IR VCC</text>
+    <text x="204" y="528" text-anchor="middle" fill="#475569" font-size="10.8" class="ar">• 3× LEDs (GPIO18/19/23)</text>
+    <text x="204" y="550" text-anchor="middle" fill="#475569" font-size="10.8" class="ar">• Active Buzzer (GPIO25)</text>
+    <rect x="334" y="402" width="214" height="170" rx="10" fill="#FEF2F2" stroke="#D92D20" stroke-width="1.8"/>
+    <text x="441" y="426" text-anchor="middle" fill="#B91C1C" font-size="13" font-weight="800" class="mono">5V VIN Rail</text>
+    <text x="441" y="460" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="700">• HC-SR04 VCC (5V)</text>
+    <text x="441" y="492" text-anchor="middle" fill="#B91C1C" font-size="11" font-weight="700" class="ar">حماية إلزامية على ECHO:</text>
+    <text x="441" y="516" text-anchor="middle" fill="#7F1D1D" font-size="10.8" class="ar">مقسّم جهد 5V → ≤3.3V</text>
+    <text x="441" y="538" text-anchor="middle" fill="#7F1D1D" font-size="10.5" class="ar">(القيمة الفعلية غير مؤكدة)</text>
+    <rect x="92" y="596" width="456" height="118" rx="10" fill="#F1F5F9" stroke="#1E293B" stroke-width="2"/>
+    <text x="320" y="622" text-anchor="middle" fill="#0F172A" font-size="13" font-weight="800" class="mono">COM5 Ground Bus (GND)</text>
+    <text x="320" y="648" text-anchor="middle" fill="#334155" font-size="11.5" class="ar">يربط GND لكل من: ESP32 #1 + MLX90614 + MAX30100 + HW-511 + HC-SR04</text>
+    <text x="320" y="672" text-anchor="middle" fill="#334155" font-size="11.5" class="ar">+ الطرف الأرضي لمقسّم الجهد R_div2 + الليدات الثلاثة + الجرس النشط</text>
+    <text x="320" y="698" text-anchor="middle" fill="#047857" font-size="11" font-weight="700" class="ar">مؤكَّد بالاستقرار الميداني: 31.07 دقيقة دون Brownout أو إعادة تشغيل</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="615" y="345" width="995" height="390" rx="14" fill="#FFFFFF" stroke="#B45309" stroke-width="2.2"/>
+    <rect x="615" y="345" width="995" height="38" rx="14" fill="#B45309"/>
+    <text x="1112" y="370" text-anchor="middle" fill="#FFFFFF" font-size="14" font-weight="800" class="ar">نطاق طاقة COM13 (ESP32 #2) + دائرة الصوت المعزولة التغذية (LM386 × 2) + الأرضي المشترك</text>
+    <rect x="640" y="402" width="320" height="170" rx="10" fill="#FDF2F8" stroke="#DB2777" stroke-width="1.8"/>
+    <text x="800" y="426" text-anchor="middle" fill="#9D174D" font-size="13" font-weight="800" class="ar">ESP32 #2 (تغذية USB 5V → 3.3V)</text>
+    <text x="800" y="454" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">• GPIO18 (PWM 25 kHz) → 4× ليدات بالتوازي</text>
+    <text x="800" y="478" text-anchor="middle" fill="#475569" font-size="11" class="ar">عبر 4 مقاومات مستقلة (القيمة غير مؤكدة)</text>
+    <text x="800" y="502" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">• GPIO26 (DAC2) → إشارة فقط (تيار مهمل)</text>
+    <text x="800" y="528" text-anchor="middle" fill="#B91C1C" font-size="11" font-weight="700" class="ar">✕ MAX4466 (GPIO34) مستثنى ومفصول</text>
+    <text x="800" y="550" text-anchor="middle" fill="#475569" font-size="10.5" class="ar">لا يُحمَّل منظم 3.3V بأي تيار سماعات</text>
+    <rect x="990" y="402" width="320" height="170" rx="10" fill="#FEF2F2" stroke="#D92D20" stroke-width="1.8"/>
+    <text x="1150" y="426" text-anchor="middle" fill="#B91C1C" font-size="13" font-weight="800" class="ar">مضخّما الصوت LM386 (تغذية 5V منفصلة)</text>
+    <text x="1150" y="456" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="700">• LM386 #1 VCC ← 5V منفصل → سماعة #1</text>
+    <text x="1150" y="482" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="700">• LM386 #2 VCC ← 5V منفصل → سماعة #2</text>
+    <text x="1150" y="510" text-anchor="middle" fill="#B45309" font-size="11" font-weight="700" class="ar">مواصفات السماعتين (Ω / W): غير مؤكدة</text>
+    <text x="1150" y="536" text-anchor="middle" fill="#047857" font-size="11" font-weight="700" class="ar">اختبار P29-HW-01: 45.91s بدون هبوط جهد</text>
+    <rect x="1340" y="402" width="245" height="170" rx="10" fill="#F0F9FF" stroke="#0284C7" stroke-width="1.8" stroke-dasharray="8 5"/>
+    <text x="1462" y="428" text-anchor="middle" fill="#0369A1" font-size="13" font-weight="800" class="ar">الميزان الذكي IF_B2A</text>
+    <text x="1462" y="460" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">تغذية ذاتية بالبطاريات</text>
+    <text x="1462" y="488" text-anchor="middle" fill="#0369A1" font-size="11" class="ar">معزول كلفانيًا 100%</text>
+    <text x="1462" y="514" text-anchor="middle" fill="#475569" font-size="10.8" class="ar">لا يرتبط بـ 5V ولا بـ GND</text>
+    <text x="1462" y="540" text-anchor="middle" fill="#0284C7" font-size="11" class="mono">Wireless BLE Only</text>
+    <rect x="640" y="596" width="945" height="118" rx="10" fill="#0F172A" stroke="#334155" stroke-width="2.2"/>
+    <text x="1112" y="624" text-anchor="middle" fill="#F8FAFC" font-size="14" font-weight="800" class="ar">خط الأرضي المرجعي المشترك — Common GND Bus (ESP32 #2 + LM386 #1 + LM386 #2 + 4× LEDs)</text>
+    <text x="1112" y="652" text-anchor="middle" fill="#94A3B8" font-size="12" class="ar">ربط الأرضي المشترك بين مصدر 5V المنفصل وESP32 #2 ضروري ليكون لإشارة GPIO26 مرجع جهد موحد، مع فصل خط VCC+ لمنع طنين USB/Wi-Fi.</text>
+    <text x="1112" y="680" text-anchor="middle" fill="#5EEAD4" font-size="11.5" font-weight="700" class="ar">ملاحظة الصدق: التيار اللحظي (mA) لكل فرع لم يُقَس مخبريًا بملتيميتر؛ الاستقرار مثبت عمليًا بالاختبار المستمر 31.07 دقيقة و45.91 ثانية صوت.</text>
+  </g>
+  <path d="M 240 275 L 240 345" fill="none" stroke="#FFFFFF" stroke-width="7.2" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 240 275 L 240 345" fill="none" stroke="#D92D20" stroke-width="4.0" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-red)"/>
+  <rect x="112" y="299" width="107" height="20" rx="5" fill="#FFFFFF" stroke="#D92D20" stroke-width="1.2"/>
+  <text x="165" y="313" text-anchor="middle" fill="#D92D20" font-size="11" font-weight="700" class="mono">USB COM5 (5V)</text>
+  <path d="M 460 275 L 460 310 L 760 310 L 760 345" fill="none" stroke="#FFFFFF" stroke-width="7.2" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 460 275 L 460 310 L 760 310 L 760 345" fill="none" stroke="#D92D20" stroke-width="4.0" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-red)"/>
+  <rect x="548" y="297" width="114" height="20" rx="5" fill="#FFFFFF" stroke="#D92D20" stroke-width="1.2"/>
+  <text x="605" y="311" text-anchor="middle" fill="#D92D20" font-size="11" font-weight="700" class="mono">USB COM13 (5V)</text>
+  <path d="M 865 275 L 865 310 L 1150 310 L 1150 345" fill="none" stroke="#FFFFFF" stroke-width="7.4" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 865 275 L 865 310 L 1150 310 L 1150 345" fill="none" stroke="#D92D20" stroke-width="4.2" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-red)"/>
+  <rect x="942" y="297" width="156" height="20" rx="5" fill="#FFFFFF" stroke="#D92D20" stroke-width="1.2"/>
+  <text x="1020" y="311" text-anchor="middle" fill="#D92D20" font-size="11" font-weight="700" class="mono">5V منفصل → LM386 VCC</text>
+  <path d="M 1385 275 L 1385 310 L 1462 310 L 1462 345" fill="none" stroke="#FFFFFF" stroke-width="6.6" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 1385 275 L 1385 310 L 1462 310 L 1462 345" fill="none" stroke="#0284C7" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="9 6" marker-end="url(#arrow-cyan)"/>
+  <rect x="1463" y="297" width="114" height="20" rx="5" fill="#FFFFFF" stroke="#0284C7" stroke-width="1.2"/>
+  <text x="1520" y="311" text-anchor="middle" fill="#0284C7" font-size="11" font-weight="700" class="mono">بطاريات مستقلة</text>
+  <g filter="url(#shadow)">
+    <rect x="70" y="778" width="740" height="345" rx="10" fill="#FFFFFF" stroke="#94A3B8" stroke-width="1.6"/>
+    <rect x="70" y="778" width="740" height="32" rx="10" fill="#0F172A"/>
+    <rect x="70" y="796" width="740" height="14" fill="#0F172A"/>
+    <text x="794" y="799" text-anchor="start" fill="#FFFFFF" font-size="12.5" font-weight="700" class="ar">مفتاح ألوان الأسلاك والإشارات (Unified Wire Color Legend)</text>
+    <line x1="758" y1="832" x2="792" y2="832" stroke="#D92D20" stroke-width="4.5" stroke-linecap="round"/>
+    <text x="748" y="836" text-anchor="start" fill="#1E293B" font-size="11.5" font-weight="700" class="ar">مسار تغذية 5V (USB / 5V منفصل)</text>
+    <line x1="404" y1="832" x2="438" y2="832" stroke="#EA580C" stroke-width="4.5" stroke-linecap="round"/>
+    <text x="394" y="836" text-anchor="start" fill="#1E293B" font-size="11.5" font-weight="700" class="ar">مسار تغذية 3.3V (منظم LDO الداخلي)</text>
+    <line x1="758" y1="868" x2="792" y2="868" stroke="#1E293B" stroke-width="4.5" stroke-linecap="round"/>
+    <text x="748" y="872" text-anchor="start" fill="#1E293B" font-size="11.5" font-weight="700" class="ar">الأرضي المشترك المرجعي (Common GND)</text>
+    <line x1="404" y1="868" x2="438" y2="868" stroke="#DB2777" stroke-width="4.5" stroke-linecap="round"/>
+    <text x="394" y="872" text-anchor="start" fill="#1E293B" font-size="11.5" font-weight="700" class="ar">تغذية 4 ليدات عبر GPIO18 + 4 مقاومات</text>
+    <line x1="758" y1="904" x2="792" y2="904" stroke="#0284C7" stroke-width="4.5" stroke-linecap="round" stroke-dasharray="6 4"/>
+    <text x="748" y="908" text-anchor="start" fill="#1E293B" font-size="11.5" font-weight="700" class="ar">عزل تام ببطاريات الميزان (BLE فقط)</text>
+    <line x1="404" y1="904" x2="438" y2="904" stroke="#94A3B8" stroke-width="4.5" stroke-linecap="round" stroke-dasharray="6 4"/>
+    <text x="394" y="908" text-anchor="start" fill="#1E293B" font-size="11.5" font-weight="700" class="ar">مكونات مستثناة (MAX4466 / جهاز الضغط)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="840" y="778" width="770" height="345" rx="10" fill="#FFFBEB" stroke="#F59E0B" stroke-width="1.8"/>
+    <rect x="840" y="778" width="770" height="32" rx="10" fill="#B45309"/>
+    <rect x="840" y="796" width="770" height="14" fill="#B45309"/>
+    <text x="1594" y="799" text-anchor="start" fill="#FFFFFF" font-size="12.5" font-weight="700" class="ar">ملاحظات هندسية منفصلة حول الطاقة والأرضي (دون افتراض عناصر غير مثبتة)</text>
+    <text x="1594" y="832" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• لم تُضَف في المخطط أي مكثفات تنعيم خارجية أو مصادر طاقة إضافية غير الموثقة في التجربة الفعلية.</text>
+    <text x="1594" y="859" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• التغذية المنفصلة 5V لمضخّمي LM386 موثّقة فعليًا في R05 (عبر مخرج 5V من Arduino Due) وأزالت ضوضاء الصمت.</text>
+    <text x="1594" y="886" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• مجموع تيار الليدات الأربعة على GPIO18: يُوصى هندسيًا بمقاومة ≥ 220–330 Ω لكل ليد للبقاء تحت 24 mA.</text>
+    <text x="1594" y="913" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• ممنوع سحب تيار مضخّمي LM386 من مخرج 3.3V في ESP32 لتجنب هبوط الجهد (Brownout Reset).</text>
+    <text x="1594" y="940" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• تم التحقق ميدانيًا من صفر Brownout خلال 31.07 دقيقة متواصلة مع عمل Wi-Fi + BLE + I2C + WSS.</text>
+    <text x="1594" y="967" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• جهاز الضغط USB-C وميكروفون MAX4466 خارج دائرة التغذية والتشغيل الحالية.</text>
+  </g>
+</svg>

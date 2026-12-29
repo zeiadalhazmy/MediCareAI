@@ -614,6 +614,32 @@
           <strong>لماذا اخترنا هذه المنافذ تحديدًا؟</strong>
           تم تجنّب منافذ الذاكرة Flash (<code>GPIO 6–11</code>) ومنافذ الإقلاع الحساسة (Boot Strapping: <code>GPIO 0, 2, 12, 15</code>). استُخدم <code>GPIO 35</code> (إدخال فقط) لاستقبال ECHO بعد مقسّم الجهد، و<code>GPIO 26</code> لأنه أحد منفذي DAC الحقيقيين في ESP32، و<code>GPIO 18</code> لإخراج PWM فوق صوتي (25 kHz) دون أي تداخل مسموع مع المضخم.
         </div>
+
+        <h3>المخططات الهندسية والكهربائية التفصيلية بأسلوب Fritzing (<code>P30-D01</code>)</h3>
+        <p>
+          أُدرجت <strong>7 مخططات هندسية نهائية</strong> داخل مجلد <code>docs/diagrams/</code> بأربع صيغ (<code>Draw.io</code> قابل للتعديل · <code>SVG</code> · <code>PNG 3360×2376</code> · <code>A3 PDF</code>) مع عارض مستقل يعمل بدون إنترنت:
+          <a href="Yaraani-Engineering-Diagrams.html" style="font-weight:700;color:#054d52;">فتح عارض المخططات الهندسية الكامل (Yaraani-Engineering-Diagrams.html)</a> ·
+          <a href="docs/diagrams/Yaraani-All-Engineering-Diagrams-A3.pdf" target="_blank" style="font-weight:700;color:#054d52;">تحميل كتيّب الطباعة A3 PDF (7 صفحات)</a>.
+          *(القيم الفعلية لمقاومات الليدات ومقسّم الجهد ومواصفات السماعتين موثّقة صراحةً كـ «غير مؤكدة»، وتُعرض القيم الموصى بها هندسيًا في ملاحظة منفصلة داخل كل مخطط.)*
+        </p>
+        <div class="gallery">
+          <figure class="shot">
+            <a href="Yaraani-Engineering-Diagrams.html#d02"><img src="docs/diagrams/02-com5-sensor-node-schematic.svg" alt="المخطط الكهربائي للوحة COM5" /></a>
+            <figcaption>02 — المخطط الكهربائي للوحة COM5 (الحساسات + مقسّم الجهد + الليدات + البازر + ميزان BLE)</figcaption>
+          </figure>
+          <figure class="shot">
+            <a href="Yaraani-Engineering-Diagrams.html#d03"><img src="docs/diagrams/03-com13-audio-led-schematic.svg" alt="المخطط الكهربائي للوحة COM13" /></a>
+            <figcaption>03 — المخطط الكهربائي للوحة COM13 (مضخّما LM386 + سماعتان + 4 ليدات GPIO18 + استثناء MAX4466)</figcaption>
+          </figure>
+          <figure class="shot">
+            <a href="Yaraani-Engineering-Diagrams.html#d05"><img src="docs/diagrams/05-complete-wiring-diagram.svg" alt="مخطط التوصيلات الكامل Wiring Diagram" /></a>
+            <figcaption>05 — مخطط التوصيلات الكامل Wiring Diagram للوحتين معًا بألوان أسلاك موحدة</figcaption>
+          </figure>
+          <figure class="shot">
+            <a href="Yaraani-Engineering-Diagrams.html#d04"><img src="docs/diagrams/04-power-and-ground-distribution.svg" alt="مخطط توزيع الطاقة والأرضي" /></a>
+            <figcaption>04 — مخطط توزيع الطاقة والأرضي (USB + 5V منفصل للمضخمين + Common GND + بطاريات الميزان)</figcaption>
+          </figure>
+        </div>
       </section>
 
       <!-- SECTION 4 -->
@@ -945,13 +971,16 @@
           </figure>
         </div>
 
-        <h3>طريقة التشغيل الموحّدة بنقرة مزدوجة (دون إعادة تفليش)</h3>
-        <pre><code>:: 1) فحص الجاهزية المسبق (لا يشغّل الخدمات ولا يفلش اللوحتين):
+        <h3>استعادة بيئة الصوت والتشغيل الموحّد بنقرة مزدوجة (دون إعادة تفليش)</h3>
+        <pre><code>:: 0) استعادة اعتماديات Python وPyTorch وSILMA TTS (مرة واحدة على جهاز جديد — يتطلب -WithSilmaTts و≥ 10 GB مساحة):
+powershell -ExecutionPolicy Bypass -File .\scripts\speech\install_speech_env.ps1 -BaseDir "D:\IoT Project\MediCareAI-Speech" -WithSilmaTts
+
+:: 1) فحص الجاهزية المسبق (لا يشغّل الخدمات ولا يفلش اللوحتين):
 Launch-Yaraani.bat --check-only
 
-:: 2) تشغيل النظام الكامل (Faster-Whisper + SILMA + Backend + MQTT TLS + الواجهة) دون تفليش:
+:: 2) تشغيل النظام الكامل (يحمّل نماذج Faster-Whisper وSILMA وVocos تلقائيًا عند أول تشغيل بالإنترنت، والمرجع الصوتي ar.ref.24k.wav مدمج داخل silma-tts==1.0.5):
 Launch-Yaraani.bat --skip-flash</code></pre>
-        <p>للتفاصيل الكاملة حول التثبيت والإعدادات واستكشاف الأعطال، راجع <code>docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md</code>.</p>
+        <p>للتفاصيل الكاملة حول التثبيت والإعدادات واستكشاف الأعطال، راجع <code>docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md</code>، ولمراجعة وطباعة المخططات الهندسية السبعة افتح <a href="Yaraani-Engineering-Diagrams.html" style="font-weight:700;color:#054d52;">Yaraani-Engineering-Diagrams.html</a>.</p>
       </section>
 
       <!-- SECTION 14 -->

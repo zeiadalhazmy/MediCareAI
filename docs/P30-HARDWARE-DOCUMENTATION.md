@@ -53,9 +53,21 @@
 
 ---
 
-## 3. مخططات التوصيل وتوزيع القدرة (Wiring & Power Distribution Diagrams)
+## 3. المخططات الهندسية والكهربائية النهائية (`P30-D01`) وتوزيع القدرة
 
-### أ) مخطط التوصيلات الكهربائية للوحتين
+> **عارض المخططات الهندسية التفاعلي (يعمل بدون إنترنت وبأسلوب Fritzing):** [`Yaraani-Engineering-Diagrams.html`](../Yaraani-Engineering-Diagrams.html)
+> تتوفر جميع المخططات السبعة داخل [`docs/diagrams/`](diagrams/) بأربع صيغ كاملة (`Draw.io` قابل للتعديل · `SVG` · `PNG 3360×2376` · `A3 PDF`) بالإضافة إلى كتيّب الطباعة الموحّد [`Yaraani-All-Engineering-Diagrams-A3.pdf`](diagrams/Yaraani-All-Engineering-Diagrams-A3.pdf):
+> - `01-full-system-overview` — مخطط النظام الكامل
+> - `02-com5-sensor-node-schematic` — المخطط الكهربائي للوحة `COM5` وجميع ملحقاتها
+> - `03-com13-audio-led-schematic` — المخطط الكهربائي للوحة `COM13` وجميع ملحقاتها
+> - `04-power-and-ground-distribution` — مخطط توزيع الطاقة والأرضي
+> - `05-complete-wiring-diagram` — مخطط التوصيلات الكامل (`Wiring Diagram`)
+> - `06-software-architecture` — مخطط معمارية النظام البرمجي
+> - `07-data-and-communication-flow` — مخطط تدفق البيانات والاتصالات
+>
+> **تأكيد القيم غير المؤكدة (P30-D01):** قيم مقاومات الليدات على `COM5` و`COM13` ومقاومتَي مقسّم الجهد على `HC-SR04 ECHO` ومواصفات السماعتين (الأوم/الواط) موثّقة صراحةً كـ **«غير مؤكدة فعليًا»**، وتُعرض التوصيات الهندسية (`1kΩ+2kΩ`، `≥220–330Ω`) في ملاحظات منفصلة تمامًا دون افتراض أي عنصر غير مثبت وجوده.
+
+### أ) ملخص التوصيلات الكهربائية للوحتين (نص مرجعي سريع)
 ```text
 ==================== ESP32 #1 (COM5 — Sensor Node) ====================
   3.3V ──┬──► MLX90614 VCC

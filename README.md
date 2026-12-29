@@ -62,10 +62,11 @@
 - **OpenSSL** (لتشغيل وضع LAN المشفر `lan-demo`؛ متوفر عادة ضمن Git for Windows)
 - **متغير البيئة `GROQ_API_KEY`** (للمحادثة الحية مع Groq؛ اختياري عند التشغيل بـ `Fake`)
 
-### 1) إعداد محرك الصوت المحلي (مرة واحدة)
+### 1) إعداد محرك الصوت المحلي (مرة واحدة — يتطلب `-WithSilmaTts` و≥ 10 GB مساحة)
 ```powershell
-.\scripts\speech\install_speech_env.ps1 -BaseDir "D:\IoT Project\MediCareAI-Speech"
+.\scripts\speech\install_speech_env.ps1 -BaseDir "D:\IoT Project\MediCareAI-Speech" -WithSilmaTts
 ```
+> عند أول تشغيل (`start_speech_worker.ps1` أو `Launch-Yaraani.bat --skip-flash`) مع توفر الإنترنت مرة واحدة، يحمّل `speech_worker/worker.py` تلقائيًا نماذج `deepdml/faster-whisper-large-v3-turbo-ct2` و`silma-ai/silma-tts` و`charactr/vocos-mel-24khz` داخل `hf-cache`، بينما يأتي `Silero VAD v6 ONNX` مدمجًا داخل `faster-whisper` ويأتي المرجع الصوتي `ar.ref.24k.wav` مدمجًا تلقائيًا داخل حزمة `silma-tts==1.0.5`.
 
 ### 2) فحص الجاهزية المسبق (دون كشف أي أسرار)
 ```powershell
@@ -144,9 +145,10 @@ python scripts/conversation_memory_smoke.py $dll
 
 ---
 
-## 5. الوثائق والتقارير المرجعية (P30 Final Delivery)
+## 5. الوثائق والتقارير المرجعية (P30 & P30-D01 Final Delivery)
 
 - **الدليل الهندسي والتعليمي الشامل (HTML عربي RTL يعمل محليًا بدون إنترنت):** [`Yaraani-Project-Guide.html`](Yaraani-Project-Guide.html)
+- **عارض المخططات الهندسية النهائية (HTML تفاعلي بدون إنترنت + 7 مخططات بأسلوب Fritzing بصيغ `Draw.io` / `SVG` / `PNG` / `A3 PDF`):** [`Yaraani-Engineering-Diagrams.html`](Yaraani-Engineering-Diagrams.html) · [`docs/diagrams/`](docs/diagrams/) · [`كتيّب الطباعة A3 PDF`](docs/diagrams/Yaraani-All-Engineering-Diagrams-A3.pdf)
 - **التوثيق النهائي للعتاد والتوصيلات والخرائط والسلامة الكهربائية:** [`docs/P30-HARDWARE-DOCUMENTATION.md`](docs/P30-HARDWARE-DOCUMENTATION.md)
 - **دليل التثبيت والتشغيل والمستخدم والمسؤول باللقطات الحقيقية:** [`docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md`](docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md)
 - **سيناريو العرض الجامعي وبنك أسئلة المناقشة:** [`docs/P30-UNIVERSITY-PRESENTATION-AND-QA.md`](docs/P30-UNIVERSITY-PRESENTATION-AND-QA.md)
