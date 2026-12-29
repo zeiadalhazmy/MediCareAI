@@ -60,10 +60,10 @@ Evaluated using the independent, non-verbatim suite [p27_b09_eval.mjs](file:///D
 
 | Metric | Before (`ff982240`) | After (`P27-B09`) | Delta |
 |---|---|---|---|
-| **First-Turn Intent Accuracy (60 Core Cases)** | `50.0%` (`30 / 60`) | **`100.0%` (`60 / 60`)** | **`+50.0%`** |
+| **First-Turn Intent Accuracy (61 Core Cases)** | `50.8%` (`31 / 61`) | **`100.0%` (`61 / 61`)** | **`+49.2%`** |
 | **Held-Out Unseen Generalization (10 Cases)** | *(added for validation)* | **`100.0%` (`10 / 10`)** | **`10 / 10`** |
-| **Combined Evaluation Accuracy (70 Cases)** | — | **`100.0%` (`70 / 70`)** | — |
-| **Unnecessary Clarification / Missed-Action Rate** | `50.0%` (`30 / 60`) | **`0.0%` (`0 / 70`)** | **`-50.0%`** |
+| **Combined Evaluation Accuracy (71 Cases)** | — | **`100.0%` (`71 / 71`)** | — |
+| **Unnecessary Clarification / Missed-Action Rate** | `49.2%` (`30 / 61`) | **`0.0%` (`0 / 71`)** | **`-49.2%`** |
 | **Incorrect Action Executions** | `0` | **`0`** | Preserved (`0`) |
 | **Emergency Override Accuracy** | `100.0%` (`3 / 3`) | **`100.0%` (`3 / 3`)** | Preserved |
 | **Deterministic Routing Latency (avg)** | `0.44 ms` | **`0.35 ms`** | `-0.09 ms` |
@@ -108,7 +108,7 @@ Executed live on `127.0.0.1:8765` (`faster-whisper:deepdml/faster-whisper-large-
 | **Clean Architecture (`scripts/check_architecture.py`)** | **PASS** |
 | **Solution Release Build (`dotnet build MediCareAI.slnx -c Release`)** | **PASS (`0` warnings, `0` errors)** |
 | **Frontend Unit & Security Tests (`tests/wwwroot/wwwroot.test.mjs`)** | **PASS (`70 / 70`, incl. `P27-B09`)** |
-| **Independent Arabic/Yemeni Evaluation (`tests/wwwroot/p27_b09_eval.mjs --strict`)** | **PASS (`70 / 70`, `100%`)** |
+| **Independent Arabic/Yemeni Evaluation (`tests/wwwroot/p27_b09_eval.mjs --strict`)** | **PASS (`71 / 71`, `100%`)** |
 | **Backend `.NET` Tests (`tests/MediCareAI.Tests`)** | **PASS (incl. `TestP27B09ConversationContextAndMemory`)** |
 | **Integration Smoke Suites (`p17`, `p18`, `p23`, `p24`, `p25`, `p26`, `p27_ble_scale`, `p27_dual_esp32`, `conversation_memory`, `groq_mock`)** | **PASS (`10 / 10`)** |
 

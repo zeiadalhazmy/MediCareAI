@@ -4427,6 +4427,10 @@ test('P27-B09: Arabic/Yemeni context-aware intent routing, repeat/clarify/correc
   assert.equal(parseVoiceCommand('بلاش فحص اليوم'), null);
   assert.equal(parseVoiceCommand('كيف أنقص وزني؟'), null);
   assert.equal(parseVoiceCommand('ليش وزني زاد؟'), null);
+  assert.equal(parseVoiceCommand('أريد علاج السخونة', { offerActive: true, lastOfferedScope: 'full' }), null);
+  assert.equal(parseVoiceCommand('لا، أقصد علاج السخونة', { offerActive: true, lastOfferedScope: 'temperature' }), null);
+  assert.equal(parseVoiceCommand('لا أريد قياس الحرارة', { offerActive: true, lastOfferedScope: 'temperature' }), null);
+  assert.equal(parseVoiceCommand('لا أريد أن أبدأ الفحص', { offerActive: true, lastOfferedScope: 'full' }), null);
   assert.equal(isMeasurementQuery('كيف أنقص وزني؟'), false);
   assert.equal(isMeasurementQuery('ليش وزني زاد؟'), false);
   assert.equal(hasEmergencySymptoms('ابدأ الفحص وضيق نفس'), true);

@@ -138,9 +138,11 @@ const EXAM_READY_ACK_PATTERNS = [
   /^(?:قدني\s+جاهز|انا\s+جاهز|جاهز(?:\s+يلا|\s+يللا|\s+الان|\s+الحين)?|قد\s+حطيت\s+اصبعي|حطيت\s+اصبعي|وضعت\s+اصبعي|اصبعي\s+(?:علي|فوق)\s+الحساس|قد\s+وقفت\s+علي\s+الميزان|وقفت\s+علي\s+الميزان|قد\s+اقتربت|اقتربت(?:\s+من\s+الحساس)?|انا\s+قريب|i\s*m\s+ready|im\s+ready|ready|finger\s+is\s+on)$/,
 ];
 
-// Context-aware scope correction ("لا، أقصد النبض", "قصدي الحرارة مو الوزن", "لا أقصد الوزن", "أقصد الفحص الشامل")
+// Context-aware scope correction ("لا، أقصد النبض", "قصدي الحرارة مو الوزن", "لا أقصد الوزن", "غلط أبي النبض")
+// Requires an explicit correction cue ("أقصد/قصدي/أعني" OR "غلط/خطأ/مش كذا/مو كذا") —
+// NEVER treats Arabic negations ("لا أريد قياس الحرارة") or bare treatment requests ("أريد علاج السخونة") as corrections.
 const CORRECTION_LEAD_PATTERN =
-  /^(?:(?:لا|غلط|خطا|مش\s+كذا|مو\s+كذا)\s+)?(?:اقصد|قصدي|اقصد\s+قياس|قصدي\s+قياس|ابي|ابغي|اشتي|اريد|اعني)\s+/;
+  /^(?:(?:لا\s+)?(?:اقصد|قصدي|اعني)\s+|(?:غلط|خطا|مش\s+كذا|مو\s+كذا)\s+(?:(?:اقصد|قصدي|اعني|ابي|ابغي|اشتي|اريد)\s+)?)(?:قياس\s+)?/;
 
 // Explicit full-exam start phrases (MSA + Yemeni/Gulf/Levantine/Egyptian + English)
 const FULL_EXAM_PATTERNS = [
@@ -298,6 +300,8 @@ export function isLikelyRobotEcho(transcript, lastSpokenText = '') {
 
 function parseCorrectionScope(norm) {
   if (!CORRECTION_LEAD_PATTERN.test(norm)) return null;
+  // Never treat treatment/explanation/consultation corrections ("لا، أقصد علاج السخونة") as sensor exams.
+  if (NON_MEASUREMENT_INTENT_PATTERN.test(norm)) return null;
   // Isolate only the positive target clause before any trailing exclusion ("مو الوزن" / "مش الحرارة" / "وليس ...").
   const positiveClause = norm
     .replace(CORRECTION_LEAD_PATTERN, '')

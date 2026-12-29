@@ -77,8 +77,9 @@ const CASES = [
   { id: 'A02', cat: 'ambiguous', text: 'عندي تعب خفيف من الصباح', ctx: {}, expected: 'chat' },
   { id: 'A03', cat: 'non_measure', text: 'كيف أنقص وزني؟', ctx: {}, expected: 'chat' },
   { id: 'A04', cat: 'non_measure', text: 'ليش وزني زاد؟', ctx: {}, expected: 'chat' },
-  { id: 'A05', cat: 'non_measure', text: 'أريد علاج السخونة', ctx: {}, expected: 'chat' },
+  { id: 'A05', cat: 'non_measure', text: 'أريد علاج السخونة', ctx: { offerActive: true, lastOfferedScope: 'full' }, expected: 'chat' },
   { id: 'A06', cat: 'non_measure', text: 'هل الفحص الشامل يأخذ وقت طويل؟', ctx: {}, expected: 'chat' },
+  { id: 'A07', cat: 'non_measure', text: 'لا، أقصد علاج السخونة', ctx: { offerActive: true, lastOfferedScope: 'temperature' }, expected: 'chat' },
 
   // 11. Active examination conversational commands
   { id: 'E01', cat: 'during_exam', text: 'قدني جاهز', ctx: { examActive: true, currentStep: 'presence' }, expected: 'exam_ready_ack' },
