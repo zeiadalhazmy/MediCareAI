@@ -38,7 +38,8 @@ internal static class Program
             TestP27B07DistanceAndPositioning(Path.Combine(tempDir, "p27-b07-distance.db"));
             TestP27B09ConversationContextAndMemory(Path.Combine(tempDir, "p27-b09-conv.db"));
             TestP27B10NaturalArabicSpeechAndProgressiveSegments();
-            Console.WriteLine("PASS: P25/P26/P27 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, HC-SR04 Intelligent Positioning, P27-B09 Arabic/Yemeni Conversation Memory, P27-B10 Progressive Speech, SQLite restart, and G0 backend fixture tests verified");
+            TestP28AuthoritativeExamRecallWithoutLinkedSummary(Path.Combine(tempDir, "p28-recall.db"));
+            Console.WriteLine("PASS: P25/P26/P27/P28 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, HC-SR04 Intelligent Positioning, P27-B09 Arabic/Yemeni Conversation Memory, P27-B10 Progressive Speech, P28 Authoritative Exam Recall, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
         finally
@@ -1071,5 +1072,51 @@ internal static class Program
         Assert(joined.Contains("59 فاصلة 30 كيلوغرام", StringComparison.Ordinal), "No trailing measurement may be lost across segments");
 
         Console.WriteLine("[PASS] P27-B10 Arabic time/meter formatting and progressive segment integrity verified");
+    }
+
+    private static void TestP28AuthoritativeExamRecallWithoutLinkedSummary(string dbPath)
+    {
+        var store = new SqliteSimulationStore(dbPath);
+        var telemetry = new TelemetryUseCases(store, TimeSpan.FromSeconds(60));
+        var memory = new ConversationMemoryUseCases(store, TimeSpan.FromSeconds(60));
+
+        var reg = telemetry.RegisterDevice("esp32-p28");
+        Assert(reg.Success && reg.DeviceKey is not null, "Device registration must succeed");
+
+        // 1. Alice has an OLD voice summary from an earlier exam without weight
+        memory.UpdatePreferences("alice", new UserPreferencesUpdateRequest(AutoSaveVoiceSummaries: true, VoicePrivacyPromptCompleted: true));
+        var oldSess = telemetry.StartSession("esp32-p28", "alice", ExamScopeRule.Temperature);
+        Assert(oldSess.Status == SessionChange.Success && oldSess.Session is not null, "Old temp session must start");
+        var oldSid = oldSess.Session!.Id;
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p28", 35.1m, null, null, true, oldSid, "p28-t-old"), reg.DeviceKey!).Status == IngestResult.Accepted, "Old temp accepted");
+        Assert(telemetry.EndSession(oldSid, "completed", "alice").Status == SessionChange.Success, "Old temp completed");
+        memory.TryPersistCheckpoint(
+            "alice", Guid.NewGuid(), DateTimeOffset.UtcNow.AddHours(-2), DateTimeOffset.UtcNow.AddHours(-1.9),
+            [new VoiceConversationTurn("user", "أشتي أقيس حرارتي"), new VoiceConversationTurn("assistant", "تم تسجيل حرارة السطح.")],
+            [oldSid], "completed");
+
+        // 2. Alice completes a NEW UI-started 4/4 full exam (59.55 kg) WITHOUT any linked voice summary!
+        var newSess = telemetry.StartSession("esp32-p28", "alice", ExamScopeRule.Full);
+        Assert(newSess.Status == SessionChange.Success && newSess.Session is not null, "New full session must start");
+        var newSid = newSess.Session!.Id;
+        Assert(telemetry.IngestReading(new ReadingInput("esp32-p28", 32.6m, 66, 94m, true, newSid, "p28-f1", 59.55m, true, "ble_scale_if_fff0"), reg.DeviceKey!).Status == IngestResult.Accepted, "4/4 reading accepted");
+        Assert(telemetry.EndSession(newSid, "completed", "alice").Status == SessionChange.Success, "New full session completed");
+
+        // 3. Alice asks about her last recorded weight WITHOUT passing sessionId -> MUST resolve authoritative 59.55 kg exam!
+        var hits = memory.SelectHistoricalContext("alice", "كم كان وزني في آخر فحص مسجل؟");
+        Assert(hits.Count >= 1 && hits[0].LinkedExams.Count == 1, $"Expected authoritative latest exam snippet first, got count={hits.Count}");
+        Assert(hits[0].LinkedExams[0].SessionId == newSid && hits[0].LinkedExams[0].WeightKg?.Value == 59.55m,
+            $"Expected authoritative 59.55 kg exam ({newSid}), got {hits[0].LinkedExams[0].SessionId} weight={hits[0].LinkedExams[0].WeightKg?.Value}");
+        Assert(hits[0].LinkedExams[0].IsLiveCurrent == false, "Historical exam recall must never be marked live");
+
+        // 4. Cross-user isolation: Bob asking the exact same query MUST receive 0 snippets!
+        var bobHits = memory.SelectHistoricalContext("bob", "كم كان وزني في آخر فحص مسجل؟");
+        Assert(bobHits.Count == 0, $"Cross-user leak! Bob received {bobHits.Count} snippets for Alice's exam");
+
+        // 5. Unrelated wellness question must NOT inject historical exam records!
+        var unrelated = memory.SelectHistoricalContext("alice", "ما نصيحتك لشرب الماء في الجو الحار؟");
+        Assert(unrelated.Count == 0, "Unrelated non-history question must receive 0 historical snippets");
+
+        Console.WriteLine("[PASS] P28 authoritative unlinked exam recall (59.55 kg), cross-user isolation, and relevance gating verified");
     }
 }

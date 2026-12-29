@@ -615,6 +615,7 @@ Write-Host ("  | ESP32 #2 Audio Node  ({0}, default 4MB, {1})                   
 Write-Host '  |   Hybrid Audio: Phone/Laptop Mic (Browser WSS) + LM386 Robot Speaker        |' -ForegroundColor DarkCyan
 Write-Host '  |   MAX4466 Mic : Deferred (GPIO34 excluded while Hybrid Audio is active)     |' -ForegroundColor DarkCyan
 Write-Host '  |   LM386 Amp   : Audio IN=GPIO26 (SAFE bench_limited MAX_DAC=16 by default)  |' -ForegroundColor Yellow
+Write-Host '  |   Audio LEDs  : GPIO18 (25kHz PWM, dual parallel w/ individual resistors)   |' -ForegroundColor DarkCyan
 Write-Host '  +-----------------------------------------------------------------------------+' -ForegroundColor DarkCyan
 
 if ($fatalErrors.Count -gt 0) {
@@ -770,8 +771,12 @@ try {
             $env:GROQ_API_KEY = [System.Net.NetworkCredential]::new('', $groqSecret).Password
             if ([string]::IsNullOrWhiteSpace($env:GROQ_API_KEY)) { throw 'GROQ_API_KEY is empty. Backend NOT started.' }
         }
-        $adminSecret = Read-Host '  Enter Yaraani admin web password (min 12 chars, hidden)' -AsSecureString
-        $plainAdmin = [System.Net.NetworkCredential]::new('', $adminSecret).Password
+        if ([string]::IsNullOrWhiteSpace($env:MEDICARE_ADMIN_PASSWORD)) {
+            $adminSecret = Read-Host '  Enter Yaraani admin web password (min 12 chars, hidden)' -AsSecureString
+            $plainAdmin = [System.Net.NetworkCredential]::new('', $adminSecret).Password
+        } else {
+            $plainAdmin = $env:MEDICARE_ADMIN_PASSWORD
+        }
         if ($plainAdmin.Length -lt 12) { throw 'Admin password must contain at least 12 characters.' }
 
         $env:MEDICARE_AI_PROVIDER = $AiProvider
@@ -793,23 +798,31 @@ try {
 
         $releaseExe = Join-Path $repoRoot 'src\MediCareAI.Api\bin\Release\net10.0\MediCareAI.Api.exe'
         $releaseDll = Join-Path $repoRoot 'src\MediCareAI.Api\bin\Release\net10.0\MediCareAI.Api.dll'
+        $escapeSingle = { param([string]$s) $s.Replace("'", "''") }
+        $safeOrigin = & $escapeSingle $httpsOrigin
         $backendCmd = if (Test-Path -LiteralPath $releaseExe) {
-            "& `"$releaseExe`" --urls `"$httpsOrigin`""
+            "& '$(& $escapeSingle $releaseExe)' --urls '$safeOrigin'"
         } elseif (Test-Path -LiteralPath $releaseDll) {
-            "dotnet `"$releaseDll`" --urls `"$httpsOrigin`""
+            "dotnet '$(& $escapeSingle $releaseDll)' --urls '$safeOrigin'"
         } else {
-            "dotnet run --no-launch-profile --project src/MediCareAI.Api -- --urls `"$httpsOrigin`""
+            "dotnet run --no-launch-profile --project src/MediCareAI.Api -- --urls '$safeOrigin'"
         }
+        # Use UTF-16LE Base64 -EncodedCommand so paths with spaces (e.g. "D:\IoT Project\...") never break Start-Process quoting.
+        $encodedBackendCmd = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($backendCmd))
         $backendProc = Start-Process -FilePath 'powershell.exe' `
-            -ArgumentList @('-NoExit', '-NoProfile', '-Command', $backendCmd) `
+            -ArgumentList @('-NoExit', '-NoProfile', '-EncodedCommand', $encodedBackendCmd) `
             -WorkingDirectory $repoRoot -PassThru
         Write-Status 'INFO' 'Backend' "Started dedicated Backend + MQTT TLS console (PID=$($backendProc.Id))"
 
         # Immediately clear secrets from parent process environment after child inherited them
         foreach ($n in $envNames) { [Environment]::SetEnvironmentVariable($n, $prevEnv[$n], 'Process') }
     } else {
-        $adminSecret = Read-Host '  Enter running Yaraani admin password to verify devices (or press Enter to skip live API check)' -AsSecureString
-        $plainAdmin = [System.Net.NetworkCredential]::new('', $adminSecret).Password
+        if ([string]::IsNullOrWhiteSpace($env:MEDICARE_ADMIN_PASSWORD)) {
+            $adminSecret = Read-Host '  Enter running Yaraani admin password to verify devices (or press Enter to skip live API check)' -AsSecureString
+            $plainAdmin = [System.Net.NetworkCredential]::new('', $adminSecret).Password
+        } else {
+            $plainAdmin = $env:MEDICARE_ADMIN_PASSWORD
+        }
     }
 
     # Wait for Backend /health with strict CA verification (never disables TLS verification!)
@@ -832,8 +845,12 @@ try {
     # STEP 10: Open Yaraani Web UI Automatically
     # ==============================================================================
     Write-Step 10 "Opening Yaraani Web UI ($httpsOrigin)"
-    Start-Process $httpsOrigin
-    Write-Status 'PASS' 'Web UI' "Launched default browser at $httpsOrigin"
+    if ($env:YARAANI_NO_BROWSER -eq '1') {
+        Write-Status 'SKIP' 'Web UI' "Skipped auto-opening browser (YARAANI_NO_BROWSER=1); UI ready at $httpsOrigin"
+    } else {
+        Start-Process $httpsOrigin
+        Write-Status 'PASS' 'Web UI' "Launched default browser at $httpsOrigin"
+    }
 
     # ==============================================================================
     # STEP 11: Auto-Provision Audio Node (First Setup Only) & Verify Dual-ESP32 Live
@@ -904,7 +921,7 @@ try {
                 $lastAudio = $devs | Where-Object { $_.deviceId -eq $AudioDeviceId -or $_.nodeRole -eq 'audio' } | Select-Object -First 1
                 $lastStation = $stns | Select-Object -First 1
                 $sOnline = ($null -ne $lastSensor) -and $lastSensor.active -and ($lastSensor.connectionStatus -eq 'online')
-                $aOnline = (($null -ne $lastStation) -and $lastStation.audioNodeSocketConnected) -or (($null -ne $lastAudio) -and $lastAudio.active -and ($lastAudio.connectionStatus -eq 'online'))
+                $aOnline = ($null -ne $lastStation) -and $lastStation.audioNodeSocketConnected -and ($null -ne $lastAudio) -and $lastAudio.active -and ($lastAudio.connectionStatus -eq 'online')
                 if ($sOnline -and $aOnline) {
                     $bothOnline = $true
                     break

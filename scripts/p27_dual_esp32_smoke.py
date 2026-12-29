@@ -466,10 +466,28 @@ async def run_ws_checks(base_url: str, ws_url: str, admin_key: str, speech_state
         assert closed_on_revoke, "Revoking Audio Node MUST terminate active /ws/device-audio socket"
 
 
+def verify_launcher_contracts():
+    """P28 regression guard for Launch-Yaraani.bat & yaraani_dual_esp32_orchestrator.ps1."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    bat_path = os.path.join(repo_root, "Launch-Yaraani.bat")
+    ps1_path = os.path.join(repo_root, "scripts", "yaraani_dual_esp32_orchestrator.ps1")
+    with open(bat_path, "r", encoding="utf-8") as f:
+        bat_txt = f.read()
+    with open(ps1_path, "r", encoding="utf-8") as f:
+        ps1_txt = f.read()
+    assert "--skip-flash" in bat_txt and "YARAANI_NONINTERACTIVE" in bat_txt, \
+        "Launch-Yaraani.bat must support --skip-flash and YARAANI_NONINTERACTIVE"
+    assert "-EncodedCommand" in ps1_txt and "encodedBackendCmd" in ps1_txt, \
+        "P28 P0 regression: Backend launcher must use -EncodedCommand so paths with spaces never break Start-Process quoting"
+    assert "GPIO18" in ps1_txt and "audioNodeSocketConnected" in ps1_txt, \
+        "P28 regression: Orchestrator must document GPIO18 dual LEDs and require WSS audioNodeSocketConnected in Step 11"
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--api-dll", required=True)
     args = parser.parse_args()
+    verify_launcher_contracts()
 
     api_port = free_port()
     speech_port = free_port()

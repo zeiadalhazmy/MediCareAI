@@ -50,11 +50,12 @@ set "EXIT_CODE=%ERRORLEVEL%"
 if not "%EXIT_CODE%"=="0" (
   echo.
   echo [ERROR] Yaraani launcher stopped with code %EXIT_CODE%. Review the message above.
-  if "%IS_CHECK_ONLY%"=="0" pause
+  if "%IS_CHECK_ONLY%"=="0" if not "%YARAANI_NONINTERACTIVE%"=="1" pause
   exit /b %EXIT_CODE%
 )
 
 if "%IS_CHECK_ONLY%"=="1" exit /b 0
+if "%YARAANI_NONINTERACTIVE%"=="1" exit /b 0
 
 echo.
 echo Press any key to close this status window; Speech Worker and Backend stay running...

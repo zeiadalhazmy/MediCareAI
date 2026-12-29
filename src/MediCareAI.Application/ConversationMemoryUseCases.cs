@@ -206,6 +206,10 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
     {
         var normalizedUser = NormalizeUsername(ownerUsername);
         var selected = new List<VoiceConversationSummary>();
+        var normalizedQuery = string.IsNullOrWhiteSpace(userMessage)
+            ? string.Empty
+            : AssistantPolicy.NormalizeArabic(userMessage);
+        var asksExamHistory = false;
 
         if (continueSummaryId.HasValue)
         {
@@ -217,10 +221,9 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
         if (selected.Count == 0 && ShouldConsultHistory(userMessage))
         {
             var recent = store.ListConversationSummaries(normalizedUser, null, 20);
-            var normalizedQuery = AssistantPolicy.NormalizeArabic(userMessage);
             var queryConcepts = ExtractConceptKeys(normalizedQuery);
             var queryTokens = ExtractContentTokens(normalizedQuery);
-            var asksExamHistory = queryConcepts.Contains("exam");
+            asksExamHistory = queryConcepts.Contains("exam");
 
             var scored = recent
                 .Select(s => (Summary: s, Score: ScoreRelevance(s, normalizedQuery, queryConcepts, queryTokens, asksExamHistory)))
@@ -244,10 +247,9 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
             }
         }
 
-        if (selected.Count == 0)
-            return [];
-
-        var checkIns = store.ListFollowUpCheckIns(normalizedUser, 20);
+        var checkIns = selected.Count > 0
+            ? store.ListFollowUpCheckIns(normalizedUser, 20)
+            : [];
         var latestCheckInByKey = new Dictionary<string, SymptomFollowUpCheckIn>(StringComparer.OrdinalIgnoreCase);
         foreach (var ci in checkIns.OrderByDescending(c => c.RecordedAtUtc))
         {
@@ -255,7 +257,7 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
                 latestCheckInByKey[ci.SymptomKey] = ci;
         }
 
-        return selected
+        var snippets = selected
             .Take(MaxHistoricalSnippets)
             .Select(s =>
             {
@@ -293,7 +295,98 @@ public sealed class ConversationMemoryUseCases(ISimulationStore store, TimeSpan 
                     updatedFollowUps,
                     ResolveLinkedExams(normalizedUser, s.LinkedExamIds, forceHistorical: true));
             })
+            .ToList();
+
+        // P28 P1 Fix: When the user explicitly asks about their past exam/weight/vitals,
+        // consult their own authoritative completed health records (strictly owner-isolated,
+        // never legacy unowned) so UI-initiated exams without a linked voice summary are never missed.
+        if (asksExamHistory)
+        {
+            var authoritativeSnippet = TryBuildAuthoritativeExamSnippet(normalizedUser, normalizedQuery, snippets);
+            if (authoritativeSnippet is not null)
+            {
+                snippets.Insert(0, authoritativeSnippet);
+                if (snippets.Count > MaxHistoricalSnippets)
+                    snippets.RemoveRange(MaxHistoricalSnippets, snippets.Count - MaxHistoricalSnippets);
+            }
+        }
+
+        return snippets;
+    }
+
+    private HistoricalSummarySnippet? TryBuildAuthoritativeExamSnippet(
+        string normalizedUser,
+        string normalizedQuery,
+        IReadOnlyList<HistoricalSummarySnippet> existingSnippets)
+    {
+        var alreadyIncludedIds = existingSnippets
+            .SelectMany(s => s.LinkedExams)
+            .Select(e => e.SessionId)
+            .ToHashSet();
+
+        var ownedCompleted = store.Sessions(deviceId: null, ownerUsername: normalizedUser, includeUnownedLegacy: false, limit: 15)
+            .Where(s => string.Equals(s.Status, "completed", StringComparison.OrdinalIgnoreCase) && s.EndedAtUtc.HasValue)
+            .OrderByDescending(s => s.EndedAtUtc!.Value)
+            .ThenByDescending(s => s.StartedAtUtc)
             .ToArray();
+        if (ownedCompleted.Length == 0) return null;
+
+        var asksWeight = normalizedQuery.Contains("وزن", StringComparison.Ordinal) ||
+                         normalizedQuery.Contains("ميزان", StringComparison.Ordinal) ||
+                         normalizedQuery.Contains("كتله الجسم", StringComparison.Ordinal) ||
+                         normalizedQuery.Contains("weight", StringComparison.Ordinal) ||
+                         normalizedQuery.Contains("bmi", StringComparison.Ordinal);
+        var asksTemp = normalizedQuery.Contains("حرار", StringComparison.Ordinal) ||
+                       normalizedQuery.Contains("سخون", StringComparison.Ordinal) ||
+                       normalizedQuery.Contains("temperature", StringComparison.Ordinal);
+        var asksPulse = normalizedQuery.Contains("نبض", StringComparison.Ordinal) ||
+                        normalizedQuery.Contains("قلب", StringComparison.Ordinal) ||
+                        normalizedQuery.Contains("اكسجين", StringComparison.Ordinal) ||
+                        normalizedQuery.Contains("pulse", StringComparison.Ordinal) ||
+                        normalizedQuery.Contains("spo2", StringComparison.Ordinal);
+
+        var nowUtc = DateTimeOffset.UtcNow;
+        var profileHeightCm = store.GetHealthProfile(normalizedUser)?.HeightCm;
+        ExamResultSnapshot? latestAnyConfirmed = null;
+        ExamResultSnapshot? bestMetricMatch = null;
+
+        foreach (var session in ownedCompleted)
+        {
+            var details = store.SessionDetails(session.Id);
+            if (details is null || !OwnershipRule.CanAccessOwnedRecord(details.Session.OwnerUsername, normalizedUser, allowLegacyUnowned: false))
+                continue;
+            var snap = ExamResultSnapshotEvaluator.Build(details, nowUtc, staleThreshold, profileHeightCm);
+            if (!snap.HasConfirmedStableMeasurement)
+                continue;
+            var histSnap = snap with { IsLiveCurrent = false };
+            latestAnyConfirmed ??= histSnap;
+
+            var matchesRequested =
+                (asksWeight && histSnap.WeightKg is not null) ||
+                (asksTemp && histSnap.SurfaceTemperatureC is not null) ||
+                (asksPulse && (histSnap.HeartRateBpm is not null || histSnap.Spo2Percent is not null));
+            if (matchesRequested)
+            {
+                bestMetricMatch = histSnap;
+                break;
+            }
+        }
+
+        var chosen = bestMetricMatch ?? latestAnyConfirmed;
+        if (chosen is null || alreadyIncludedIds.Contains(chosen.SessionId))
+            return null;
+
+        var anchor = chosen.EndedAtUtc ?? chosen.StartedAtUtc;
+        return new HistoricalSummarySnippet(
+            chosen.SessionId,
+            anchor,
+            "آخر فحص مؤكد في السجل الصحي",
+            "متابعة قياسات الفحص التجريبي",
+            $"أحدث فحص تجريبي مؤكد مسجل في السجل الصحي الشخصي بتاريخ {anchor:yyyy-MM-dd HH:mm} UTC.",
+            [],
+            "قياسات تجريبية تاريخية محفوظة في السجل الصحي الشخصي للمتابعة الأولية فقط.",
+            [],
+            [chosen]);
     }
 
     private IReadOnlyList<ExamResultSnapshot> ResolveLinkedExams(string ownerUsername, IReadOnlyList<Guid> examIds, bool forceHistorical = false)
