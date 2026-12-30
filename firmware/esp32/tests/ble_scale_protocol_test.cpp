@@ -637,24 +637,24 @@ void testR01GattWatchdogTimeoutsAndBackoff() {
   assert(!wd.canStartScan(45000, 0, 3500));
   assert(wd.canStartScan(50000, 0, 3500));
 
-  // Reaching Ready resets failure count; clean disconnect uses fast 800 ms recovery!
+  // Reaching Ready resets failure count; clean disconnect uses fast 400 ms recovery (P31)!
   wd.enter(BleScale::ConnectionPhase::Ready, 51000);
   assert(wd.consecutiveFailures() == 0);
   wd.onFailureOrDisconnect(55000, /*countAsFailure=*/false);
-  assert(wd.consecutiveFailures() == 0 && wd.currentBackoffMs() == 800);
-  assert(!wd.canStartScan(55500, 0, 3500));
-  assert(wd.canStartScan(55800, 0, 3500));
+  assert(wd.consecutiveFailures() == 0 && wd.currentBackoffMs() == 400);
+  assert(!wd.canStartScan(55200, 0, 3150));
+  assert(wd.canStartScan(55400, 0, 3150));
 }
 
-// P27-B05 Regression #5: Adaptive background discovery, all 10 lifecycle states, repeated
+// P27-B05 + P31 Regression #5: Adaptive background discovery, all 10 lifecycle states, repeated
 // disconnect/reconnect cycles, boot-before-scale / scale-before-boot, and passive out-of-exam weight!
 void testP27B05AdaptiveBackgroundDiscoveryAndLifecycle() {
-  // 1. Adaptive scan intervals eliminate the old 11s blind spot while respecting Wi-Fi coexistence
+  // 1. Adaptive scan intervals eliminate the old 11s blind spot while respecting Wi-Fi & TLS heap coexistence
   assert(BleScale::AdaptiveScanPolicy::ScanDurationSec == 3);
-  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(10000, 0, false) == 3500);     // boot boost
-  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(60000, 0, false) == 4500);     // normal background
-  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(200000, 0, false) == 6500);    // deep idle (>3m)
-  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(200000, 0, true) == 3500);     // exam snaps to fast!
+  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(10000, 0, false) == 3150);     // boot boost (<=60s)
+  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(70000, 0, false) == 4500);     // normal background
+  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(200000, 0, false) == 8000);    // deep idle (>3m)
+  assert(BleScale::AdaptiveScanPolicy::selectScanIntervalMs(200000, 0, true) == 3150);     // exam snaps to fast!
 
   // 2. Full 10-state lifecycle resolution
   assert(BleScale::resolveLifecycleState(BleScale::ConnectionPhase::Idle, false, false, false, false, false) ==
@@ -710,10 +710,10 @@ void testP27B05AdaptiveBackgroundDiscoveryAndLifecycle() {
     wd.enter(BleScale::ConnectionPhase::Ready, now + 700);
     // While connected (Ready), scanning MUST remain blocked!
     assert(!wd.canStartScan(now + 20000, 0, 3500));
-    // Scale sleeps / disconnects cleanly -> enters Recovering (800 ms) then resumes automatically!
+    // Scale sleeps / disconnects cleanly -> enters Recovering (400 ms) then resumes automatically!
     wd.onFailureOrDisconnect(now + 25000, /*countAsFailure=*/false);
-    assert(wd.isInBackoff(now + 25500));
-    now += 25900;
+    assert(wd.isInBackoff(now + 25200));
+    now += 25500;
   }
 
   // 4. Out-of-exam passive measurement updates passive live/stable state WITHOUT persisting

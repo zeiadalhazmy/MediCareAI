@@ -185,10 +185,20 @@ def main():
     assert "36.8°C" in r2["reply"] and "تشبع الأكسجين" in r2["reply"] and "غير المتاحة" in r2["reply"]
     assert_no_secret_leak(r2, secrets)
 
-    # 5. Unreliable reading: objectDetected=false with vital values.
+    # 5. P31 HW-511 auxiliary decoupling + out-of-range non-human surface temperature rejection.
     req(
         f"{API}/simulation/readings",
         {"deviceId": dev_a, "sessionId": s_a, "temperatureC": 37.0, "heartRateBpm": 80, "spo2Percent": 97, "objectDetected": False},
+        dev_a_headers,
+        expected=200,
+    )
+    r3_indep = req(f"{API}/assistant/chat", {"sessionId": s_a, "message": "هل القراءات طبيعية الآن؟"}, ADMIN, expected=200)
+    assert r3_indep["contextSummary"]["unreliableFields"] == []
+
+    # Out-of-range hot non-human surface temperature (52 C) must still be flagged unreliable.
+    req(
+        f"{API}/simulation/readings",
+        {"deviceId": dev_a, "sessionId": s_a, "temperatureC": 52.0, "heartRateBpm": 80, "spo2Percent": 97, "objectDetected": False},
         dev_a_headers,
         expected=200,
     )
