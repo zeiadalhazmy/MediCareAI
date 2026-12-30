@@ -4645,3 +4645,23 @@ test('P31: strict 5-way exam intent separation, weight offer fidelity, choice re
   assert.equal(nextPulse?.key, 'pulse');
   assert.equal(gIndep.progress().results.temperatureC, 33.9);
 });
+
+
+test('Project credits: exact full team UI, deterministic Arabic and Yemeni voice questions', async () => {
+  const { PRODUCT_IDENTITY, projectCreditsReply } = await import('../../src/MediCareAI.Api/wwwroot/js/identity.js');
+  const { productTeamCredits, productAbout } = await import('../../src/MediCareAI.Api/wwwroot/js/productExperience.js');
+  assert.deepEqual(PRODUCT_IDENTITY.developerNamesAr, ["زياد علي عايض الادريسي","محمد رشاد عباس","ايمن رضوان المطري","عزان سامي الاسودي","اكرم علي النويرة","محمد عبدالفتاح المخلافي","محمد حمود زبارة"]);
+  const html = productTeamCredits();
+  for (const name of PRODUCT_IDENTITY.developerNamesAr) assert.ok(html.includes(name));
+  assert.ok(html.includes('م/ سعاد العرامي'));
+  assert.ok(productAbout().includes(html));
+  for (const q of ['من مطوريك؟', 'مَن طوّرك؟', 'مين صممك', 'من هم مطوريك', 'ايش اسماء المطورين'])
+    assert.equal(projectCreditsReply(q), PRODUCT_IDENTITY.developersReplyAr, q);
+  for (const q of ['من مشرف التطوير عليك؟', 'من المشرفة عليك', 'مين مشرفك', 'من أشرف على تطويرك'])
+    assert.equal(projectCreditsReply(q), PRODUCT_IDENTITY.supervisorReplyAr, q);
+  for (const q of ['من مطوريك وعندي ألم شديد في الصدر', 'هل يمكن قياس وزني', 'لا أريد معرفة مطوريك']) assert.equal(projectCreditsReply(q), null);
+  const app = fs.readFileSync(path.join(WWWROOT, 'js/app.js'), 'utf8');
+  assert.ok(app.includes('href="#settings-sec-team">المطورون</a>'));
+  assert.ok(app.includes('id="settings-sec-team"'));
+  assert.ok(app.includes('speakVoiceAssistant(creditsReply'));
+});

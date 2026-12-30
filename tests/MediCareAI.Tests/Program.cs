@@ -2,6 +2,7 @@ using System.Text.Json;
 using MediCareAI.Application;
 using MediCareAI.Domain;
 using MediCareAI.Infrastructure.Persistence;
+using MediCareAI.Infrastructure.Ai;
 
 namespace MediCareAI.Tests;
 
@@ -39,6 +40,7 @@ internal static class Program
             TestP27B09ConversationContextAndMemory(Path.Combine(tempDir, "p27-b09-conv.db"));
             TestP27B10NaturalArabicSpeechAndProgressiveSegments();
             TestP28AuthoritativeExamRecallWithoutLinkedSummary(Path.Combine(tempDir, "p28-recall.db"));
+            TestProjectCredits(Path.Combine(tempDir, "project-credits.db"));
             Console.WriteLine("PASS: P25/P26/P27/P28 deterministic clock, timezone/DST, concurrency, capacity, BLE scale weight/BMI, Dual-ESP32 station/audio, Hybrid summary memory, Unified 4-metric Full Exam, HC-SR04 Intelligent Positioning, P27-B09 Arabic/Yemeni Conversation Memory, P27-B10 Progressive Speech, P28 Authoritative Exam Recall, SQLite restart, and G0 backend fixture tests verified");
             return 0;
         }
@@ -46,6 +48,34 @@ internal static class Program
         {
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
+    }
+
+    private static void TestProjectCredits(string dbPath)
+    {
+        foreach (var question in new[] { "من مطوريك؟", "مَن طوّرك؟", "مين صممك", "من هم مطوريك", "ايش اسماء المطورين" })
+            Assert(ProductIdentity.ProjectCreditsReply(question) == ProductIdentity.DevelopersReplyAr, $"Developer question: {question}");
+        foreach (var question in new[] { "من مشرف التطوير عليك؟", "من المشرفة عليك", "مين مشرفك", "من أشرف على تطويرك" })
+            Assert(ProductIdentity.ProjectCreditsReply(question) == ProductIdentity.SupervisorReplyAr, $"Supervisor question: {question}");
+        Assert(ProductIdentity.ProjectCreditsReply("من مطوريك وعندي ألم شديد في الصدر") is null, "Mixed emergency not intercepted");
+        Assert(ProductIdentity.ProjectCreditsReply("هل يمكن قياس وزني") is null, "Health queries not intercepted");
+        var store = new SqliteSimulationStore(dbPath);
+        var assistant = new AssistantUseCases(store, new UnavailableAiProvider("test"), TimeSpan.FromSeconds(2), TimeSpan.FromSeconds(60));
+        var request = new VoiceConversationRequest("من مطوريك؟");
+        var voice = assistant.VoiceAsync(request, CancellationToken.None).GetAwaiter().GetResult();
+        Assert(voice.Status == AssistantChatStatus.Ok && voice.Response is { Persisted: false } voiceResponse && voiceResponse.Reply == ProductIdentity.DevelopersReplyAr, "Voice credits must work with unavailable provider and no consent");
+        var stream = assistant.PrepareVoiceStream(new VoiceConversationRequest("من مشرف التطوير عليك؟"));
+        Assert(stream.ImmediateOutcome?.Response?.Reply == ProductIdentity.SupervisorReplyAr && stream.PromptContext is null, "Stream credits bypass provider");
+        var emergency = assistant.PrepareVoiceStream(new VoiceConversationRequest("عندي ألم شديد في الصدر وضيق تنفس من مطوريك"));
+        Assert(emergency.ImmediateOutcome?.Response?.ProviderStatus == "emergency_override", "Preserve emergency priority");
+        var telemetry = new TelemetryUseCases(store, TimeSpan.FromSeconds(60));
+        Assert(telemetry.RegisterDevice("esp32-credits").Success, "Credits device registration");
+        var session = telemetry.StartSession("esp32-credits", "alice", ExamScopeRule.Weight);
+        Assert(session.Status == SessionChange.Success && session.Session is not null, "Credits text session");
+        var chat = assistant.ChatAsync(new AssistantChatRequest(session.Session!.Id, "من مطوريك؟"), CancellationToken.None, "alice").GetAwaiter().GetResult();
+        Assert(chat.Status == AssistantChatStatus.Ok && chat.Response is { Persisted: true } chatResponse && chatResponse.Reply == ProductIdentity.DevelopersReplyAr, "Text credits keep conversation persistence");
+        var forbidden = assistant.ChatAsync(new AssistantChatRequest(session.Session!.Id, "من مطوريك؟"), CancellationToken.None, "bob").GetAwaiter().GetResult();
+        Assert(forbidden.Status == AssistantChatStatus.NotFound, "Credits do not bypass session ownership");
+        Console.WriteLine("[PASS] Project credits");
     }
 
     private static void TestG0SharedFixtures()

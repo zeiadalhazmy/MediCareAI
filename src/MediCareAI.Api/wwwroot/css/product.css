@@ -2290,3 +2290,11 @@
 .product-positioning-ok { color: #0f766e; }
 .product-positioning-warn { color: #b45309; }
 .product-positioning-neutral { color: #475569; }
+
+/* Public project credits, shared by Settings and About. */
+.project-team { margin-block: 1rem; min-width: 0; }
+.project-team h3 { margin: 0 0 0.75rem; }
+.project-team-list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 0.5rem; }
+.project-team-list li, .project-team-supervisor { padding: 0.85rem 1rem; border: 1px solid var(--yr-border); border-radius: 12px; background: var(--yr-surface-subtle); overflow-wrap: anywhere; }
+.project-team-supervisor { margin-block-start: 1rem; border-inline-start: 3px solid var(--yr-teal-500); }
+.project-team-supervisor p { margin: 0; font-weight: 600; }

@@ -145,6 +145,15 @@ public sealed class AssistantUseCases(
                     ExamSnapshot: snapshot)));
         }
 
+        // Public credits are a local reply; preserve validation, ownership and emergency priority.
+        var creditsReply = ProductIdentity.ProjectCreditsReply(message);
+        if (creditsReply is not null)
+            return new PreparedVoiceStream(new AssistantChatOutcome(AssistantChatStatus.Ok,
+                Response: new AssistantChatResponse(Guid.NewGuid(), sessionId, details?.Session.DeviceId,
+                    language, creditsReply, "policy", "project_identity", true, nowUtc, summary,
+                    [.. assessment.SafetyFlags, "transient_voice"], Persisted: false,
+                    SpokenReply: creditsReply, Channel: AssistantPolicy.VoiceChannel, ExamSnapshot: snapshot)));
+
         if (provider.RequiresExternalConsent && !req.ExternalAiConsent)
         {
             var consentMsg = string.Equals(language, "en", StringComparison.Ordinal)
@@ -338,6 +347,27 @@ public sealed class AssistantUseCases(
             return new AssistantChatOutcome(
                 AssistantChatStatus.LimitReached,
                 ErrorMessage: $"Session conversation limit reached ({AssistantPolicy.MaxUserTurnsPerSession} messages).");
+        }
+
+        var creditsReply = ProductIdentity.ProjectCreditsReply(message);
+        if (creditsReply is not null)
+        {
+            requestAborted.ThrowIfCancellationRequested();
+            var creditsReplyId = Guid.NewGuid();
+            var creditsSaved = transient ? AssistantStoreResult.Saved : store.TryAppendAssistantTurn(
+                sessionId!.Value,
+                new AssistantMessageRecord(Guid.NewGuid(), "user", message, "policy", nowUtc),
+                new AssistantMessageRecord(creditsReplyId, "assistant", creditsReply, "policy", nowUtc),
+                AssistantPolicy.MaxUserTurnsPerSession, channel);
+            if (creditsSaved == AssistantStoreResult.NotFound)
+                return new AssistantChatOutcome(AssistantChatStatus.NotFound, ErrorMessage: "Exam session not found.");
+            if (creditsSaved == AssistantStoreResult.LimitReached)
+                return new AssistantChatOutcome(AssistantChatStatus.LimitReached, ErrorMessage: $"Session conversation limit reached ({AssistantPolicy.MaxUserTurnsPerSession} messages).");
+            return new AssistantChatOutcome(AssistantChatStatus.Ok,
+                Response: new AssistantChatResponse(creditsReplyId, sessionId, details?.Session.DeviceId,
+                    language, creditsReply, "policy", "project_identity", true, nowUtc, summary,
+                    transient ? [.. assessment.SafetyFlags, "transient_voice"] : assessment.SafetyFlags,
+                    Persisted: !transient, SpokenReply: creditsReply, Channel: channel, ExamSnapshot: snapshot));
         }
 
         if (provider.RequiresExternalConsent && !input.ExternalAiConsent)

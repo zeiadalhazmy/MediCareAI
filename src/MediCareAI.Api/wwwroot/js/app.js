@@ -1,9 +1,10 @@
-import { PRODUCT_IDENTITY } from './identity.js';
+import { PRODUCT_IDENTITY, projectCreditsReply } from './identity.js';
 import {
   createProximityGreetingGuard,
   formatPositioningGuidanceAr,
   formatUserScaleStatus,
   productAbout,
+  productTeamCredits,
   productBrandMark,
   productHome,
   productLoginEmblem,
@@ -2777,6 +2778,14 @@ export function mountApp(root, deps = {}) {
 
     // Any ordinary non-affirmative conversational turn clears an earlier pending exam offer.
     clearExamOffer();
+
+    // Public project credits are deterministic and do not require cloud AI consent.
+    const creditsReply = productExperience && !isUrgentTranscript ? projectCreditsReply(trimmed) : null;
+    if (creditsReply) {
+      rememberDeterministicAssistantTurn(trimmed, creditsReply);
+      speakVoiceAssistant(creditsReply, { resumeAfter: true, allowCloud: true });
+      return;
+    }
 
     // 3. Conversational health assistant over independent channel='voice'
     if (productExperience && PRODUCT_IDENTITY.identityQuestionPattern.test(trimmed)) {
@@ -7755,6 +7764,7 @@ export function mountApp(root, deps = {}) {
                   <a class="settings-jump-pill" href="#settings-sec-reminders">التذكيرات</a>
                   <a class="settings-jump-pill" href="#settings-sec-privacy">الخصوصية</a>
                   <a class="settings-jump-pill" href="#settings-sec-station">المحطة والصوت</a>
+                  <a class="settings-jump-pill" href="#settings-sec-team">المطورون</a>
                 </nav>
               </div>
               <div class="product-settings-section" id="settings-sec-profile">
@@ -7780,6 +7790,9 @@ export function mountApp(root, deps = {}) {
               <div class="product-settings-section" id="settings-sec-station">
                 <h3>محطة يرعاني ومخرج الصوت</h3>
                 <div id="slot-station-binding"></div>
+              </div>
+              <div class="product-settings-section" id="settings-sec-team">
+                ${productTeamCredits()}
               </div>
               <details class="settings-advanced-details" data-technical-diagnostics="true">
                 <summary>خيارات متقدمة وإدارة الأجهزة والتشخيص التقني</summary>

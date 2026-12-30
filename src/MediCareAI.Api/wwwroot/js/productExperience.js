@@ -607,11 +607,20 @@ export function productHome({
   </section>`;
 }
 
+export function productTeamCredits() {
+  return `<section class="project-team" aria-label="المطورون والإشراف">
+    <h3>المطورون</h3>
+    <ul class="project-team-list">${PRODUCT_IDENTITY.developerNamesAr.map(name => `<li>م/ ${escapeHtml(name)}</li>`).join('')}</ul>
+    <div class="project-team-supervisor"><h3>الإشراف</h3><p>م/ ${escapeHtml(PRODUCT_IDENTITY.supervisorNameAr)}</p></div>
+  </section>`;
+}
+
 export function productAbout() {
   return `<section class="card">
     <h2>${PRODUCT_IDENTITY.selfIntroductionAr}</h2>
     <p>نموذج جامعي للتوعية الصحية وتوجيه القياسات التجريبية لحرارة السطح ومعدل النبض وتشبع الأكسجين بأسلوب عربي هادئ وواضح.</p>
     <p>لا يقدم ${PRODUCT_IDENTITY.publicNameAr} تشخيصًا طبيًا مؤكدًا أو وصفات دوائية، وحرارة السطح لا تعادل حرارة الجسم الأساسية، وتبقى جميع القياسات تعليمية تجريبية ولا تغني عن استشارة الطبيب المختص.</p>
+    ${productTeamCredits()}
     <button type="button" class="btn btn-primary" data-action="mobile-tab" data-tab="voice">العودة إلى ${PRODUCT_IDENTITY.publicNameAr}</button>
   </section>`;
 }
