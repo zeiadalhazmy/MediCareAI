@@ -1319,11 +1319,12 @@ def main() -> int:
                 5.0,
                 "P17 full-cycle mic suspension must engage immediately on exam start (before Step 1)",
             )
+            # P31: Eliminates redundant exam_intro double-speak — immediately speaks Step 1 (presence)
             wait_until(
                 view,
-                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_exam}).some(u => (u.text || '').includes('بالتأكيد، لنبدأ الفحص'))"),
-                5.0,
-                "Expected exact P17 exam start phrase",
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_exam}).some(u => (u.text || '').includes('حساس الأجسام'))"),
+                6.0,
+                "Expected immediate Step 1 (presence) instruction on exam start without redundant intro",
             )
 
             hb_p17 = product.request.post(
@@ -1332,16 +1333,6 @@ def main() -> int:
             ).json()
             p17_sid = (hb_p17.get("activeSession") or {}).get("id")
             assert p17_sid, f"Expected active P17 session id: {hb_p17}"
-
-            # Complete ONLY exam_intro TTS -> Yaraani starts speaking Step 1 (presence) and stays in speaking state
-            utts_before_pres = view.evaluate("window.__fakeUtterances.length")
-            assert finish_one_tts_chunk(), "Expected exam_intro utterance to complete"
-            wait_until(
-                view,
-                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_pres}).some(u => (u.text || '').includes('حساس الأجسام'))"),
-                6.0,
-                "Expected presence step instruction after exam_intro",
-            )
 
             # Send 2 presence readings WHILE presence instruction is still speaking -> MUST NOT skip Step 1!
             for idx in range(2):
@@ -1627,11 +1618,12 @@ def main() -> int:
                 6.0,
                 "FIX-01: Mic must be suspended BEFORE exam guidance and measurement",
             )
+            # P31: Immediately speaks Step 1 (presence) without redundant exam_intro double-speak
             wait_until(
                 view,
-                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_home_temp}).some(u => (u.text || '').includes('بالتأكيد، لنبدأ الفحص'))"),
+                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_before_home_temp}).some(u => (u.text || '').includes('حساس الأجسام'))"),
                 6.0,
-                "FIX-01: Exam intro must be spoken after launching temperature exam from Home",
+                "FIX-01/P31: Step 1 (presence) must be spoken directly after launching temperature exam from Home",
             )
             # Confirm welcome greeting did NOT overlap exam launch
             assert not view.evaluate(
@@ -1645,15 +1637,6 @@ def main() -> int:
             temp_sid = (hb_t.get("activeSession") or {}).get("id")
             assert temp_sid, f"Expected active temperature exam session: {hb_t}"
 
-            # Complete exam_intro -> presence instruction spoken
-            utts_t1 = view.evaluate("window.__fakeUtterances.length")
-            assert finish_one_tts_chunk(), "Expected exam_intro TTS to finish"
-            wait_until(
-                view,
-                lambda: view.evaluate(f"() => window.__fakeUtterances.slice({utts_t1}).some(u => (u.text || '').includes('حساس الأجسام'))"),
-                6.0,
-                "Expected presence instruction after exam_intro",
-            )
             assert finish_one_tts_chunk(), "Expected presence TTS to finish"
             for idx in range(2):
                 r = product.request.post(
@@ -1747,18 +1730,15 @@ def main() -> int:
                 )
                 wait_until(
                     view,
-                    lambda prev=utts_before_scoped: view.evaluate(
-                        f"() => window.__fakeUtterances.slice({prev}).some(u => (u.text || '').includes('بالتأكيد، لنبدأ الفحص'))"
-                    ),
+                    lambda prev=utts_before_scoped: view.evaluate(f"() => window.__fakeUtterances.length > {prev}"),
                     6.0,
-                    f"Expected exam_intro utterance for {selector}",
+                    f"Expected immediate Step 1 utterance for {selector}",
                 )
-                assert finish_one_tts_chunk(), f"Expected exam_intro TTS to finish for {selector}"
                 wait_until(
                     view,
                     lambda lbl=expected_step_label: lbl in view.locator("#product-guided-progress").inner_text(),
                     8.0,
-                    f"Expected {expected_step_label} after exam intro for {selector}",
+                    f"Expected {expected_step_label} on immediate scoped exam start for {selector}",
                 )
                 finish_product_tts()
                 view.locator("#product-exam-links [data-action='cancel-session']").click()
