@@ -261,9 +261,9 @@ def main():
     assert any(d["deviceId"] == dev_a and d["active"] is True for d in devices)
     assert req(f"{API}/simulation/sessions/{s_a}", headers=ADMIN, expected=200)["session"]["status"] == "active"
 
-    # 10. Usage limit enforcement: 7 turns already sent, send 13 more (total 20), 21st must return 429.
+    # 10. Usage limit enforcement: 8 turns already sent, send 12 more (total 20), 21st must return 429.
     last_reply = r7
-    for idx in range(13):
+    for idx in range(12):
         last_reply = req(
             f"{API}/assistant/chat",
             {"sessionId": s_a, "message": f"سؤال متابعة رقم {idx + 1}"},
