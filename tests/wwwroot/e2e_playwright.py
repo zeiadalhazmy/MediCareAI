@@ -1637,6 +1637,7 @@ def main() -> int:
             temp_sid = (hb_t.get("activeSession") or {}).get("id")
             assert temp_sid, f"Expected active temperature exam session: {hb_t}"
 
+            utts_t1 = view.evaluate("window.__fakeUtterances.length")
             assert finish_one_tts_chunk(), "Expected presence TTS to finish"
             for idx in range(2):
                 r = product.request.post(
