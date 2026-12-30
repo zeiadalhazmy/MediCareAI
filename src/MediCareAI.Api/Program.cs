@@ -283,6 +283,7 @@ api.MapGet("/capabilities", () => Results.Ok(new
     healthReports = true,
     dualEsp32Station = true,
     deviceAudioWebSocket = true,
+    startupWelcomeSpoken = app.Services.GetRequiredService<DeviceAudioSocketRegistry>().StartupWelcomeSpoken,
     distancePositioning = true,
     measurements = new[] { "temperatureC", "heartRateBpm", "spo2Percent", "weightKg" }
 }));
@@ -495,6 +496,183 @@ operatorGroup.MapPost("/stations/{stationId}/speak", async (
     var lang = string.Equals(request.Language, "en", StringComparison.OrdinalIgnoreCase) ? "en" : "ar";
     var spoken = await audioRegistry.SpeakToAudioDeviceAsync(binding.AudioDeviceId, text, lang, context.RequestAborted);
     return Results.Ok(spoken);
+});
+
+// P31: Low-latency streamed Hybrid Audio voice turn — overlaps Groq SSE tokens directly into
+// pipelined SILMA TTS -> ESP32 #2 (COM13) in one server round-trip (~800-1400 ms faster TTFA).
+operatorGroup.MapPost("/stations/{stationId}/voice-turn", async (
+    HttpContext context,
+    string stationId,
+    VoiceConversationRequest input,
+    ISimulationStore simStore,
+    DeviceAudioSocketRegistry audioRegistry,
+    AssistantUseCases assistant,
+    ConversationMemoryUseCases memory,
+    VoiceSummarySessionTracker summaryTracker,
+    HealthRecordsUseCases records,
+    ILogger<AssistantUseCases> logger,
+    CancellationToken cancellationToken) =>
+{
+    if (!StationRule.IsValidStationId(stationId))
+        return Results.BadRequest(new { error = "Invalid stationId." });
+
+    var actor = (AuthenticatedActor)context.Items["medicare-actor"]!;
+    var now = DateTimeOffset.UtcNow;
+    var binding = simStore.GetStation(stationId);
+    if (!StationRule.IsLeaseActive(binding, now))
+        return Results.Json(new { error = "Station is not bound to an active user session." }, statusCode: StatusCodes.Status409Conflict);
+    if (!string.Equals(binding!.BoundUsername, OwnershipRule.NormalizeUsername(actor.Username), StringComparison.OrdinalIgnoreCase) &&
+        actor.Role != AppRole.Admin)
+    {
+        return Results.StatusCode(StatusCodes.Status403Forbidden);
+    }
+
+    var turnSw = System.Diagnostics.Stopwatch.StartNew();
+    var ctxSw = System.Diagnostics.Stopwatch.StartNew();
+    Guid? validatedContinueId = null;
+    if (input.ContinueSummaryId is Guid cid && cid != Guid.Empty &&
+        memory.GetSummaryDetail(actor.Username, cid) is not null)
+    {
+        validatedContinueId = cid;
+    }
+    var historical = !string.IsNullOrWhiteSpace(input.Message)
+        ? memory.SelectHistoricalContext(actor.Username, input.Message, validatedContinueId)
+        : null;
+    var optionalProfile = records.GetOptionalAiProfileContext(actor.Username);
+    var previousComparison = input.SessionId is Guid sid && sid != Guid.Empty
+        ? records.GetPreviousComparisonForSession(actor.Username, sid)
+        : null;
+    ctxSw.Stop();
+
+    var prepared = assistant.PrepareVoiceStream(
+        input,
+        historical,
+        actor.Username,
+        allowLegacyUnowned: false,
+        optionalProfile,
+        previousComparison);
+
+    var connected = audioRegistry.IsDeviceConnected(binding.AudioDeviceId);
+    var activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, connected, now);
+    var canPlayOnStation = activeOwner is StationRule.AudioOwnerHybrid or StationRule.AudioOwnerPhysical;
+
+    // 1. Immediate outcome (emergency override, consent required, validation error, rate limit)
+    if (prepared.ImmediateOutcome is not null)
+    {
+        var outcome = prepared.ImmediateOutcome;
+        if (outcome.Status != AssistantChatStatus.Ok || outcome.Response is null)
+            return MapAssistantOutcome(outcome, logger);
+
+        var resp = outcome.Response;
+        var spoken = string.IsNullOrWhiteSpace(resp.SpokenReply) ? resp.Reply : resp.SpokenReply;
+        StationSpeakResult speakRes = canPlayOnStation
+            ? await audioRegistry.SpeakToAudioDeviceAsync(binding.AudioDeviceId, spoken, resp.Language, cancellationToken)
+            : new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: connected ? "audio_owner_web_client" : "audio_node_disconnected");
+        return Results.Ok(new
+        {
+            response = resp,
+            stationSpeak = speakRes,
+            metrics = new
+            {
+                contextBuildMs = Math.Round(ctxSw.Elapsed.TotalMilliseconds, 1),
+                llmTtftMs = 0.0,
+                ttfaMs = Math.Round(turnSw.Elapsed.TotalMilliseconds, 1),
+                totalMs = Math.Round(turnSw.Elapsed.TotalMilliseconds, 1)
+            }
+        });
+    }
+
+    // 2. Streamed Groq SSE -> COM13 SILMA TTS overlap (or clean non-station fallback if COM13 disconnected)
+    using var lease = prepared.ConcurrencyLease;
+    using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+    timeoutCts.CancelAfter(assistant.ProviderTimeout);
+
+    try
+    {
+        StreamedStationSpeakResult streamed;
+        if (canPlayOnStation)
+        {
+            var tokenStream = assistant.Provider.StreamReplyTokensAsync(prepared.PromptContext!, timeoutCts.Token);
+            streamed = await audioRegistry.SpeakStreamedToAudioDeviceAsync(
+                binding.AudioDeviceId,
+                tokenStream,
+                prepared.Language,
+                timeoutCts.Token);
+        }
+        else
+        {
+            var sb = new StringBuilder();
+            double? ttft = null;
+            await foreach (var delta in assistant.Provider.StreamReplyTokensAsync(prepared.PromptContext!, timeoutCts.Token))
+            {
+                if (!string.IsNullOrEmpty(delta))
+                {
+                    ttft ??= turnSw.Elapsed.TotalMilliseconds;
+                    sb.Append(delta);
+                }
+            }
+            var raw = sb.ToString().Trim();
+            streamed = new StreamedStationSpeakResult(
+                false,
+                StationRule.AudioOwnerWeb,
+                true,
+                raw,
+                SpeechTextFormatter.FormatForSpeech(raw, prepared.Language),
+                Reason: connected ? "audio_owner_web_client" : "audio_node_disconnected",
+                LlmTtftMs: ttft);
+        }
+
+        var finalReply = string.IsNullOrWhiteSpace(streamed.SpokenReply) ? streamed.ReplyText : streamed.SpokenReply;
+        var chatResp = new AssistantChatResponse(
+            Guid.NewGuid(),
+            prepared.SessionId,
+            prepared.DeviceId,
+            prepared.Language,
+            finalReply,
+            assistant.Provider.Name,
+            "ok",
+            false,
+            DateTimeOffset.UtcNow,
+            prepared.Summary!,
+            prepared.SafetyFlags ?? ["transient_voice"],
+            Persisted: false,
+            SpokenReply: streamed.SpokenReply,
+            Channel: AssistantPolicy.VoiceChannel,
+            ExamSnapshot: prepared.Snapshot);
+
+        if (!string.IsNullOrWhiteSpace(finalReply) && input.ConversationId is Guid convId && convId != Guid.Empty)
+        {
+            summaryTracker.RecordTurnAndCheckpoint(
+                actor.Username,
+                convId,
+                input.Message ?? "",
+                finalReply,
+                prepared.SessionId);
+        }
+
+        return Results.Ok(new
+        {
+            response = chatResp,
+            stationSpeak = new StationSpeakResult(
+                streamed.Delivered,
+                streamed.ActiveAudioOwner,
+                streamed.FallbackToBrowser,
+                streamed.TurnId,
+                streamed.Provider,
+                streamed.Reason),
+            metrics = new
+            {
+                contextBuildMs = Math.Round(ctxSw.Elapsed.TotalMilliseconds, 1),
+                llmTtftMs = streamed.LlmTtftMs is null ? (double?)null : Math.Round(streamed.LlmTtftMs.Value, 1),
+                ttfaMs = streamed.TtfaMs is null ? (double?)null : Math.Round(streamed.TtfaMs.Value, 1),
+                totalMs = Math.Round(turnSw.Elapsed.TotalMilliseconds, 1)
+            }
+        });
+    }
+    catch (Exception ex) when (ex is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+    {
+        return MapAssistantOutcome(assistant.MapStreamingFailure(ex), logger);
+    }
 });
 
 api.MapGet("/simulation/devices/{deviceId}/session", (HttpContext context, string deviceId, TelemetryUseCases telemetry) =>

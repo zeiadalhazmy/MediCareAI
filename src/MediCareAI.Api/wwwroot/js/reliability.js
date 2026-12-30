@@ -32,12 +32,12 @@ export function assessReading(
   }
 
   const noObject = reading.objectDetected === false;
-  // HW-511 binary IR presence gates non-contact MLX90614 surface temperature ONLY.
-  // MAX30100 finger pulse oximeter is physically independent and validated on its own bounds.
+  // HW-511 binary IR presence is an auxiliary positioning cue (never a hard blocker for MLX90614).
+  // MLX90614 surface temperature, MAX30100 pulse/SpO2, and BLE scale are validated on their own bounds.
   if (
     reading.temperatureC !== null &&
     reading.temperatureC !== undefined &&
-    (noObject || reading.temperatureC < 25 || reading.temperatureC > 45)
+    (reading.temperatureC < 25 || reading.temperatureC > 45)
   ) {
     unreliableFields.push('temperatureC');
   }

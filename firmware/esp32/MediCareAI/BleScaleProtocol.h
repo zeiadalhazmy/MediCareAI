@@ -797,14 +797,14 @@ inline const char* lifecycleStateName(ScaleLifecycleState state) {
   }
 }
 
-// Adaptive background BLE scan scheduler tuned for ESP32 Classic Wi-Fi + BLE coexistence.
-// Eliminates the old 11-second idle blind spot while leaving ~70% radio airtime free for Wi-Fi/MQTT TLS.
+// Adaptive background BLE scan scheduler tuned for ESP32 Classic Wi-Fi + BLE coexistence (P31).
+// Ultra-responsive during weight exams (3.15s cycle) while keeping Wi-Fi/MQTT TLS smooth in background.
 struct AdaptiveScanPolicy {
   static constexpr uint8_t ScanDurationSec = 3;
-  static constexpr uint32_t FastScanIntervalMs = 3500;       // 3s scan + 0.5s breather (boot/recovery/exam)
+  static constexpr uint32_t FastScanIntervalMs = 3150;       // 3s scan + 0.15s breather (boot/recovery/weight exam)
   static constexpr uint32_t BackgroundScanIntervalMs = 4500; // 3s scan + 1.5s breather (normal background)
-  static constexpr uint32_t DeepIdleScanIntervalMs = 6500;   // 3s scan + 3.5s breather (>180s unseen while idle)
-  static constexpr uint32_t FastBoostWindowMs = 45000;       // Fast scan window after boot or disconnect
+  static constexpr uint32_t DeepIdleScanIntervalMs = 8000;   // 3s scan + 5.0s breather (>180s unseen while idle)
+  static constexpr uint32_t FastBoostWindowMs = 60000;       // Fast scan window after boot or disconnect
   static constexpr uint32_t DeepIdleAfterMs = 180000;        // Relax duty slightly after 3 min unseen idle
 
   static uint32_t selectScanIntervalMs(uint32_t nowMs,
@@ -825,7 +825,7 @@ class ConnectionWatchdog {
   static constexpr uint32_t OpenGattTimeoutMs = 7000;
   static constexpr uint32_t DiscoveryTimeoutMs = 6000;
   static constexpr uint32_t SubscribeTimeoutMs = 4000;
-  static constexpr uint32_t CleanDisconnectRetryMs = 800; // Fast recovery after normal scale sleep/disconnect
+  static constexpr uint32_t CleanDisconnectRetryMs = 400; // Fast recovery after normal scale sleep/disconnect
   static constexpr uint32_t BaseBackoffMs = 1500;         // Adaptive failure backoff: 1.5s -> 3s -> 6s -> 12s
   static constexpr uint32_t MaxBackoffMs = 12000;
 

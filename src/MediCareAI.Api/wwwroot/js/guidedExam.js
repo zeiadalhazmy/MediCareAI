@@ -86,6 +86,15 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
   let disconnected = false;
   let lastScaleConnected = null;
   let waitingForScaleConnect = false;
+  // P31: Buffer a fresh hardware-confirmed stable weight reading if the user steps onto the scale
+  // while Yaraani is still speaking the weight instruction, so they NEVER have to step on twice!
+  let pendingStableWeightReading = null;
+  // P31: Decouple mandatory HW-511 gating from MLX90614 surface temperature while preserving
+  // honesty for uncorroborated warm targets via explicit user confirmation when needed.
+  let userConfirmedTempPlacement = false;
+  let pendingUnconfirmedTempC = null;
+  let awaitingTempConfirmation = false;
+  let tempConfirmPrompted = false;
   let timedOut = false;
   let timeoutAnnounced = false;
   let lastObservedUnstable = new Set();
@@ -110,6 +119,10 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     positioningPausedTemp = false;
     lastPosVoiceCueText = null;
     posFaultNotified = false;
+    pendingStableWeightReading = null;
+    pendingUnconfirmedTempC = null;
+    awaitingTempConfirmation = false;
+    tempConfirmPrompted = false;
   }
 
   function tryEmitPositioningCue(text, nowMs) {
@@ -154,6 +167,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     disconnected = false;
     lastScaleConnected = null;
     waitingForScaleConnect = false;
+    userConfirmedTempPlacement = false;
     timedOut = false;
     timeoutAnnounced = false;
     skippedSteps = new Set();
@@ -248,11 +262,14 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     const next = Boolean(speaking);
     if (instructionSpeaking && !next) {
       // Instruction finished playing: anchor the acquisition floor to nowMs so any delayed
-      // sensor reading captured while Yaraani was speaking can NEVER complete this step.
+      // sensor reading captured while Yaraani was speaking can NEVER complete this step,
+      // EXCEPT preserve any fresh hardware-confirmed stable weight captured while speaking!
+      const preservedWeight = pendingStableWeightReading;
       stepStartedAt = nowMs;
       lastCueAt = nowMs;
       acquisitionFloorTsMs = Math.max(acquisitionFloorTsMs, nowMs);
       clearStepWindows();
+      pendingStableWeightReading = preservedWeight;
     }
     instructionSpeaking = next;
   }
@@ -420,15 +437,53 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       readingTsMs >= acquisitionFloorTsMs &&
       readingTsMs >= lastReadingTsMs;
 
-    // Never skip or advance a step while Yaraani is still speaking the current step instruction.
+    // Never skip or advance presence/temperature/pulse while Yaraani is still speaking the step instruction.
     // Mark incoming reading IDs as observed so stale mid-speech frames don't retroactively skip steps.
+    // P31: For hardware-confirmed stable BLE scale weights (weightStable === true) arriving during the
+    // weight step instruction, buffer the reading instead of discarding it so the user NEVER has to
+    // step off and step back on a second time!
     if (instructionSpeaking) {
       if (belongs && isFreshChronological) {
+        if (current.key === 'weight') {
+          const w = Number(r.weightKg);
+          if (Number.isFinite(w) && w >= 2 && w <= 300 && r.weightStable === true) {
+            pendingStableWeightReading = r;
+          }
+        }
         lastReadingId = idKey;
         lastReadingTsMs = readingTsMs;
         recordSeenId(idKey);
       }
       return null;
+    }
+
+    // Drain any hardware-confirmed stable weight captured while the weight instruction was playing!
+    if (current.key === 'weight' && pendingStableWeightReading) {
+      const buffered = pendingStableWeightReading;
+      pendingStableWeightReading = null;
+      const w = Number(buffered.weightKg);
+      if (Number.isFinite(w) && w >= 2 && w <= 300 && buffered.weightStable === true) {
+        results.weightKg = Math.round(w * 100) / 100;
+        const bc = buffered.bodyComposition && typeof buffered.bodyComposition === 'object' ? buffered.bodyComposition : null;
+        const cycleMatch =
+          !buffered.measurementCycleId ||
+          !bc?.measurementCycleId ||
+          buffered.measurementCycleId === bc.measurementCycleId;
+        if (bc && bc.source === 'ble_scale_sig_181b' && cycleMatch) {
+          results.bodyComposition = bc;
+        } else {
+          delete results.bodyComposition;
+        }
+        step += 1;
+        clearStepWindows();
+        timedOut = false;
+        timeoutAnnounced = false;
+        stepStartedAt = nowMs;
+        acquisitionFloorTsMs = nowMs;
+        if (step === activeSteps.length) {
+          return cue('complete', 'تم القياس بنجاح. جارٍ إنهاء الفحص وقراءة النتائج.', nowMs);
+        }
+      }
     }
 
     if (belongs && isFreshChronological) {
@@ -439,6 +494,7 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
 
       let stepCompleted = false;
       let pendingPositioningCue = null;
+      let pendingSeedTempC = null;
 
       const rawPosStatus =
         typeof r.positioningStatus === 'string' ? r.positioningStatus.trim().toLowerCase() : null;
@@ -455,6 +511,15 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
           if (presenceConsecutive >= 2) {
             stepCompleted = true;
           }
+        } else if (
+          Number.isFinite(r.temperatureC) &&
+          !a.unreliableFields.includes('temperatureC')
+        ) {
+          // P31: HW-511 is an auxiliary cue, not a mandatory blocker. If MLX90614 itself detects a
+          // valid target departure from room baseline during an active temperature exam, advance
+          // smoothly into the temperature step and preserve this sample.
+          stepCompleted = true;
+          pendingSeedTempC = r.temperatureC;
         } else {
           presenceConsecutive = 0;
           if (rawPosStatus === 'too_close' || rawPosStatus === 'too_far' || rawPosStatus === 'unstable') {
@@ -468,21 +533,31 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         }
       } else if (current.key === 'temperature') {
         // Complementary HC-SR04 positioning pause/resume during temperature acquisition ONLY:
-        // - If HW-511 is NOT locked (objectDetected !== true) and HC-SR04 reports out-of-position,
-        //   OR if HC-SR04 sees a nearby out-of-position target (<= 1000 mm, e.g. too_close/too_far/unstable),
-        //   pause temp stability window (without cancelling exam) and emit a short Arabic cue.
-        // - If HW-511 IS locked on a valid skin target while HC-SR04 sees distant room background
-        //   (> 1000 mm, e.g. off-axis bench mount), NEVER block MLX90614 acquisition!
-        // - If HC-SR04 is unavailable/unknown/sensor_fault, fall back seamlessly to HW-511 + MLX90614.
+        // - MLX90614 requires the hand/target to be close (2-4 cm), which is inside HC-SR04's
+        //   <150 mm body-range band ("too_close") or off-axis ("no_target" / >1000 mm background).
+        //   HW-511 is auxiliary (not mandatory); NEVER block a valid MLX90614 reading when the hand
+        //   is close at the IR sensor or HC-SR04 sees a distant room wall!
+        // - Only pause for mid-range too_far (<= 1000 mm) or unstable when user leans away mid-measure,
+        //   and never block pulse or weight steps on HC-SR04 or HW-511!
         const distNum = Number(r.distanceMm);
+        const hasValidTempReading =
+          Number.isFinite(r.temperatureC) &&
+          !a.unreliableFields.includes('temperatureC');
         const isDistantBackground =
-          r.objectDetected === true &&
+          (r.objectDetected === true || hasValidTempReading) &&
           (rawPosStatus === 'too_far' || rawPosStatus === 'no_target') &&
           (r.distanceMm == null || (Number.isFinite(distNum) && distNum > 1000));
-        const shouldPauseForPositioning = isActionableOutOfPosition && !isDistantBackground;
+        const isCloseHandAtIrSensor =
+          (r.objectDetected === true || hasValidTempReading) &&
+          hasValidTempReading &&
+          rawPosStatus === 'too_close';
+        const shouldPauseForPositioning =
+          isActionableOutOfPosition && !isDistantBackground && !isCloseHandAtIrSensor;
 
         if (shouldPauseForPositioning) {
           tempSamples = [];
+          pendingUnconfirmedTempC = null;
+          awaitingTempConfirmation = false;
           positioningPausedTemp = true;
           const g = formatPositioningGuidanceAr(r);
           pendingPositioningCue = tryEmitPositioningCue(g?.voiceCue, nowMs);
@@ -500,17 +575,39 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
             positioningPausedTemp = false;
           }
 
-          const tempValid =
-            r.objectDetected === true &&
-            Number.isFinite(r.temperatureC) &&
-            !a.unreliableFields.includes('temperatureC');
-          if (tempValid) {
+          if (hasValidTempReading) {
             if (pushStableSample(tempSamples, r.temperatureC, 1.5)) {
-              results.temperatureC = tempSamples.at(-1);
-              stepCompleted = true;
+              const candidateTemp = tempSamples.at(-1);
+              // HW-511 (objectDetected), HC-SR04 (in_range), or explicit user confirmation
+              // corroborates that the target is the user's hand rather than an accidental warm object.
+              const corroborated =
+                r.objectDetected === true ||
+                rawPosStatus === 'in_range' ||
+                userConfirmedTempPlacement === true;
+              if (corroborated) {
+                results.temperatureC = candidateTemp;
+                pendingUnconfirmedTempC = null;
+                awaitingTempConfirmation = false;
+                stepCompleted = true;
+              } else {
+                pendingUnconfirmedTempC = candidateTemp;
+                awaitingTempConfirmation = true;
+                if (!tempConfirmPrompted) {
+                  tempConfirmPrompted = true;
+                  pendingPositioningCue = {
+                    key: 'temp_confirm',
+                    text: 'رصدت قراءة حرارة سطح مستقرة، لكن حساس الأجسام المساعد لم يؤكد التموضع. إذا كانت يدك أمام حساس الحرارة الآن قل نعم أو جاهز للتأكيد.',
+                    sessionId,
+                    scope,
+                  };
+                }
+              }
             }
           } else {
             tempSamples = [];
+            pendingUnconfirmedTempC = null;
+            awaitingTempConfirmation = false;
+            tempConfirmPrompted = false;
           }
         }
       } else if (current.key === 'pulse') {
@@ -570,6 +667,9 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
       if (stepCompleted) {
         step += 1;
         clearStepWindows();
+        if (pendingSeedTempC != null && activeSteps[step]?.key === 'temperature') {
+          tempSamples.push(pendingSeedTempC);
+        }
         timedOut = false;
         timeoutAnnounced = false;
         stepStartedAt = nowMs;
@@ -713,6 +813,9 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
         status: lastPositioningStatus,
         pausedForPositioning: positioningPausedTemp,
       },
+      awaitingTempConfirmation,
+      pendingUnconfirmedTempC,
+      userConfirmedTempPlacement,
       timedOut,
       partialResultsAvailable: acceptedCount > 0 && acceptedCount < reqFields.length,
       completionStatus:
@@ -742,12 +845,56 @@ export function createGuidedExamController({ cooldownMs = 25000, stepTimeoutMs =
     };
   }
 
+  function confirmUserReady(nowMs = Date.now()) {
+    if (!sessionId || disconnected || step >= activeSteps.length) return null;
+    const current = activeSteps[step];
+    userConfirmedTempPlacement = true;
+    if (current.key === 'presence') {
+      step += 1;
+      clearStepWindows();
+      stepStartedAt = nowMs;
+      timedOut = false;
+      timeoutAnnounced = false;
+      const nextDef = activeSteps[step];
+      return nextDef ? cue(nextDef.key, nextDef.text, nowMs) : null;
+    }
+    if (current.key === 'temperature' && pendingUnconfirmedTempC != null) {
+      results.temperatureC = pendingUnconfirmedTempC;
+      step += 1;
+      clearStepWindows();
+      stepStartedAt = nowMs;
+      timedOut = false;
+      timeoutAnnounced = false;
+      if (step >= activeSteps.length) {
+        return cue('complete', 'تم القياس بنجاح. جارٍ إنهاء الفحص وقراءة النتائج.', nowMs);
+      }
+      const nextStepDef = activeSteps[step];
+      const nextScaleSleeping = nextStepDef.key === 'weight' && lastScaleConnected === false && Boolean(nextStepDef.waitingScaleText);
+      waitingForScaleConnect = nextScaleSleeping;
+      return cue(nextStepDef.key, nextScaleSleeping ? nextStepDef.waitingScaleText : nextStepDef.text, nowMs);
+    }
+    return null;
+  }
+
+  function rejectTempConfirmation(nowMs = Date.now()) {
+    if (!sessionId || disconnected || step >= activeSteps.length) return null;
+    userConfirmedTempPlacement = false;
+    pendingUnconfirmedTempC = null;
+    awaitingTempConfirmation = false;
+    tempConfirmPrompted = false;
+    tempSamples = [];
+    stepStartedAt = nowMs;
+    return cue('temperature', 'حسنًا، لم تُعتمد القراءة. ضع يدك أمام حساس الحرارة ثم قل جاهز عند الاستعداد.', nowMs);
+  }
+
   return {
     reset,
     setScope,
     hydrateFromSnapshot,
     getScope: () => scope,
     setInstructionSpeaking,
+    confirmUserReady,
+    rejectTempConfirmation,
     retryStep,
     skipStep,
     evaluate,

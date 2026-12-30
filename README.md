@@ -145,13 +145,14 @@ python scripts/conversation_memory_smoke.py $dll
 
 ---
 
-## 5. الوثائق والتقارير المرجعية (P30 & P30-D01 Final Delivery)
+## 5. الوثائق والتقارير المرجعية (P30 · P30-D01 · P31 Final Delivery)
 
+- **تقرير الإصلاحات الميدانية الحرجة والقبول النهائي (P31 — `COM5 0.16.6-p31-sensor`):** [`docs/P31-REAL-WORLD-PRODUCT-FIXES-REPORT.md`](docs/P31-REAL-WORLD-PRODUCT-FIXES-REPORT.md)
 - **الدليل الهندسي والتعليمي الشامل (HTML عربي RTL يعمل محليًا بدون إنترنت):** [`Yaraani-Project-Guide.html`](Yaraani-Project-Guide.html)
 - **عارض المخططات الهندسية النهائية (HTML تفاعلي بدون إنترنت + 7 مخططات بأسلوب Fritzing بصيغ `Draw.io` / `SVG` / `PNG` / `A3 PDF`):** [`Yaraani-Engineering-Diagrams.html`](Yaraani-Engineering-Diagrams.html) · [`docs/diagrams/`](docs/diagrams/) · [`كتيّب الطباعة A3 PDF`](docs/diagrams/Yaraani-All-Engineering-Diagrams-A3.pdf)
 - **التوثيق النهائي للعتاد والتوصيلات والخرائط والسلامة الكهربائية:** [`docs/P30-HARDWARE-DOCUMENTATION.md`](docs/P30-HARDWARE-DOCUMENTATION.md)
 - **دليل التثبيت والتشغيل والمستخدم والمسؤول باللقطات الحقيقية:** [`docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md`](docs/P30-INSTALLATION-OPERATIONS-AND-GUIDES.md)
 - **سيناريو العرض الجامعي وبنك أسئلة المناقشة:** [`docs/P30-UNIVERSITY-PRESENTATION-AND-QA.md`](docs/P30-UNIVERSITY-PRESENTATION-AND-QA.md)
 - **التقرير النهائي لتسليم المنتج (P30):** [`docs/P30-FINAL-DELIVERY-REPORT.md`](docs/P30-FINAL-DELIVERY-REPORT.md)
-- **تقارير القبول الميداني الأخيرة:** [`P28` (اختبار 31 دقيقة + فحص 4/4)](docs/P28-END-TO-END-PRODUCT-VALIDATION-REPORT.md)، [`P29` (تجربة المنتج)](docs/P29-FINAL-PRODUCT-UX-REPORT.md)، [`P29-HW-01` (السماعتين والليدات الأربعة)](docs/P29-HW-01-DUAL-SPEAKER-QUAD-LED-ACCEPTANCE.md)، [`P27-B10` (النطق التدريجي)](docs/P27-B10-NATURAL-ARABIC-VOICE-REPORT.md).
+- **تقارير القبول الميداني السابقة:** [`P28` (اختبار 31 دقيقة + فحص 4/4)](docs/P28-END-TO-END-PRODUCT-VALIDATION-REPORT.md)، [`P29` (تجربة المنتج)](docs/P29-FINAL-PRODUCT-UX-REPORT.md)، [`P29-HW-01` (السماعتين والليدات الأربعة)](docs/P29-HW-01-DUAL-SPEAKER-QUAD-LED-ACCEPTANCE.md)، [`P27-B10` (النطق التدريجي)](docs/P27-B10-NATURAL-ARABIC-VOICE-REPORT.md).
 - **ترخيص المكونات المحلية:** [`src/MediCareAI.Api/wwwroot/vendor/SIGNALR-NOTICE.md`](src/MediCareAI.Api/wwwroot/vendor/SIGNALR-NOTICE.md)، [`src/MediCareAI.Api/wwwroot/vendor/THREE-LICENSE.txt`](src/MediCareAI.Api/wwwroot/vendor/THREE-LICENSE.txt)، [`src/MediCareAI.Api/wwwroot/models/YARAANI-MODEL-PROVENANCE.md`](src/MediCareAI.Api/wwwroot/models/YARAANI-MODEL-PROVENANCE.md).

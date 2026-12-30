@@ -216,10 +216,9 @@ public static class SessionContextEvaluator
         if (includeWeight && latest.WeightKg is null) missing.Add("weightKg");
         if (includeTemp && latest.ObjectDetected is null) missing.Add("objectDetected");
 
-        var noObject = latest.ObjectDetected == false;
-        // HW-511 binary IR presence gates non-contact MLX90614 surface temperature ONLY.
-        // MAX30100 finger pulse oximeter and BLE scale are physically independent.
-        if (includeTemp && latest.TemperatureC is not null && (noObject || latest.TemperatureC < 25m || latest.TemperatureC > 45m))
+        // HW-511 binary IR presence is an auxiliary positioning cue (never a mandatory hard blocker).
+        // MLX90614 surface temperature, MAX30100 pulse/SpO2, and BLE scale are validated independently.
+        if (includeTemp && latest.TemperatureC is not null && (latest.TemperatureC < 25m || latest.TemperatureC > 45m))
             unreliable.Add("temperatureC");
         if (includeHr && latest.HeartRateBpm is not null && (latest.HeartRateBpm < 30 || latest.HeartRateBpm > 220))
             unreliable.Add("heartRateBpm");
@@ -299,8 +298,9 @@ public static class ExamResultSnapshotEvaluator
             // Out-of-scope sensor fields are never promoted into accepted or confirmed examination results.
             if (includeTemp)
             {
-                // Surface temperature requires MLX90614 plausibility AND binary IR presence (HW-511).
-                if (r.TemperatureC is >= 25m and <= 45m && r.ObjectDetected == true)
+                // Surface temperature relies on MLX90614 plausibility and consecutive stability;
+                // HW-511 (ObjectDetected) is kept as honest auxiliary telemetry rather than an exclusive blocker.
+                if (r.TemperatureC is >= 25m and <= 45m)
                 {
                     var rounded = Math.Round(r.TemperatureC.Value, 1, MidpointRounding.AwayFromZero);
                     var metric = new CapturedMetric(rounded, r.Id, r.ReceivedAtUtc, "single_reading", "°C", "mlx90614", "direct_measurement");

@@ -548,8 +548,8 @@
             <ul>
               <li><strong>الشريحة وMAC:</strong> <code>ESP32-D0WDQ6 (rev v1.1)</code> · <code>f8:b3:b7:74:aa:10</code></li>
               <li><strong>التقسيم (Partition):</strong> <code>min_spiffs</code> (لاستيعاب Wi-Fi TLS + BLE + MQTT).</li>
-              <li><strong>البرمجية الثابتة:</strong> <code>0.16.0-p27b07-sensor</code></li>
-              <li><strong>المسؤوليات:</strong> قراءة MLX90614 وMAX30100 (أولوية زمنية صارمة <code>maxPulseGap &le; 24 ms</code>)، وHW-511، وHC-SR04 (عبر ISR)، والبحث التلقائي والاتصال بالميزان <code>IF_B2A</code>، وإرسال القراءات عبر <strong>MQTT TLS 8883</strong> والنبض عبر HTTPS.</li>
+              <li><strong>البرمجية الثابتة:</strong> <code>0.16.6-p31-sensor</code> (Flash <code>88%</code> · DRAM <code>18%</code>)</li>
+              <li><strong>المسؤوليات:</strong> قراءة MLX90614 (كل <code>500 ms</code> باستقلالية تامة عن <code>HW-511</code> مع خط أساس ديناميكي للغرفة) وMAX30100 (أولوية زمنية صارمة <code>maxPulseGap &le; 24 ms</code>)، وHW-511 كإشارة مساعدة، وHC-SR04 (عبر ISR)، والبحث التكيّفي المستهدف <code>0xFFF0</code> والاتصال السريع بالميزان <code>IF_B2A</code> (<code>0.38 s</code> اكتشاف · <code>1.26 s</code> اتصال)، وإرسال القراءات عبر <strong>MQTT TLS 8883</strong> والنبض عبر HTTPS.</li>
             </ul>
           </div>
           <div class="mini-card">

@@ -43,6 +43,7 @@ constexpr Indicators::BuzzerMode BuzzerType = Indicators::BuzzerMode::Active;
 constexpr bool BuzzerActiveHigh = true;
 
 constexpr uint32_t ReportMs = 1000;
+constexpr uint32_t SurfaceSampleMs = 500;
 constexpr uint32_t DiagnosticMs = 2000;
 constexpr uint32_t MaxPulseServiceGapMs = 120;
 constexpr uint32_t DistanceTriggerMs = 120;
@@ -56,6 +57,7 @@ bool pulseReady = false;
 bool objectDetected = false;
 bool distanceSensorSeen = false;
 uint32_t lastReportAt = 0;
+uint32_t lastSurfaceSampleAt = 0;
 uint32_t lastDiagnosticAt = 0;
 uint32_t lastPulseServiceAt = 0;
 uint32_t lastDistanceTriggerAt = 0;
@@ -242,9 +244,19 @@ void updateObject(uint32_t now) {
   const bool rawLow = digitalRead(Pins::Object) == LOW;
   if (rawLow && !hw511PrevRaw) ++hw511LowEdges;
   hw511PrevRaw = rawLow;
+  const bool prevDetected = objectDetected;
   objectDetected = objectFilter.update(rawLow, now);
-  // Never carry surface values from a previous target.
-  if (!objectDetected) surfaceFilter.clear();
+  // HW-511 is an independent auxiliary proximity signal: never wipe an active MLX90614
+  // measurement on every loop tick when HW-511 is idle. SurfaceFilter::observe() clears
+  // automatically when the target leaves MLX90614 or when no temperature exam is active.
+#ifdef MEDICARE_LAN_ENABLED
+  const bool allowIndependentSurface = Lan::isTemperatureExamActive();
+#else
+  const bool allowIndependentSurface = false;
+#endif
+  if (prevDetected && !objectDetected && !allowIndependentSurface) {
+    surfaceFilter.clear();
+  }
 }
 
 // Read a single MAX30100 (0x57) register with I2C error status.
@@ -403,7 +415,12 @@ void reportSensors(uint32_t now) {
                                surface >= 0.0 && surface <= 60.0;
   float filteredSurface = NAN;
   if (temperatureReady) {
-    surfaceFilter.observe(objectDetected, ambient, surface);
+#ifdef MEDICARE_LAN_ENABLED
+    const bool allowIndependentSurface = Lan::isTemperatureExamActive();
+#else
+    const bool allowIndependentSurface = false;
+#endif
+    surfaceFilter.observe(objectDetected, ambient, surface, allowIndependentSurface);
   } else {
     surfaceFilter.clear();
   }
@@ -623,10 +640,20 @@ void pollScaleSerialCommands() {
         const double ambC = temperatureReady ? mlx.readAmbientTempC() : NAN;
         SensorQuality::DistanceEstimate de{};
         distanceFilter.estimateDetailed(millis(), de);
-        Serial.printf("HW-511: pin27=%s rawDetected=%d debounced=%d lowEdges=%lu ambC=%.2f surfC=%.2f distMm=%d pos=%s\n",
+        float filtC = NAN;
+        const bool hasFilt = surfaceFilter.estimate(1.5f, filtC);
+        Serial.printf("HW-511: pin27=%s rawDetected=%d debounced=%d lowEdges=%lu ambC=%.2f surfC=%.2f baseC=%.2f(has=%d) filtC=%.2f(ok=%d) tempExam=%d distMm=%d pos=%s\n",
                       rawLow ? "LOW(active)" : "HIGH(idle)", rawLow ? 1 : 0,
                       objectDetected ? 1 : 0, static_cast<unsigned long>(hw511LowEdges),
-                      ambC, surfC, static_cast<int>(de.distanceMm),
+                      ambC, surfC,
+                      surfaceFilter.baselineC(), surfaceFilter.hasBaseline() ? 1 : 0,
+                      hasFilt ? filtC : NAN, hasFilt ? 1 : 0,
+#ifdef MEDICARE_LAN_ENABLED
+                      Lan::isTemperatureExamActive() ? 1 : 0,
+#else
+                      0,
+#endif
+                      static_cast<int>(de.distanceMm),
                       SensorQuality::positioningStatusName(de.positioningStatus));
       } else if (strcmp(serialCmdBuf, "dist status") == 0) {
         SensorQuality::DistanceEstimate de{};
@@ -678,6 +705,20 @@ void pollScaleSerialCommands() {
   }
 }
 
+void serviceSurfaceTemp(uint32_t now) {
+  if (!temperatureReady || !elapsed(now, lastSurfaceSampleAt, SurfaceSampleMs)) return;
+  lastSurfaceSampleAt = now;
+  const double ambient = mlx.readAmbientTempC();
+  const double surface = mlx.readObjectTempC();
+  servicePulse();
+#ifdef MEDICARE_LAN_ENABLED
+  const bool allowIndependentSurface = Lan::isTemperatureExamActive();
+#else
+  const bool allowIndependentSurface = false;
+#endif
+  surfaceFilter.observe(objectDetected, ambient, surface, allowIndependentSurface);
+}
+
 void loop() {
 #ifdef MEDICARE_LAN_ENABLED
   const uint32_t currentGeneration = Lan::generation();
@@ -692,6 +733,7 @@ void loop() {
   servicePulse();
   const uint32_t now = millis();
   serviceDistance(now);
+  serviceSurfaceTemp(now);
   updateIndicators(now);
   updateObject(now);
   if (elapsed(now, lastReportAt, ReportMs)) {

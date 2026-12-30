@@ -124,8 +124,10 @@ _AR_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670]")
 # Personal measurements, exam results, reminders, and arbitrary user replies are NEVER cached in shared RAM.
 ALLOWED_STATIC_TTS_PHRASES = frozenset({
     "مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي.",
+    "مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي. كيف أستطيع مساعدتك اليوم؟",
     "هل ترغب في إجراء فحص صحي، أم لديك مشكلة صحية تود الحديث عنها؟",
     "بالتأكيد، لنبدأ الفحص. سأرشدك خطوة بخطوة.",
+    "بالتأكيد، سأتحقق من اتصال الميزان.",
     "أنا يرعاني، رفيقك الصحي الذكي. نرعاك بين أهلك.",
     "اقترب من حساس الأجسام حتى يكتشف وجودك.",
     "تم رصد وجودك. وجّه الهدف أمام حساس الحرارة وابقَ ثابتًا قليلًا حتى أنتهي من القياس.",
@@ -133,13 +135,23 @@ ALLOWED_STATIC_TTS_PHRASES = frozenset({
     "ضع إصبعك برفق على حساس النبض وابقَ ثابتًا قليلًا حتى أنتهي من القياس.",
     "تم تثبيت النبض والأكسجين بنجاح. الآن قف بثبات على الميزان وانتظر حتى تستقر القراءة.",
     "تفضل بالوقوف على الميزان وانتظر حتى تستقر القراءة.",
+    "تفضل بالوقوف بثبات على الميزان وانتظر حتى تستقر القراءة.",
+    "الميزان في وضع الاستعداد؛ اضغط برفق على طرفه لإيقاظه وسأخبرك فور اتصاله، أو يمكنك تخطي الخطوة.",
+    "الآن خطوة الوزن، والميزان بانتظار الإيقاظ. اضغط برفق على طرف الميزان لإيقاظه فقط وانتظر ثانيةً حتى يتصل قبل الوقوف، أو يمكنك تخطي الخطوة إذا لم يكن متاحًا.",
     "تم اتصال الميزان الآن. تفضل بالوقوف بثبات حتى تستقر القراءة.",
+    "تم القياس بنجاح. جارٍ إنهاء الفحص وقراءة النتائج.",
+    "تم تخطي الخطوة المتبقية. جارٍ إنهاء الفحص وعرض النتائج المتاحة.",
     "حسنًا، لا بأس. أخبرني بما تشعر به أو أي سؤال صحي تود الحديث عنه.",
     "تم التراجع عن الأمر الصوتي.",
+    "تفضل، أستمع إليك.",
+    "ممتاز، أستقبل قراءة النبض والأكسجين الآن، أبقِ إصبعك ثابتًا لحظة.",
+    "ممتاز، أستقبل قراءة حرارة السطح الآن، ابقَ ثابتًا لحظة.",
+    "ممتاز، قف بثبات على الميزان حتى تستقر القراءة.",
     "ممتاز، الوضع مناسب للقياس",
     "اقترب قليلًا",
     "ابتعد قليلًا",
     "خلك ثابت لحظة",
+    "لا توجد نتيجة فحص مكتملة ومؤكدة في سجلك الصحي حتى الآن.",
 })
 
 # P27-B10: Compact, empirically verified selective Arabic pronunciation dictionary (applied ONLY
@@ -629,7 +641,7 @@ class SpeechEngineState:
                 best_of=1,
                 temperature=0.0,
                 vad_filter=True,
-                vad_parameters={"min_silence_duration_ms": 380, "speech_pad_ms": 220},
+                vad_parameters={"min_silence_duration_ms": 320, "speech_pad_ms": 200},
                 condition_on_previous_text=False,
                 no_speech_threshold=0.6,
                 log_prob_threshold=-1.0,
@@ -656,14 +668,29 @@ class SpeechEngineState:
     def _warmup_tts_cache(self) -> None:
         if os.environ.get("MEDICARE_SILMA_SKIP_WARMUP", "false").lower() == "true":
             return
-        warmup_phrases = [
+        primary_warmup = [
+            "مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي. كيف أستطيع مساعدتك اليوم؟",
             "مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي.",
             "هل ترغب في إجراء فحص صحي، أم لديك مشكلة صحية تود الحديث عنها؟",
             "بالتأكيد، لنبدأ الفحص. سأرشدك خطوة بخطوة.",
+            "اقترب من حساس الأجسام حتى يكتشف وجودك.",
+        ]
+        secondary_warmup = [
+            "تم اتصال الميزان الآن. تفضل بالوقوف بثبات حتى تستقر القراءة.",
+            "تفضل بالوقوف على الميزان وانتظر حتى تستقر القراءة.",
+            "الآن خطوة الوزن، والميزان بانتظار الإيقاظ. اضغط برفق على طرف الميزان لإيقاظه فقط وانتظر ثانيةً حتى يتصل قبل الوقوف، أو يمكنك تخطي الخطوة إذا لم يكن متاحًا.",
+            "ضع إصبعك برفق على حساس النبض وابقَ ثابتًا قليلًا حتى أنتهي من القياس.",
+            "تم قياس حرارة السطح بنجاح. ضع إصبعك برفق على حساس النبض وابقَ ثابتًا قليلًا حتى أنتهي من القياس.",
+            "تم تثبيت النبض والأكسجين بنجاح. الآن قف بثبات على الميزان وانتظر حتى تستقر القراءة.",
+            "تم القياس بنجاح. جارٍ إنهاء الفحص وقراءة النتائج.",
             "أنا يرعاني، رفيقك الصحي الذكي. نرعاك بين أهلك.",
+            "ممتاز، الوضع مناسب للقياس",
+            "اقترب قليلًا",
+            "ابتعد قليلًا",
+            "خلك ثابت لحظة",
         ]
         t0 = time.perf_counter()
-        for phrase in warmup_phrases:
+        for phrase in primary_warmup:
             try:
                 self.synthesize(phrase, "ar")
             except Exception as exc:
@@ -673,6 +700,16 @@ class SpeechEngineState:
             f"[speech-worker] TTS warmup & Yaraani greeting RAM pre-cache ready in {(time.perf_counter() - t0) * 1000:.0f} ms",
             flush=True,
         )
+
+        def _bg_warm_secondary() -> None:
+            for phrase in secondary_warmup:
+                try:
+                    self.synthesize(phrase, "ar")
+                except Exception:
+                    break
+            print("[speech-worker] Background static exam prompt RAM cache ready", flush=True)
+
+        threading.Thread(target=_bg_warm_secondary, name="tts-static-warmup", daemon=True).start()
 
     def _infer_silma_fast(self, text: str, language: str) -> bytes:
         import torch

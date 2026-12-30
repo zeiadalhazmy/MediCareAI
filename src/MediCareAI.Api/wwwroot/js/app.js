@@ -64,10 +64,12 @@ import {
   createConfirmationGuard,
   detectOfferedExamScope,
   hasEmergencySymptoms,
+  isChoiceOfferText,
   isExamOfferText,
   isLikelyRobotEcho,
   isMeasurementQuery,
   normalizeArabic,
+  parseDirectHistoryQuery,
   parseVoiceCommand,
 } from './voiceCommands.js';
 import { createVoiceSocketClient } from './voiceSocket.js';
@@ -471,19 +473,30 @@ export function mountApp(root, deps = {}) {
   }
 
   let examOfferScope = 'full';
+  let choiceOfferExpiresAtMs = 0;
 
   function markExamOfferActive(nowMs = serverNowMs(), scope = 'full') {
     examOfferExpiresAtMs = nowMs + 45_000;
-    examOfferScope = scope === 'temperature' || scope === 'pulse' ? scope : 'full';
+    examOfferScope =
+      scope === 'temperature' || scope === 'pulse' || scope === 'weight' ? scope : 'full';
+  }
+
+  function markChoiceOfferActive(nowMs = serverNowMs()) {
+    choiceOfferExpiresAtMs = nowMs + 45_000;
   }
 
   function clearExamOffer() {
     examOfferExpiresAtMs = 0;
+    choiceOfferExpiresAtMs = 0;
     examOfferScope = 'full';
   }
 
   function isExamOfferActive(nowMs = serverNowMs()) {
     return examOfferExpiresAtMs > 0 && nowMs <= examOfferExpiresAtMs;
+  }
+
+  function isChoiceOfferActive(nowMs = serverNowMs()) {
+    return choiceOfferExpiresAtMs > 0 && nowMs <= choiceOfferExpiresAtMs;
   }
 
   function clearExamSpeakWatchdog() {
@@ -588,7 +601,51 @@ export function mountApp(root, deps = {}) {
     const u = String(userText ?? '').trim().slice(0, MAX_MESSAGE_LENGTH);
     const a = String(replyText ?? '').trim().slice(0, MAX_MESSAGE_LENGTH);
     if (!u || !a) return;
-    ephemeralVoiceHistory = [...ephemeralVoiceHistory, { role: 'user', content: u }, { role: 'assistant', content: a }].slice(-6);
+    ephemeralVoiceHistory = [...ephemeralVoiceHistory, { role: 'user', content: u }, { role: 'assistant', content: a }].slice(-10);
+  }
+
+  function buildDirectHistoryReplyAr(record, metric = 'all') {
+    if (!record) {
+      return 'لا توجد نتيجة فحص مكتملة ومؤكدة في سجلك الصحي حتى الآن.';
+    }
+    const tempVal = record.surfaceTemperatureC ?? record.temperatureC ?? null;
+    const hrVal = record.heartRateBpm ?? null;
+    const spo2Val = record.spo2Percent ?? null;
+    const weightVal = record.weightKg ?? null;
+    const bmiVal = record.bmi ?? null;
+
+    if (metric === 'weight') {
+      if (weightVal == null) {
+        return 'لم يُسجَّل وزن مؤكد في آخر فحص لديك. هل ترغب في قياس وزنك الآن؟';
+      }
+      const bmiPart = bmiVal != null ? `، ومؤشر كتلة الجسم ${Number(bmiVal).toFixed(1)}` : '';
+      return `وزنك في آخر فحص مؤكد كان ${Number(weightVal).toFixed(2)} كيلوغرام${bmiPart}.`;
+    }
+    if (metric === 'temperature') {
+      if (tempVal == null) {
+        return 'لم تُسجَّل حرارة سطح مؤكدة في آخر فحص لديك. هل ترغب في بدء قياس حرارة السطح الآن؟';
+      }
+      return `حرارة السطح التجريبية في آخر فحص مؤكد كانت ${Number(tempVal).toFixed(1)} درجة مئوية.`;
+    }
+    if (metric === 'pulse') {
+      const pParts = [];
+      if (hrVal != null) pParts.push(`معدل النبض ${Math.round(Number(hrVal))} نبضة في الدقيقة`);
+      if (spo2Val != null) pParts.push(`تشبع الأكسجين ${Math.round(Number(spo2Val))} بالمئة`);
+      if (pParts.length === 0) {
+        return 'لم تُسجَّل قراءة نبض أو أكسجين مؤكدة في آخر فحص لديك. هل ترغب في قياس النبض وتشبع الأكسجين الآن؟';
+      }
+      return `في آخر فحص مؤكد كان ${pParts.join('، و')}.`;
+    }
+    const parts = [];
+    if (tempVal != null) parts.push(`حرارة السطح ${Number(tempVal).toFixed(1)} درجة مئوية`);
+    if (hrVal != null) parts.push(`النبض ${Math.round(Number(hrVal))} نبضة في الدقيقة`);
+    if (spo2Val != null) parts.push(`الأكسجين ${Math.round(Number(spo2Val))} بالمئة`);
+    if (weightVal != null) parts.push(`الوزن ${Number(weightVal).toFixed(2)} كيلوغرام`);
+    if (bmiVal != null) parts.push(`مؤشر كتلة الجسم ${Number(bmiVal).toFixed(1)}`);
+    if (parts.length === 0) {
+      return 'لا توجد قياسات مؤكدة مكتملة في آخر فحص محفوظ.';
+    }
+    return `نتائج آخر فحص مؤكد لديك: ${parts.join('، و')}.`;
   }
 
   function buildActiveExamStatusReplyAr() {
@@ -1327,7 +1384,7 @@ export function mountApp(root, deps = {}) {
       ephemeralVoiceHistory = [
         ...ephemeralVoiceHistory,
         { role: 'assistant', content: narration.spokenText.slice(0, MAX_MESSAGE_LENGTH) },
-      ].slice(-6);
+      ].slice(-10);
 
       if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped && !state.voiceEmergencyActive) {
         // Do NOT display the full narration as spoken before playback actually begins;
@@ -1483,24 +1540,11 @@ export function mountApp(root, deps = {}) {
         syncVoiceSocketConfig();
       }
 
-      if (state.voiceAssistantActive && !state.voiceAssistantMuted && !state.voiceUserStopped) {
-        state.voiceExamStep = scope === 'weight' ? 'weight' : 'presence';
-        const introPhrase =
-          scope === 'weight'
-            ? 'بالتأكيد، سأتحقق من اتصال الميزان.'
-            : PRODUCT_IDENTITY.examStartPhraseAr;
-        speakVoiceAssistant(introPhrase, {
-          resumeAfter: false,
-          allowCloud: true,
-          priority: SPEECH_PRIORITY.COMMAND,
-          cacheable: true,
-          examRole: 'exam_intro',
-        });
-      } else {
-        // Voice paused/muted/consent-pending/unsupported: show clear visual step instructions immediately.
-        state.examVoiceCyclePhase = 'guiding';
-        processExamOrchestration();
-      }
+      // P31: Jump directly into Step 0 guidance (zero redundant 3.5-second intro turn!) so the
+      // user hears immediate, RAM-cached actionable guidance for the exact requested scope.
+      state.examVoiceCyclePhase = 'guiding';
+      state.voiceExamStep = scope === 'weight' ? 'weight' : scope === 'pulse' ? 'pulse' : 'presence';
+      processExamOrchestration();
     } finally {
       examStartInFlight = false;
     }
@@ -2022,6 +2066,8 @@ export function mountApp(root, deps = {}) {
       : null;
     if (productExperience && isExamOfferText(text)) {
       markExamOfferActive(serverNowMs(), detectOfferedExamScope(text) ?? 'full');
+    } else if (productExperience && isChoiceOfferText(text)) {
+      markChoiceOfferActive(serverNowMs());
     }
 
     if (state.voiceAssistantMuted) {
@@ -2455,6 +2501,7 @@ export function mountApp(root, deps = {}) {
           examActive: Boolean(actSess),
           currentStep: examProg?.stepKey ?? null,
           offerActive: isExamOfferActive(nowMs),
+          choiceOfferActive: isChoiceOfferActive(nowMs),
           lastOfferedScope: examOfferScope,
           lastRequestedScope: lastRequestedExamScope,
         });
@@ -2573,12 +2620,34 @@ export function mountApp(root, deps = {}) {
       return;
     }
     if (cmd?.type === 'exam_ready_ack' && actSess) {
-      const ackText = buildExamReadyAckReplyAr(examProg?.stepKey ?? null);
-      speakVoiceAssistant(ackText, {
-        resumeAfter: false,
-        allowCloud: productExperience,
-        priority: SPEECH_PRIORITY.COMMAND,
-      });
+      const confirmCue = typeof guidedExam.confirmUserReady === 'function'
+        ? guidedExam.confirmUserReady(Date.now())
+        : null;
+      const ackText = confirmCue?.text || buildExamReadyAckReplyAr(examProg?.stepKey ?? null);
+      if (confirmCue?.key === 'complete' && !finishingGuidedExam && actSess) {
+        void autoFinishGuidedExam(actSess, opEpoch);
+      } else {
+        speakVoiceAssistant(ackText, {
+          resumeAfter: false,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      }
+      render();
+      return;
+    }
+    if (actSess && examProg?.awaitingTempConfirmation && /^(لا|لأ|مش يدي|مو يدي|غلط|ارفض|لا تعتمد)/.test(trimmed)) {
+      const rejectCue = typeof guidedExam.rejectTempConfirmation === 'function'
+        ? guidedExam.rejectTempConfirmation(Date.now())
+        : null;
+      if (rejectCue?.text) {
+        speakVoiceAssistant(rejectCue.text, {
+          resumeAfter: true,
+          allowCloud: productExperience,
+          priority: SPEECH_PRIORITY.COMMAND,
+        });
+      }
+      render();
       return;
     }
     if (cmd?.type === 'correct_scope') {
@@ -2744,6 +2813,37 @@ export function mountApp(root, deps = {}) {
       state.showHistoricalResults = asksMeasurements;
     }
 
+    // P31: Zero-LLM fast path for direct historical confirmed-exam queries ("آخر فحص" / "كم كان وزني؟").
+    // Never starts a new exam and answers directly from authenticated server records (0 ms Groq latency!).
+    const directHist = !isUrgentTranscript && productExperience ? parseDirectHistoryQuery(trimmed) : null;
+    if (directHist && !activeSession()) {
+      let record = state.latestConfirmedExam;
+      if (typeof api.getLatestConfirmedExam === 'function') {
+        try {
+          const fresh = await api.getLatestConfirmedExam(dev?.deviceId ?? null);
+          if (destroyed || opEpoch !== authEpoch || modeSeq !== voiceModeSeq || turnSeq !== voiceTurnCounter) return;
+          if (fresh?.record) {
+            record = fresh.record;
+            state.latestConfirmedExam = fresh.record;
+            state.latestConfirmedExamStatus = 'available';
+          } else if (fresh && !fresh.record) {
+            record = null;
+          }
+        } catch {
+          // Keep existing cached record if transient fetch failed
+        }
+      }
+      const histReply = buildDirectHistoryReplyAr(record, directHist.metric);
+      rememberDeterministicAssistantTurn(trimmed, histReply);
+      speakVoiceAssistant(histReply, {
+        resumeAfter: true,
+        allowCloud: true,
+        priority: SPEECH_PRIORITY.USER_REPLY,
+        cacheable: false,
+      });
+      return;
+    }
+
     // When authenticated WSS /ws/voice is active in product mode, send directly over WSS
     // so AI reply + sentence-pipelined SILMA TTS WAV chunks stream back without HTTP round-trips.
     if (productExperience && voiceSocket.isConnected() && !isHybridAudioOwnerActive()) {
@@ -2780,11 +2880,13 @@ export function mountApp(root, deps = {}) {
         payload.externalAiConsent = Boolean(state.externalAiConsent);
       }
       let response;
+      let streamedStationResult = null;
       const usedContinueSummaryId = state.continueSummaryId ?? null;
       if (productExperience) {
         const controller = new AbortController();
         voiceRequest = controller;
-        if (isHybridAudioOwnerActive()) {
+        const hybridStation = isHybridAudioOwnerActive() ? getActiveRobotSpeakerStation() : null;
+        if (hybridStation) {
           setHybridTurnPaused(true);
           voiceSocket.setRobotBusy?.(true);
         } else {
@@ -2796,14 +2898,25 @@ export function mountApp(root, deps = {}) {
         try {
           const ctxSession = voiceContextSession({ allowHistoricalLookup: asksMeasurements });
           const hybridConversationId = ensureHybridConversationId();
-          response = await api.sendVoiceConversation({
+          const voiceTurnPayload = {
             sessionId: ctxSession?.id ?? null,
             message: trimmed,
             externalAiConsent: Boolean(state.voiceExternalAiConsent),
-            history: ephemeralVoiceHistory.slice(-6),
+            history: ephemeralVoiceHistory.slice(-10),
             continueSummaryId: usedContinueSummaryId,
             conversationId: hybridConversationId,
-          }, controller.signal);
+          };
+          // P31: Single overlapped server round-trip (Groq SSE -> pipelined SILMA TTS -> COM13)!
+          if (hybridStation && typeof api.sendStationVoiceTurn === 'function') {
+            const turnResult = await api.sendStationVoiceTurn(hybridStation.stationId, voiceTurnPayload, controller.signal);
+            response = turnResult?.response ?? turnResult;
+            streamedStationResult = turnResult?.stationSpeak ?? null;
+            if (turnResult?.metrics) {
+              refreshSpeechDiagnostics({ lastMetrics: turnResult.metrics });
+            }
+          } else {
+            response = await api.sendVoiceConversation(voiceTurnPayload, controller.signal);
+          }
         } finally {
           if (voiceRequest === controller) { voiceRequest = null; bargeIn.stop(); }
         }
@@ -2816,7 +2929,7 @@ export function mountApp(root, deps = {}) {
         ephemeralVoiceHistory = [...ephemeralVoiceHistory,
           { role: 'user', content: trimmed },
           { role: 'assistant', content: String(response.reply ?? '').slice(0, MAX_MESSAGE_LENGTH) }
-        ].slice(-6);
+        ].slice(-10);
         if (usedContinueSummaryId && state.continueSummaryId === usedContinueSummaryId) {
           state.continueSummaryId = null;
           state.continueSummaryTitle = null;
@@ -2840,9 +2953,44 @@ export function mountApp(root, deps = {}) {
         response.providerStatus === 'emergency_override';
       state.voiceEmergencyActive = Boolean(isEmergency);
       const spokenText = response.spokenReply || response.reply;
-      if (productExperience && !isEmergency && isExamOfferText(spokenText)) {
-        markExamOfferActive(serverNowMs(), detectOfferedExamScope(spokenText) ?? 'full');
+      if (productExperience && !isEmergency) {
+        if (isExamOfferText(spokenText)) {
+          markExamOfferActive(serverNowMs(), detectOfferedExamScope(spokenText) ?? 'full');
+        } else if (isChoiceOfferText(spokenText)) {
+          markChoiceOfferActive(serverNowMs());
+        }
       }
+
+      // If /stations/{id}/voice-turn ALREADY streamed & played the reply on COM13, finish cleanly without double-speaking!
+      if (streamedStationResult) {
+        lastSpokenAssistantText = String(spokenText ?? '');
+        state.voiceCaption = spokenText || state.voiceCaption;
+        voiceSocket.setRobotSpeaking?.(false);
+        voiceSocket.setRobotBusy?.(false);
+        setHybridTurnPaused(false);
+        if (streamedStationResult.delivered) {
+          finishVoiceSpeakingCycle(opEpoch, modeSeq, true, speakCycleSeq);
+          return;
+        }
+        if (streamedStationResult.fallbackToBrowser &&
+            (streamedStationResult.reason === 'audio_node_disconnected' || streamedStationResult.reason === 'audio_owner_web_client')) {
+          const st = getActiveRobotSpeakerStation();
+          if (st) {
+            state.stations = state.stations.map((s) =>
+              s.stationId === st.stationId
+                ? { ...s, activeAudioOwner: 'web_client', audioNodeSocketConnected: false, audioFallbackToBrowser: true }
+                : s,
+            );
+            syncPhysicalAudioRouting(opEpoch);
+          }
+          // Fall through to speakVoiceAssistant for seamless browser fallback
+        } else {
+          state.voiceAssistantError = 'الصوت غير متاح مؤقتًا على الروبوت. الرد ظاهر نصيًا؛ يمكنك المتابعة.';
+          finishVoiceSpeakingCycle(opEpoch, modeSeq, true, speakCycleSeq);
+          return;
+        }
+      }
+
       speakVoiceAssistant(spokenText, {
         resumeAfter: true,
         allowCloud: productExperience && !isEmergency,
@@ -2957,7 +3105,7 @@ export function mountApp(root, deps = {}) {
             ephemeralVoiceHistory = [
               ...ephemeralVoiceHistory,
               { role: 'user', content: cleaned.slice(0, MAX_MESSAGE_LENGTH) },
-            ].slice(-6);
+            ].slice(-10);
           }
           coordinator.noteUserActivity(serverNowMs());
           state.voiceInterimTranscript = '';
@@ -2969,8 +3117,12 @@ export function mountApp(root, deps = {}) {
           const replyText = msg.spokenReply || msg.reply || '';
           if (replyText) {
             lastSpokenAssistantText = replyText;
-            if (!msg.isEmergency && isExamOfferText(replyText)) {
-              markExamOfferActive(serverNowMs(), detectOfferedExamScope(replyText) ?? 'full');
+            if (!msg.isEmergency) {
+              if (isExamOfferText(replyText)) {
+                markExamOfferActive(serverNowMs(), detectOfferedExamScope(replyText) ?? 'full');
+              } else if (isChoiceOfferText(replyText)) {
+                markChoiceOfferActive(serverNowMs());
+              }
             }
           }
           if (msg.examSnapshot && msg.examSnapshot.hasAnyAcceptedMeasurement) {
@@ -3331,15 +3483,21 @@ export function mountApp(root, deps = {}) {
       render();
 
       // 6. Auto-greet ONCE per authenticated session (independent of ESP32 connection state),
-      // unless we are explicitly starting/continuing a guided examination.
+      // unless the robot already delivered its automatic startup welcome or an exam is starting.
       const greetKey = 'medicare_voice_session_greeted';
-      const suppressGreeting = Boolean(skipGreeting || activeSession() || state.examVoiceCyclePhase === 'starting');
+      const suppressGreeting = Boolean(
+        skipGreeting ||
+        activeSession() ||
+        state.examVoiceCyclePhase === 'starting' ||
+        state.capabilities?.startupWelcomeSpoken,
+      );
       if (suppressGreeting) {
         writeSessionFlag(greetKey, '1');
       } else if (readSessionFlag(greetKey) !== '1') {
         writeSessionFlag(greetKey, '1');
         state.voiceExamStep = 'greeting';
         markExamOfferActive(serverNowMs());
+        markChoiceOfferActive(serverNowMs());
         speakVoiceAssistant(PRODUCT_IDENTITY.welcomeGreetingAr, {
           resumeAfter: true,
           allowCloud: true,
@@ -3705,6 +3863,14 @@ export function mountApp(root, deps = {}) {
           }).catch(() => undefined);
         }
         syncPhysicalAudioRouting(hubEpoch);
+        if (evt.state === 'startup_welcome') {
+          writeSessionFlag('medicare_voice_session_greeted', '1');
+          if (state.capabilities) state.capabilities = { ...state.capabilities, startupWelcomeSpoken: true };
+          if (evt.spokenCaption) {
+            lastSpokenAssistantText = evt.spokenCaption;
+            state.voiceCaption = evt.spokenCaption;
+          }
+        }
         if (productExperience && evt.activeAudioOwner === 'physical_device') {
           if (evt.state === 'listening') state.voiceAssistantStatus = 'listening';
           else if (evt.state === 'thinking') state.voiceAssistantStatus = 'thinking';

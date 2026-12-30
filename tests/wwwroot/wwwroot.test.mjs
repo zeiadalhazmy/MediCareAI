@@ -148,10 +148,10 @@ test('reliability: mirrors backend domain assessment for missing, unreliable, st
     },
     now,
   );
-  assert.equal(noObject.reliability, 'unreliable');
-  // HW-511 binary IR presence gates MLX90614 surface temperature ONLY; MAX30100 pulse/SpO2 are independent.
-  assert.deepEqual(noObject.unreliableFields, ['temperatureC']);
-  assert.match(noObject.reason ?? '', /عدم وجود جسم/);
+  // P31: HW-511 is an auxiliary positioning cue (no longer a mandatory hard blocker on MLX90614).
+  // Valid MLX90614, MAX30100, and BLE readings are evaluated on their own bounds.
+  assert.equal(noObject.reliability, 'simulation_ok');
+  assert.deepEqual(noObject.unreliableFields, []);
 
   const implausibleZero = assessReading(
     {
@@ -4517,4 +4517,131 @@ test('P29: 10 canonical robot visual states, no fake listening/phantom mouth, ze
   // 5. Design system tokens include keyboard :focus-visible and prefers-reduced-motion
   const tokensCss = fs.readFileSync(path.join(WWWROOT, 'css/tokens.css'), 'utf8');
   assert.ok(tokensCss.includes(':focus-visible') && tokensCss.includes('prefers-reduced-motion'));
+});
+
+test('P31: strict 5-way exam intent separation, weight offer fidelity, choice replies, independent sensors, and mid-speech stable weight buffering', async () => {
+  const {
+    parseVoiceCommand,
+    parseDirectHistoryQuery,
+    detectOfferedExamScope,
+    isChoiceOfferText,
+  } = await import('../../src/MediCareAI.Api/wwwroot/js/voiceCommands.js');
+  const { createGuidedExamController } = await import('../../src/MediCareAI.Api/wwwroot/js/guidedExam.js');
+
+  // 1. Strict 5-way separation: single-metric requests NEVER upgrade to full; history queries NEVER start exams
+  assert.deepEqual(parseVoiceCommand('الوزن بس'), { type: 'start_exam', scope: 'weight', direct: true });
+  assert.deepEqual(parseVoiceCommand('أشتي أوزن'), { type: 'start_exam', scope: 'weight', direct: true });
+  assert.deepEqual(parseVoiceCommand('الحرارة فقط'), { type: 'start_exam', scope: 'temperature', direct: true });
+  assert.deepEqual(parseVoiceCommand('النبض فقط'), { type: 'start_exam', scope: 'pulse', direct: true });
+  assert.deepEqual(parseVoiceCommand('فحص شامل'), { type: 'start_exam', scope: 'full', direct: true });
+  assert.equal(parseVoiceCommand('كم كان وزني؟'), null, 'Historical weight query must NEVER start a new exam');
+  assert.deepEqual(parseDirectHistoryQuery('كم كان وزني؟'), { type: 'query_last_result', metric: 'weight' });
+  assert.deepEqual(parseDirectHistoryQuery('آخر فحص'), { type: 'query_last_result', metric: 'all' });
+  assert.equal(parseDirectHistoryQuery('هل تغير وزني عن المرة الماضية؟'), null, 'Trend comparison queries go to AI');
+
+  // 2. Weight offer fidelity & short choice disambiguation
+  assert.equal(detectOfferedExamScope('هل ترغب في قياس وزنك الآن؟'), 'weight');
+  assert.equal(isChoiceOfferText('هل ترغب في قياس الحرارة أم النبض؟'), true);
+  assert.deepEqual(
+    parseVoiceCommand('الوزن', { choiceOfferActive: true }),
+    { type: 'start_exam', scope: 'weight', direct: true },
+  );
+  assert.deepEqual(
+    parseVoiceCommand('الحرارة', { choiceOfferActive: true }),
+    { type: 'start_exam', scope: 'temperature', direct: true },
+  );
+  // Verify app.js markExamOfferActive preserves 'weight' instead of downgrading to 'full'
+  const appSrc = fs.readFileSync(path.join(WWWROOT, 'js/app.js'), 'utf8');
+  assert.ok(
+    appSrc.includes("scope === 'temperature' || scope === 'pulse' || scope === 'weight' ? scope : 'full'"),
+    'app.js markExamOfferActive must preserve weight offer scope',
+  );
+  assert.ok(appSrc.includes('sendStationVoiceTurn'), 'app.js must use streamed /stations/{id}/voice-turn in hybrid mode');
+  assert.ok(appSrc.includes('startupWelcomeSpoken'), 'app.js must suppress duplicate browser greeting when robot welcomed on startup');
+
+  // 3. Independent sensor examination:
+  //    a) Close palm (2-4 cm -> HC-SR04 too_close + HW-511 objectDetected=true + valid MLX90614) MUST NOT block temp!
+  //    b) Moving away from HW-511/HC-SR04 after temp locks preserves temperature and completes pulse & weight.
+  //    c) Hardware-confirmed stable weight arriving DURING instructionSpeaking is buffered (zero double step-on!).
+  const g = createGuidedExamController({ cooldownMs: 30000, stepTimeoutMs: 60000 });
+  const dev = { deviceId: 'esp32-medical-demo', active: true, connectionStatus: 'online', scaleConnected: true };
+  const sess = { id: 'sess-p31', deviceId: dev.deviceId, status: 'active', examScope: 'full' };
+  const iso = (ms) => new Date(ms).toISOString();
+  let t = 50000;
+
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: null, nowMs: t })?.key, 'presence');
+  t += 1000;
+  g.evaluate({ device: dev, session: sess, latestReading: { id: 'p31-1', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, positioningStatus: 'too_close', distanceMm: 40 }, nowMs: t });
+  t += 1000;
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: { id: 'p31-2', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, positioningStatus: 'too_close', distanceMm: 40 }, nowMs: t })?.key, 'temperature');
+  t += 1000;
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: { id: 'p31-3', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, temperatureC: 33.4, positioningStatus: 'too_close', distanceMm: 40 }, nowMs: t }), null);
+  t += 1000;
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: { id: 'p31-4', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: true, temperatureC: 33.5, positioningStatus: 'too_close', distanceMm: 40 }, nowMs: t })?.key, 'pulse');
+
+  // Move completely away from HW-511 & HC-SR04 -> pulse completes & preserves temperature
+  t += 1000;
+  g.evaluate({ device: dev, session: sess, latestReading: { id: 'p31-5', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: false, heartRateBpm: 72, spo2Percent: 98, positioningStatus: 'moving_away', distanceMm: 1600 }, nowMs: t });
+  t += 1000;
+  assert.equal(g.evaluate({ device: dev, session: sess, latestReading: { id: 'p31-6', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: false, heartRateBpm: 73, spo2Percent: 98, positioningStatus: 'no_target' }, nowMs: t })?.key, 'weight');
+
+  // Simulate user stepping onto scale WHILE weight instruction TTS is still playing!
+  g.setInstructionSpeaking(true, t);
+  t += 1000;
+  assert.equal(
+    g.evaluate({
+      device: dev,
+      session: sess,
+      latestReading: { id: 'p31-7', deviceId: dev.deviceId, sessionId: sess.id, receivedAtUtc: iso(t), objectDetected: false, weightKg: 59.55, weightStable: true },
+      nowMs: t,
+    }),
+    null,
+  );
+  // When TTS ends, buffered stable weight completes immediately without forcing a second step-on!
+  t += 500;
+  g.setInstructionSpeaking(false, t);
+  const doneCue = g.evaluate({ device: dev, session: sess, latestReading: null, nowMs: t });
+  assert.equal(doneCue?.key, 'complete');
+  assert.deepEqual(g.progress().results, { temperatureC: 33.5, heartRateBpm: 73, spo2Percent: 98, weightKg: 59.55 });
+
+  // 4. P31 HW-511 auxiliary-only & warm non-human object confirmation guard:
+  //    a) Hand in front of MLX90614 ONLY (objectDetected=false, distant background 2660 mm) advances
+  //       past presence, stabilizes, and requests explicit user confirmation (never silently trusts
+  //       an uncorroborated warm target without user confirmation!).
+  //    b) Rejecting confirmation discards a warm non-human object cleanly.
+  //    c) Confirming hand placement locks temperature and advances immediately to pulse.
+  const gIndep = createGuidedExamController({ cooldownMs: 30000, stepTimeoutMs: 60000 });
+  const sessIndep = { id: 'p31-indep-1', deviceId: dev.deviceId, status: 'active', examScope: 'full' };
+  t = 90000;
+  assert.equal(gIndep.evaluate({ device: dev, session: sessIndep, latestReading: null, nowMs: t })?.key, 'presence');
+  t += 1000;
+  // Hot non-human object (52 C) is rejected as unreliable and never advances presence
+  const hotRes = gIndep.evaluate({ device: dev, session: sessIndep, latestReading: { id: 'ind-hot', deviceId: dev.deviceId, sessionId: sessIndep.id, receivedAtUtc: iso(t), objectDetected: false, temperatureC: 52.0, positioningStatus: 'too_far', distanceMm: 2660 }, nowMs: t });
+  assert.notEqual(hotRes?.key, 'temperature');
+  assert.equal(gIndep.progress().currentStepKey, 'presence');
+  t += 1000;
+  // Warm target (34.2 C) without HW-511 advances presence -> temperature and seeds 1st sample
+  assert.equal(
+    gIndep.evaluate({ device: dev, session: sessIndep, latestReading: { id: 'ind-1', deviceId: dev.deviceId, sessionId: sessIndep.id, receivedAtUtc: iso(t), objectDetected: false, temperatureC: 34.2, positioningStatus: 'too_far', distanceMm: 2660 }, nowMs: t })?.key,
+    'temperature',
+  );
+  t += 1000;
+  // 2nd consistent sample without HW-511/HC-SR04/user confirmation -> asks user to confirm (does NOT silently commit!)
+  const confirmCue = gIndep.evaluate({ device: dev, session: sessIndep, latestReading: { id: 'ind-2', deviceId: dev.deviceId, sessionId: sessIndep.id, receivedAtUtc: iso(t), objectDetected: false, temperatureC: 34.3, positioningStatus: 'too_far', distanceMm: 2660 }, nowMs: t });
+  assert.equal(confirmCue?.key, 'temp_confirm');
+  assert.equal(gIndep.progress().awaitingTempConfirmation, true);
+  assert.equal(gIndep.progress().results.temperatureC, undefined);
+  // If it was a warm non-human object, rejecting clears it cleanly
+  const rejCue = gIndep.rejectTempConfirmation(t + 500);
+  assert.equal(rejCue?.key, 'temperature');
+  assert.equal(gIndep.progress().awaitingTempConfirmation, false);
+  // Now user places hand & confirms -> locks cleanly and moves to pulse
+  t += 1500;
+  gIndep.evaluate({ device: dev, session: sessIndep, latestReading: { id: 'ind-3', deviceId: dev.deviceId, sessionId: sessIndep.id, receivedAtUtc: iso(t), objectDetected: false, temperatureC: 33.8, positioningStatus: 'too_far', distanceMm: 2660 }, nowMs: t });
+  t += 1000;
+  const confirmCue2 = gIndep.evaluate({ device: dev, session: sessIndep, latestReading: { id: 'ind-4', deviceId: dev.deviceId, sessionId: sessIndep.id, receivedAtUtc: iso(t), objectDetected: false, temperatureC: 33.9, positioningStatus: 'too_far', distanceMm: 2660 }, nowMs: t });
+  assert.equal(confirmCue2?.key, 'temp_confirm');
+  const nextPulse = gIndep.confirmUserReady(t + 500);
+  assert.equal(nextPulse?.key, 'pulse');
+  assert.equal(gIndep.progress().results.temperatureC, 33.9);
 });

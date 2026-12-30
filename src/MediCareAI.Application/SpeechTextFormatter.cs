@@ -236,9 +236,12 @@ public static partial class SpeechTextFormatter
             var limit = result.Count == 0 ? firstMaxChars : maxSegmentChars;
             if (sentence.Length <= limit)
             {
-                // Merge tiny trailing fragments (< 24 chars) so SILMA never synthesizes a rushed mini-clip,
-                // EXCEPT keep Segment 0 compact so Time-To-First-Audio stays low.
-                if (result.Count > 1 && sentence.Length < 24 && result[^1].Length + 1 + sentence.Length <= maxSegmentChars)
+                // Merge ultra-short leading clause (< 28 chars, e.g. "مرحبًا بك، أنا يرعاني.") with the
+                // next clause when combined length stays compact (<= firstMaxChars + 40) so GPU lookahead
+                // synthesis of Segment 1 finishes before Segment 0 drains (zero inter-segment pause!).
+                if (result.Count == 1 && result[0].Length < 28 && result[0].Length + 1 + sentence.Length <= Math.Min(maxSegmentChars, firstMaxChars + 40))
+                    result[0] = result[0] + " " + sentence;
+                else if (result.Count > 1 && sentence.Length < 24 && result[^1].Length + 1 + sentence.Length <= maxSegmentChars)
                     result[^1] = result[^1] + " " + sentence;
                 else
                     result.Add(sentence);

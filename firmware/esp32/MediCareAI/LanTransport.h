@@ -57,6 +57,7 @@ static QueueHandle_t samples = nullptr;
 static std::atomic<uint32_t> sampleGeneration{0};
 static std::atomic<uint8_t> linkState{static_cast<uint8_t>(Indicators::NetworkState::Starting)};
 static std::atomic<bool> examActiveState{false};
+static std::atomic<bool> tempExamActiveState{false};
 static std::atomic<uint32_t> completedExamSeq{0};
 static std::atomic<bool> diagMlxReady{false};
 static std::atomic<bool> diagMaxReady{false};
@@ -91,9 +92,11 @@ inline Indicators::NetworkState networkState() {
   return static_cast<Indicators::NetworkState>(linkState.load());
 }
 inline bool examActive() { return examActiveState.load(); }
+inline bool isTemperatureExamActive() { return tempExamActiveState.load(); }
 inline uint32_t completedExamCount() { return completedExamSeq.load(); }
-constexpr uint32_t HeartbeatMs = 5000;
-constexpr uint32_t ScaleStateEventMinHeartbeatMs = 1000; // Instant push on scale state change without HTTPS flood
+constexpr uint32_t HeartbeatMs = 8000;                   // Idle heartbeat cadence (minimizes TLS heap fragmentation)
+constexpr uint32_t ActiveExamHeartbeatMs = 8000;         // Keep MQTT TLS open continuously during active exam
+constexpr uint32_t ScaleStateEventMinHeartbeatMs = 600;  // Fast push when scale connects/disconnects
 constexpr uint32_t PublishMs = 1000;
 constexpr uint32_t MqttIdleMs = 8000;
 constexpr uint32_t FreshSampleMs = 3000;
@@ -302,7 +305,7 @@ inline bool heartbeat(LanTlsClient& secure, HeartbeatResult& out) {
     JsonDocument hbReq;
     hbReq["nodeRole"] = "sensor";
     hbReq["stationId"] = STATION_ID;
-    hbReq["firmwareVersion"] = "0.16.0-p27b07-sensor";
+    hbReq["firmwareVersion"] = "0.16.6-p31-sensor";
     hbReq["scaleConnected"] = scaleSnap.connected;
     hbReq["scaleState"] = BleScale::lifecycleStateName(scaleSnap.lifecycleState);
     hbReq["scaleProtocol"] = BleScale::protocolName(scaleSnap.protocol);
@@ -489,8 +492,8 @@ inline String makePayload(const Sample& s, const String& session, const String& 
   doc["sessionId"] = session;
   doc["measurementId"] = id;
   doc["objectDetected"] = s.objectDetected;
-  // HW-511 is a separate reflective detector, not a medical contact check.
-  if (s.hasSurface && s.objectDetected) doc["temperatureC"] = s.surface;
+  // HW-511 is an independent auxiliary proximity detector; never suppress validated MLX90614 readings.
+  if (s.hasSurface) doc["temperatureC"] = s.surface;
   else doc["temperatureC"] = nullptr;
   // MAX30100 heart rate and SpO2 are validated and reported independently; never fabricate missing values.
   if (s.hasHeartRate) doc["heartRateBpm"] = static_cast<int>(lroundf(s.bpm));
@@ -616,6 +619,7 @@ inline void worker(void*) {
       sessionKnown = false;
       heartbeatAttempted = false;
       examActiveState.store(false);
+      tempExamActiveState.store(false);
       const Indicators::NetworkState st =
           (everConnected || due(millis(), workerStartedAt, StartupGraceMs))
               ? Indicators::NetworkState::ConnectionLost
@@ -637,6 +641,7 @@ inline void worker(void*) {
       sessionKnown = false;
       heartbeatAttempted = false;
       examActiveState.store(false);
+      tempExamActiveState.store(false);
       const Indicators::NetworkState st =
           (everConnected || due(loopNow, workerStartedAt, StartupGraceMs))
               ? Indicators::NetworkState::ConnectionLost
@@ -683,13 +688,15 @@ inline void worker(void*) {
          curProximityState == static_cast<uint8_t>(SensorQuality::PositioningStatus::NoTarget) ||
          curProximityState == static_cast<uint8_t>(SensorQuality::PositioningStatus::SensorFault));
     const bool retryPending = (consecutiveHbFailures > 0 && due(hbNow, heartbeatAt, kTransientRetryMs));
-    const bool periodicDue = due(hbNow, heartbeatAt, HeartbeatMs);
+    const uint32_t effectiveHeartbeatMs =
+        (sessionKnown && session.length() > 0) ? ActiveExamHeartbeatMs : HeartbeatMs;
+    const bool periodicDue = due(hbNow, heartbeatAt, effectiveHeartbeatMs);
     const bool rawHeartbeatDue =
         !heartbeatAttempted ||
         retryPending ||
         periodicDue ||
         (majorScaleChanged && due(hbNow, heartbeatAt, ScaleStateEventMinHeartbeatMs)) ||
-        (minorScaleChanged && due(hbNow, heartbeatAt, kMinorScaleStateMinHbMs)) ||
+        (minorScaleChanged && !(sessionKnown && session.length() > 0 && curScaleSnap.connected) && due(hbNow, heartbeatAt, kMinorScaleStateMinHbMs)) ||
         (idleProximityChanged && due(hbNow, heartbeatAt, kMinorScaleStateMinHbMs));
     // Avoid colliding a full RSA-2048 TLS handshake with active BLE GATT open/discovery/CCCD setup
     // on the shared 2.4 GHz radio + DRAM, bounded so heartbeats are never starved.
@@ -699,12 +706,19 @@ inline void worker(void*) {
     const bool deferForBleSetup =
         curScaleSnap.isMidConnectionSetup &&
         heartbeatAttempted &&
-        !due(hbNow, heartbeatAt, HeartbeatMs + kMaxBleSetupDeferMs);
+        !due(hbNow, heartbeatAt, effectiveHeartbeatMs + kMaxBleSetupDeferMs);
+    const bool deferForActiveScaleMeasure =
+        sessionKnown && session.length() > 0 &&
+        curScaleSnap.connected &&
+        !majorScaleChanged &&
+        (curScaleSnap.lifecycleState == BleScale::ScaleLifecycleState::Measuring ||
+         curScaleSnap.lifecycleState == BleScale::ScaleLifecycleState::StableMeasurement) &&
+        !due(hbNow, heartbeatAt, ActiveExamHeartbeatMs * 2);
     const bool deferForPendingStableWeight =
         sessionKnown && session.length() > 0 &&
         (pendingIsStableWeight || stableDelivery.hasPending()) &&
-        !due(hbNow, heartbeatAt, HeartbeatMs * 2);
-    if (rawHeartbeatDue && !deferForBleSetup && !deferForPendingStableWeight) {
+        !due(hbNow, heartbeatAt, ActiveExamHeartbeatMs * 2);
+    if (rawHeartbeatDue && !deferForBleSetup && !deferForActiveScaleMeasure && !deferForPendingStableWeight) {
       // Strictly release persistent MQTT TLS RAM (~42 KB) before opening HTTPS heartbeat TLS!
       mqtt.close();
       heartbeatAttempted = true;
@@ -735,8 +749,20 @@ inline void worker(void*) {
         } else {
           // Confirmed link loss or auth revocation: fail closed immediately.
           examActiveState.store(false);
+          tempExamActiveState.store(false);
           linkState.store(static_cast<uint8_t>(Indicators::NetworkState::ConnectionLost));
           mqtt.close();
+          if (!hb.authRejected &&
+              WiFi.status() == WL_CONNECTED &&
+              session.length() == 0 &&
+              consecutiveHbFailures >= 4 &&
+              ESP.getMaxAllocHeap() < 20000) {
+            Serial.printf("LAN heap fragmented (freeHeap=%u maxAlloc=%u); performing safe idle self-recovery restart\n",
+                          ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+            Serial.flush();
+            vTaskDelay(pdMS_TO_TICKS(200));
+            ESP.restart();
+          }
         }
       } else {
         everConnected = true;
@@ -771,6 +797,7 @@ inline void worker(void*) {
           BleScaleAdapter::setExamContext(sampleGeneration.load(), session.length() > 0, activeScope == "weight" || activeScope == "full");
         }
         examActiveState.store(session.length() > 0);
+        tempExamActiveState.store(session.length() > 0 && (activeScope == "temperature" || activeScope == "full"));
         const auto hbScale = BleScaleAdapter::snapshot();
         Serial.printf("LAN heartbeat OK; exam=%s scope=%s scale=%s(%s) freeHeap=%u maxAlloc=%u\n",
                       session.length() ? "active" : "none",

@@ -155,10 +155,11 @@ const FULL_EXAM_PATTERNS = [
   /(?:^|\s)(?:start|begin|open|run|do)\s+(?:an?\s+|the\s+|my\s+)?(?:health\s+|full\s+)?(?:exam|examination|session|checkup)(?=\s|$)/,
 ];
 
-// Targeted single-metric measurement requests REQUIRE an explicit measurement action verb
+// Targeted single-metric measurement requests REQUIRE an explicit measurement action verb or explicit scope-only cue ("الوزن بس" / "الحرارة فقط")
 // (never bare "أريد + حرارة" which would falsely match "أريد علاج السخونة" or "أريد أخفض الحرارة").
 const EXPLICIT_MEASURE_VERB =
-  /(?:^|\s)(?:قيس|اقيس|نقيس|قس|قياس|افحص|نفحص|فحص|اوزن|نوزن|وزن\s+نفسي|شيك|نشيك|(?:نبدا|ابدا)\s+ب(?:\S+)|اخذ\s+قياس|عمل\s+قياس|اعمل\s+قياس|سوي\s+قياس|ابدا\s+قياس|اشوف\s+وزني\s+(?:علي\s+|ب)الميزان|نشوف\s+وزني\s+(?:علي\s+|ب)الميزان|measure|weigh|check\s+(?:my|the)|test\s+(?:my|the))(?=\s|$)/;
+  /(?:^|\s)(?:قيس|اقيس|نقيس|قس|قياس|افحص|نفحص|فحص|اوزن|نوزن|وزن\s+نفسي|شيك|نشيك|(?:نبدا|ابدا)\s+ب(?:\S+)|اخذ\s+قياس|عمل\s+قياس|اعمل\s+قياس|سوي\s+قياس|ابدا\s+قياس|(?:اشوف|نشوف|شوف)\s+(?:وزني|حرارتي|نبضي|اكسجيني)|(?:اشتي|نشتي|ابغي|بغيت|ابي|بدي|اريد)\s+(?:اوزن|نوزن|الميزان)|measure|weigh|check\s+(?:my|the)|test\s+(?:my|the))(?=\s|$)/;
+const EXPLICIT_SCOPE_ONLY_SUFFIX = /(?:^|\s)(?:بس|فقط|لحاله|لحالها|لوحده|لوحدها|only)(?=\s|$)/;
 const TEMP_METRIC_NOUN =
   /(?:^|\s)(?:و|ب)?(?:الحراره|حراره|حرارتي|حراره\s+السطح|درجه\s+الحراره|السخونه|سخونتي|temperature|temp)(?=\s|$)/;
 const PULSE_METRIC_NOUN =
@@ -259,6 +260,46 @@ export function isExamOfferText(replyText) {
 }
 
 /**
+ * Detects whether the assistant just asked the user to choose among examination options
+ * (e.g. "هل ترغب في قياس الحرارة أم النبض؟" or the welcome greeting), allowing concise
+ * 1-3 word follow-up replies ("الوزن" / "الحرارة" / "النبض" / "شامل") to execute directly.
+ */
+export function isChoiceOfferText(replyText) {
+  const norm = normalizeArabic(replyText);
+  if (!norm) return false;
+  if (!EXAM_OFFER_CUE_PATTERN.test(norm)) return false;
+  return OFFER_DISJUNCTION_PATTERN.test(norm);
+}
+
+/**
+ * Identifies straightforward historical confirmed-exam lookups that can be answered
+ * deterministically from server health records (0 ms Groq LLM) without starting an exam.
+ * Returns null for trend/comparison/explanation queries ("هل تغير وزني؟", "ليش زاد وزني؟")
+ * so those continue through the AI assistant with full server comparison context.
+ */
+export function parseDirectHistoryQuery(rawText) {
+  const norm = normalizeArabic(rawText);
+  if (!norm) return null;
+  if (hasEmergencySymptoms(norm)) return null;
+  if (NON_MEASUREMENT_INTENT_PATTERN.test(norm)) return null;
+  // Let comparison / trend / explanation queries go to AI for rich narrative explanation
+  if (/(?:^|\s)(?:تغير|زاد|نزل|ارتفع|تحسن|مقارنه|قارن|فرق|الفرق|مقارن|لماذا|ليش|سبب|compare|changed|trend)(?=\s|$)/.test(norm)) {
+    return null;
+  }
+  if (!isMeasurementQuery(norm)) return null;
+  const wantsWeight = WEIGHT_METRIC_NOUN.test(norm);
+  const wantsTemp = TEMP_METRIC_NOUN.test(norm);
+  const wantsPulse = PULSE_METRIC_NOUN.test(norm);
+  const count = (wantsWeight ? 1 : 0) + (wantsTemp ? 1 : 0) + (wantsPulse ? 1 : 0);
+  if (count === 1) {
+    if (wantsWeight) return { type: 'query_last_result', metric: 'weight' };
+    if (wantsTemp) return { type: 'query_last_result', metric: 'temperature' };
+    if (wantsPulse) return { type: 'query_last_result', metric: 'pulse' };
+  }
+  return { type: 'query_last_result', metric: 'all' };
+}
+
+/**
  * Identifies queries asking about recorded/previous physiological measurements
  * (temperature, pulse, SpO2, weight, BMI) so historical confirmed exams and
  * server comparisons are attached without initiating a new sensor examination.
@@ -328,6 +369,7 @@ export function parseVoiceCommand(rawTranscript, ctx = {}) {
     examActive = false,
     currentStep = null,
     offerActive = false,
+    choiceOfferActive = false,
     lastOfferedScope = null,
     lastRequestedScope = null,
   } = ctx ?? {};
@@ -405,13 +447,16 @@ export function parseVoiceCommand(rawTranscript, ctx = {}) {
     if (CANCEL_EXAM_PATTERNS.some((re) => re.test(norm))) return { type: 'cancel_exam' };
     if (FINISH_EXAM_PATTERNS.some((re) => re.test(norm))) return { type: 'finish_exam' };
 
-    // Targeted single-metric or multi-metric measurement requests require an explicit measurement verb + metric noun
+    // Targeted single-metric or multi-metric measurement requests require an explicit measurement verb,
+    // an explicit scope-only cue ("الوزن بس" / "الحرارة فقط"), or a concise answer to an active choice prompt.
     const hasMeasureVerb = EXPLICIT_MEASURE_VERB.test(norm);
+    const hasScopeOnlyCue = wordCount <= 5 && EXPLICIT_SCOPE_ONLY_SUFFIX.test(norm);
+    const isShortChoiceReply = Boolean(choiceOfferActive) && wordCount <= 3 && !isMeasurementQuery(norm);
     const asksTemp = TEMP_METRIC_NOUN.test(norm);
     const asksPulse = PULSE_METRIC_NOUN.test(norm);
     const asksWeight = WEIGHT_METRIC_NOUN.test(norm);
     const requestedMetricGroups = (asksTemp ? 1 : 0) + (asksPulse ? 1 : 0) + (asksWeight ? 1 : 0);
-    if (hasMeasureVerb && requestedMetricGroups >= 1) {
+    if ((hasMeasureVerb || hasScopeOnlyCue || isShortChoiceReply) && requestedMetricGroups >= 1) {
       if (requestedMetricGroups >= 2) {
         return { type: 'start_exam', scope: 'full', direct: true };
       }
@@ -424,6 +469,10 @@ export function parseVoiceCommand(rawTranscript, ctx = {}) {
       if (asksPulse) {
         return { type: 'start_exam', scope: 'pulse', direct: true };
       }
+    }
+
+    if (isShortChoiceReply && /^(?:شامل|كامل|فحص\s+شامل|فحص\s+كامل|الفحص\s+الشامل)$/.test(norm)) {
+      return { type: 'start_exam', scope: 'full', direct: true };
     }
 
     if (wordCount <= 8 && FULL_EXAM_PATTERNS.some((re) => re.test(norm))) {

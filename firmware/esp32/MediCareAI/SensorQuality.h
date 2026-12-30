@@ -68,9 +68,14 @@ template <size_t N> class Window {
 };
 
 // MLX90614 surface temperature filter:
-// - Never converts surface temperature to core body temperature.
+// - Never converts surface temperature to core body temperature and never claims
+//   a temperature band alone proves human presence.
 // - Verifies both ambient (-10..60 C) and surface (0..60 C) plausibility to catch I2C NACK/0xFFFF faults.
-// - Clears immediately when target leaves binary IR sensor (never carries prior target values).
+// - HW-511 (objectDetected) acts as a helpful auxiliary proximity confirmation when aligned.
+// - During an active temperature-eligible exam step (allowIndependent == true), MLX90614 can also
+//   acquire independently when surfaceC departs meaningfully above the dynamically measured empty-room
+//   resting baseline (rejecting empty room & static pre-existing warm objects) and stays within basic
+//   non-extreme physical sensor plausibility (25..45 C), requiring 3 stable samples.
 // - Tolerates a single transient shared-I2C read glitch without wiping an established window;
 //   clears after 2 consecutive invalid reads.
 class SurfaceFilter {
@@ -80,21 +85,59 @@ class SurfaceFilter {
     consecutiveInvalid_ = 0;
   }
 
-  void observe(bool objectDetected, double ambientC, double surfaceC) {
-    if (!objectDetected) {
-      clear();
-      return;
-    }
+  void resetBaseline() {
+    hasBaseline_ = false;
+    baselineC_ = 0.0f;
+  }
+
+  bool hasBaseline() const { return hasBaseline_; }
+  float baselineC() const { return baselineC_; }
+
+  void observe(bool objectDetected, double ambientC, double surfaceC, bool allowIndependent = false) {
     const bool ambientOk = isfinite(ambientC) && ambientC >= -10.0 && ambientC <= 60.0;
     const bool surfaceOk = isfinite(surfaceC) && surfaceC >= 0.0 && surfaceC <= 60.0;
-    if (ambientOk && surfaceOk) {
-      consecutiveInvalid_ = 0;
-      window_.push(static_cast<float>(surfaceC));
-    } else {
+    if (!ambientOk || !surfaceOk) {
       ++consecutiveInvalid_;
       if (consecutiveInvalid_ >= 2) {
         clear();
       }
+      return;
+    }
+    consecutiveInvalid_ = 0;
+
+    // Continuously learn empty-room resting background while idle and HW-511 is clear.
+    // Guard against warm hand/object spikes before exam start (indoor empty background is
+    // near or below ambient, never significantly hotter than ambient), and freeze during exam.
+    if (!objectDetected && !allowIndependent) {
+      const float s = static_cast<float>(surfaceC);
+      if (!hasBaseline_) {
+        baselineC_ = (surfaceC <= ambientC + 1.5) ? s : static_cast<float>(ambientC);
+        hasBaseline_ = true;
+      } else if (surfaceC <= ambientC + 1.5) {
+        baselineC_ = baselineC_ * 0.9f + s * 0.1f;
+      }
+      clear();
+      return;
+    }
+
+    if (objectDetected) {
+      // Auxiliary HW-511 confirms close target presence right in front of the sensor.
+      window_.push(static_cast<float>(surfaceC));
+      return;
+    }
+
+    // Active temperature exam step without HW-511 alignment:
+    // Require clear positive departure above the dynamically measured empty-room baseline
+    // (never accepting empty room or pre-existing static warm objects) plus basic non-extreme
+    // prototype bounds (25..45 C) to filter out hot cups/lamps/walls.
+    const float refBaseline = hasBaseline_ ? baselineC_ : static_cast<float>(ambientC);
+    const float deltaFromBaseline = static_cast<float>(surfaceC) - refBaseline;
+    const bool aboveBaseline = window_.count() > 0 ? (deltaFromBaseline >= 1.5f) : (deltaFromBaseline >= 2.0f);
+    const bool plausibleTarget = surfaceC >= 25.0 && surfaceC <= 45.0;
+    if (aboveBaseline && plausibleTarget) {
+      window_.push(static_cast<float>(surfaceC));
+    } else {
+      clear();
     }
   }
 
@@ -105,6 +148,8 @@ class SurfaceFilter {
  private:
   Window<5> window_;
   uint8_t consecutiveInvalid_ = 0;
+  bool hasBaseline_ = false;
+  float baselineC_ = 0.0f;
 };
 
 // MAX30100 optical pulse & SpO2 filter (independent of the separate binary IR sensor):

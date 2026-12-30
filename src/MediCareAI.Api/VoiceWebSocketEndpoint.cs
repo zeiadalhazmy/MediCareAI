@@ -76,7 +76,7 @@ public static class VoiceWebSocketEndpoint
     private const int MaxControlBytes = 8192;
     private const int MaxBinaryFrameBytes = 32768;
     private const int MaxPcmUtteranceBytes = 16000 * 2 * 25; // 25s @ 16kHz 16-bit mono
-    private const int MaxHistoryMessages = 6;
+    private const int MaxHistoryMessages = 10;
     private const int MaxSummaryBufferTurns = 24;
     private static readonly JsonSerializerOptions JsonOpts = new(JsonSerializerDefaults.Web);
 

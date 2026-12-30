@@ -125,6 +125,9 @@ static BleScale::ProtocolKind gPendingProtocol = BleScale::ProtocolKind::Unknown
 static bool gSupportsWeight = false;
 static bool gSupportsBodyComp = false;
 static BleScale::ProtocolKind gProtocol = BleScale::ProtocolKind::Unknown;
+static BleScale::ProtocolKind gBoundProtocolHint = BleScale::ProtocolKind::Unknown;
+static bool gUsedTargetedIfSearch = false;
+static bool gScanParamsPriorityMode = false;
 
 inline void formatMac(const uint8_t mac[6], char out[18]) {
   snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
@@ -151,9 +154,13 @@ inline void loadBoundPeerFromNvs() {
     uint8_t mac[6]{};
     prefs.getBytes("mac", mac, 6);
     const uint8_t addrType = prefs.getUChar("type", static_cast<uint8_t>(BLE_ADDR_TYPE_PUBLIC));
+    const uint8_t protoRaw = prefs.getUChar("proto", 0);
     String savedName = prefs.getString("name", "");
     portENTER_CRITICAL(&gMux);
     gSelector.loadBound(mac, addrType);
+    if (protoRaw <= static_cast<uint8_t>(BleScale::ProtocolKind::VerifiedIfFff0)) {
+      gBoundProtocolHint = static_cast<BleScale::ProtocolKind>(protoRaw);
+    }
     if (savedName.length() > 0) {
       strncpy(gBoundName, savedName.c_str(), sizeof(gBoundName) - 1);
       gBoundName[sizeof(gBoundName) - 1] = '\0';
@@ -205,14 +212,19 @@ inline void persistBoundPeerIfPending() {
   }
   if (doSave && toSave.valid) {
     char nameCopy[24]{};
+    BleScale::ProtocolKind protoCopy = BleScale::ProtocolKind::Unknown;
     portENTER_CRITICAL(&gMux);
     strncpy(nameCopy, gBoundName, sizeof(nameCopy) - 1);
     nameCopy[sizeof(nameCopy) - 1] = '\0';
+    protoCopy = gBoundProtocolHint;
     portEXIT_CRITICAL(&gMux);
     Preferences prefs;
     if (prefs.begin("yaraani-scale", false)) {
       prefs.putBytes("mac", toSave.mac, 6);
       prefs.putUChar("type", toSave.addrType);
+      if (protoCopy != BleScale::ProtocolKind::Unknown) {
+        prefs.putUChar("proto", static_cast<uint8_t>(protoCopy));
+      }
       if (nameCopy[0]) prefs.putString("name", nameCopy);
       prefs.end();
       char macStr[18];
@@ -307,8 +319,8 @@ inline void initiateGattOpen(const BleScale::PeerAddress& target, uint32_t nowMs
   // to release the 42 KB MQTT/HTTPS mbedTLS context BEFORE allocating BLE GATT buffers,
   // preventing DRAM fragmentation (maxAlloc dropping from ~37 KB to ~17 KB / -32512 OOM).
   const uint32_t waitStart = millis();
-  while (gTlsBusy.load() && uint32_t(millis() - waitStart) < 450u) {
-    vTaskDelay(pdMS_TO_TICKS(15));
+  while (gTlsBusy.load() && uint32_t(millis() - waitStart) < 400u) {
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 
   char macStr[18];
@@ -344,7 +356,8 @@ inline void finalizeReadyIfAllSubscribed(esp_gatt_if_t gattcIf, uint16_t connId,
       shouldClose = true;
       gWatchdog.onFailureOrDisconnect(nowMs, /*countAsFailure=*/false);
     } else {
-      if (persistNvs) {
+      if (persistNvs || (gPendingProtocol != BleScale::ProtocolKind::Unknown && gBoundProtocolHint != gPendingProtocol)) {
+        gBoundProtocolHint = gPendingProtocol;
         gSaveBoundCopy = gActivePeer;
         gPendingSaveBound = true;
       }
@@ -387,24 +400,56 @@ inline void finalizeReadyIfAllSubscribed(esp_gatt_if_t gattcIf, uint16_t connId,
   }
 }
 
+inline void applyAdaptiveScanParams(bool priorityMode) {
+  static esp_ble_scan_params_t scanParams{};
+  scanParams.scan_type = BLE_SCAN_TYPE_ACTIVE;
+  scanParams.own_addr_type = BLE_ADDR_TYPE_PUBLIC;
+  scanParams.scan_filter_policy = BLE_SCAN_FILTER_ALLOW_ALL;
+  if (priorityMode) {
+    // Priority weight exam: 50 ms interval / 25 ms window (50% duty -> catches IF_B2A adv in ~0.3-0.7 s
+    // so CCCD subscribes BEFORE 0xAA locks, capturing 0xA0 live ramp on the very first step-on!).
+    scanParams.scan_interval = 0x50;
+    scanParams.scan_window = 0x28;
+  } else {
+    // Background adaptive discovery: 60 ms interval / 20 ms window (33% duty -> 67% free for Wi-Fi/MQTT).
+    scanParams.scan_interval = 0x60;
+    scanParams.scan_window = 0x20;
+  }
+  scanParams.scan_duplicate = BLE_SCAN_DUPLICATE_DISABLE;
+  gScanParamsPriorityMode = priorityMode;
+  esp_ble_gap_set_scan_params(&scanParams);
+}
+
 inline void startScanIfAllowed(uint32_t nowMs) {
   if (!gBleReady.load() || !gScanParamsReady.load()) return;
 
   bool shouldStart = false;
+  bool shouldUpdateParams = false;
+  const bool wantPriority = gWeightExamActive.load();
 
   portENTER_CRITICAL(&gMux);
   const uint32_t interval = BleScale::AdaptiveScanPolicy::selectScanIntervalMs(
-      nowMs, gLastActivityOrBootMs, gWeightExamActive.load());
+      nowMs, gLastActivityOrBootMs, wantPriority);
   if (!gSelector.selectionRequired() &&
       gWatchdog.canStartScan(nowMs, gLastScanStartMs, interval)) {
-    gLastScanStartMs = nowMs;
-    gScanCount++;
-    gSelector.beginScan();
-    gPendingConnect = BleScale::PeerAddress{};
-    gWatchdog.enter(BleScale::ConnectionPhase::Scanning, nowMs);
-    shouldStart = true;
+    if (wantPriority != gScanParamsPriorityMode) {
+      gScanParamsReady.store(false);
+      shouldUpdateParams = true;
+    } else {
+      gLastScanStartMs = nowMs;
+      gScanCount++;
+      gSelector.beginScan();
+      gPendingConnect = BleScale::PeerAddress{};
+      gWatchdog.enter(BleScale::ConnectionPhase::Scanning, nowMs);
+      shouldStart = true;
+    }
   }
   portEXIT_CRITICAL(&gMux);
+
+  if (shouldUpdateParams) {
+    applyAdaptiveScanParams(wantPriority);
+    return;
+  }
 
   if (shouldStart) {
     const esp_err_t err = esp_ble_gap_start_scanning(BleScale::AdaptiveScanPolicy::ScanDurationSec);
@@ -546,15 +591,7 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
         portENTER_CRITICAL(&gMux);
         gGattcIf = gattcIf;
         portEXIT_CRITICAL(&gMux);
-        static esp_ble_scan_params_t scanParams = {
-            .scan_type = BLE_SCAN_TYPE_ACTIVE,
-            .own_addr_type = BLE_ADDR_TYPE_PUBLIC,
-            .scan_filter_policy = BLE_SCAN_FILTER_ALLOW_ALL,
-            .scan_interval = 0x60,  // 60 ms (fast IF_B2A adv catch; 31.25% duty keeps Wi-Fi/MQTT TLS smooth)
-            .scan_window = 0x1E,    // 18.75 ms (~69% radio airtime free for Wi-Fi)
-            .scan_duplicate = BLE_SCAN_DUPLICATE_DISABLE
-        };
-        esp_ble_gap_set_scan_params(&scanParams);
+        applyAdaptiveScanParams(gWeightExamActive.load());
       }
       break;
 
@@ -575,14 +612,27 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
       }
 
       const uint16_t connId = param->open.conn_id;
+      bool useTargetedIf = false;
       portENTER_CRITICAL(&gMux);
       gConnId = connId;
       resetDiscoveryStateLocked();
+      useTargetedIf = (gBoundProtocolHint == BleScale::ProtocolKind::VerifiedIfFff0 &&
+                       gSelector.bound().valid &&
+                       BleScale::macEqual6(gSelector.bound().mac, gActivePeer.mac));
+      gUsedTargetedIfSearch = useTargetedIf;
       gWatchdog.enter(BleScale::ConnectionPhase::DiscoveringServices, nowMs);
       portEXIT_CRITICAL(&gMux);
 
       esp_ble_gattc_send_mtu_req(gattcIf, connId);
-      const esp_err_t srchErr = esp_ble_gattc_search_service(gattcIf, connId, nullptr);
+      esp_err_t srchErr = ESP_OK;
+      if (useTargetedIf) {
+        esp_bt_uuid_t fff0Uuid{};
+        fff0Uuid.len = ESP_UUID_LEN_16;
+        fff0Uuid.uuid.uuid16 = BleScale::UuidIfVendorService;
+        srchErr = esp_ble_gattc_search_service(gattcIf, connId, &fff0Uuid);
+      } else {
+        srchErr = esp_ble_gattc_search_service(gattcIf, connId, nullptr);
+      }
       if (srchErr != ESP_OK) {
         esp_ble_gattc_close(gattcIf, connId);
       }
@@ -653,11 +703,22 @@ inline void gattcCallback(esp_gattc_cb_event_t event, esp_gatt_if_t gattcIf, esp
       const bool anyWeight = subWeight.valid || subIf.valid;
       const bool anyBodyComp = subBody.valid;
       if (!anyWeight && !anyBodyComp) {
+        bool fallbackFullSearch = false;
         portENTER_CRITICAL(&gMux);
-        if (!gSelector.bound().valid || !BleScale::macEqual6(gSelector.bound().mac, peer.mac)) {
+        if (gUsedTargetedIfSearch) {
+          gUsedTargetedIfSearch = false;
+          gBoundProtocolHint = BleScale::ProtocolKind::Unknown;
+          fallbackFullSearch = true;
+        } else if (!gSelector.bound().valid || !BleScale::macEqual6(gSelector.bound().mac, peer.mac)) {
           gSelector.addNegativeCache(peer.mac);
         }
         portEXIT_CRITICAL(&gMux);
+        if (fallbackFullSearch) {
+          if (esp_ble_gattc_search_service(gattcIf, connId, nullptr) != ESP_OK) {
+            esp_ble_gattc_close(gattcIf, connId);
+          }
+          break;
+        }
         Serial.println("BLE scale: peer lacks verified weight characteristic; closing");
         esp_ble_gattc_close(gattcIf, connId);
         break;
@@ -913,6 +974,7 @@ inline void forgetBoundScale() {
   uint16_t connId = 0xFFFF;
   portENTER_CRITICAL(&gMux);
   gSelector.forgetBound();
+  gBoundProtocolHint = BleScale::ProtocolKind::Unknown;
   gPendingClearBound = true;
   gPendingSaveBound = false;
   gSupportsWeight = false;

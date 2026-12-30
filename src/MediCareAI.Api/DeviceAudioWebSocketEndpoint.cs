@@ -8,10 +8,22 @@ using MediCareAI.Domain;
 
 namespace MediCareAI.Api;
 
+public sealed record StreamedStationSpeakResult(
+    bool Delivered,
+    string ActiveAudioOwner,
+    bool FallbackToBrowser,
+    string ReplyText,
+    string SpokenReply,
+    long? TurnId = null,
+    string? Provider = null,
+    string? Reason = null,
+    double? LlmTtftMs = null,
+    double? TtfaMs = null);
+
 /// <summary>
 /// Tracks authenticated hardware ESP32 Audio Node WebSocket connections (/ws/device-audio).
 /// Supports immediate disconnect on device revocation or station unbind, active audioOwner arbitration,
-/// and deterministic exam_measurement microphone suspension synchronized with Sensor Node exams.
+/// one-time automatic startup welcome tracking, and deterministic exam_measurement microphone suspension.
 /// </summary>
 public sealed class DeviceAudioSocketRegistry
 {
@@ -20,11 +32,17 @@ public sealed class DeviceAudioSocketRegistry
         string StationId,
         CancellationTokenSource Cts,
         Func<object, CancellationToken, Task> SendJsonAsync,
-        Func<string, string, CancellationToken, Task<StationSpeakResult>> SpeakAsync);
+        Func<string, string, CancellationToken, Task<StationSpeakResult>> SpeakAsync,
+        Func<IAsyncEnumerable<string>, string, CancellationToken, Task<StreamedStationSpeakResult>> SpeakStreamedAsync);
 
     private readonly object _gate = new();
     private readonly Dictionary<string, ActiveAudioLink> _byDevice = new(StringComparer.Ordinal);
     private readonly SemaphoreSlim _slots = new(4, 4);
+    private int _startupWelcomeSpoken;
+
+    public bool StartupWelcomeSpoken => Volatile.Read(ref _startupWelcomeSpoken) != 0;
+    public bool TryClaimStartupWelcome() => Interlocked.CompareExchange(ref _startupWelcomeSpoken, 1, 0) == 0;
+    public void MarkStartupWelcomeSpoken() => Volatile.Write(ref _startupWelcomeSpoken, 1);
 
     public bool TryAcquireSlot() => _slots.Wait(0);
     public void ReleaseSlot() => _slots.Release();
@@ -39,14 +57,15 @@ public sealed class DeviceAudioSocketRegistry
         string stationId,
         CancellationTokenSource cts,
         Func<object, CancellationToken, Task> sendJsonAsync,
-        Func<string, string, CancellationToken, Task<StationSpeakResult>> speakAsync)
+        Func<string, string, CancellationToken, Task<StationSpeakResult>> speakAsync,
+        Func<IAsyncEnumerable<string>, string, CancellationToken, Task<StreamedStationSpeakResult>> speakStreamedAsync)
     {
         CancellationTokenSource? replaced = null;
         lock (_gate)
         {
             if (_byDevice.TryGetValue(deviceId, out var old))
                 replaced = old.Cts;
-            _byDevice[deviceId] = new ActiveAudioLink(deviceId, stationId, cts, sendJsonAsync, speakAsync);
+            _byDevice[deviceId] = new ActiveAudioLink(deviceId, stationId, cts, sendJsonAsync, speakAsync, speakStreamedAsync);
         }
         if (replaced is not null)
         {
@@ -75,6 +94,30 @@ public sealed class DeviceAudioSocketRegistry
         catch
         {
             return new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: "audio_node_send_failed");
+        }
+    }
+
+    public async Task<StreamedStationSpeakResult> SpeakStreamedToAudioDeviceAsync(
+        string audioDeviceId,
+        IAsyncEnumerable<string> tokenStream,
+        string language,
+        CancellationToken ct = default)
+    {
+        ActiveAudioLink? link;
+        lock (_gate) _byDevice.TryGetValue(audioDeviceId, out link);
+        if (link is null)
+            return new StreamedStationSpeakResult(false, StationRule.AudioOwnerWeb, true, "", "", Reason: "audio_node_disconnected");
+        try
+        {
+            return await link.SpeakStreamedAsync(tokenStream, language, ct);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return new StreamedStationSpeakResult(false, StationRule.AudioOwnerWeb, true, "", "", Reason: "audio_node_disconnected");
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            return new StreamedStationSpeakResult(false, StationRule.AudioOwnerWeb, true, "", "", Reason: "audio_node_send_failed");
         }
     }
 
@@ -256,21 +299,28 @@ public static class DeviceAudioWebSocketEndpoint
             }
 
             Func<string, string, CancellationToken, Task<StationSpeakResult>>? speakHandler = null;
+            Func<IAsyncEnumerable<string>, string, CancellationToken, Task<StreamedStationSpeakResult>>? speakStreamedHandler = null;
             Task<StationSpeakResult> DispatchSpeakAsync(string text, string lang, CancellationToken reqCt) =>
                 speakHandler is null
                     ? Task.FromResult(new StationSpeakResult(false, StationRule.AudioOwnerWeb, true, Reason: "audio_node_initializing"))
                     : speakHandler(text, lang, reqCt);
+            Task<StreamedStationSpeakResult> DispatchSpeakStreamedAsync(IAsyncEnumerable<string> tokens, string lang, CancellationToken reqCt) =>
+                speakStreamedHandler is null
+                    ? Task.FromResult(new StreamedStationSpeakResult(false, StationRule.AudioOwnerWeb, true, "", "", Reason: "audio_node_initializing"))
+                    : speakStreamedHandler(tokens, lang, reqCt);
 
-            registry.Register(deviceId!, stationId, socketCts, SendJsonAsync, DispatchSpeakAsync);
+            registry.Register(deviceId!, stationId, socketCts, SendJsonAsync, DispatchSpeakAsync, DispatchSpeakStreamedAsync);
             PublishOwnerStationStatus(stations, realtime, deviceId!, stationId, "connected", audioConnected: true);
 
             await RunLoopAsync(
                 ws,
+                registry,
                 deviceId!,
                 stationId,
                 SendJsonAsync,
                 SendBinaryAsync,
                 handler => speakHandler = handler,
+                handler => speakStreamedHandler = handler,
                 store,
                 stations,
                 telemetry,
@@ -327,11 +377,13 @@ public static class DeviceAudioWebSocketEndpoint
 
     private static async Task RunLoopAsync(
         WebSocket ws,
+        DeviceAudioSocketRegistry registry,
         string deviceId,
         string stationId,
         Func<object, CancellationToken, Task> sendJsonAsync,
         Func<ReadOnlyMemory<byte>, CancellationToken, Task> sendBinaryAsync,
         Action<Func<string, string, CancellationToken, Task<StationSpeakResult>>> registerSpeakHandler,
+        Action<Func<IAsyncEnumerable<string>, string, CancellationToken, Task<StreamedStationSpeakResult>>> registerSpeakStreamedHandler,
         ISimulationStore store,
         StationUseCases stations,
         TelemetryUseCases telemetry,
@@ -582,6 +634,257 @@ public static class DeviceAudioWebSocketEndpoint
             return await SpeakReplyAsync(text, string.IsNullOrWhiteSpace(lang) ? "ar" : lang, boundUser, tid, null, null, linked.Token, IsHybridOwner());
         });
 
+        // P31: True overlapped Groq SSE -> IncrementalSpeechSegmenter -> pipelined SILMA TTS -> COM13 WSS
+        // Eliminates the sequential full-LLM-wait + extra HTTP round-trip in Hybrid Audio mode (~800-1400 ms faster TTFA).
+        registerSpeakStreamedHandler(async (tokenStream, lang, reqCt) =>
+        {
+            var turnId = Interlocked.Increment(ref turnSeq);
+            var effectiveLang = string.IsNullOrWhiteSpace(lang) ? "ar" : lang;
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, reqCt);
+            var token = linked.Token;
+            var speakSw = System.Diagnostics.Stopwatch.StartNew();
+
+            await speakSerializeLock.WaitAsync(token);
+            bool audioStarted = false;
+            string activeOwner = StationRule.AudioOwnerWeb;
+            var fullRaw = new StringBuilder();
+            double? llmTtftMs = null;
+            double? ttfaMs = null;
+            string? activeProvider = null;
+            try
+            {
+                var now = DateTimeOffset.UtcNow;
+                var binding = stations.FindStationForAudioDevice(deviceId, stationId);
+                var boundUser = StationRule.IsLeaseActive(binding, now) ? binding!.BoundUsername : null;
+                activeOwner = StationRule.ResolveEffectiveAudioOwner(binding, audioNodeSocketConnected: true, now);
+                if (boundUser is not null && string.Equals(activeOwner, StationRule.AudioOwnerWeb, StringComparison.OrdinalIgnoreCase))
+                {
+                    await foreach (var delta in tokenStream.WithCancellation(token))
+                    {
+                        if (!string.IsNullOrEmpty(delta))
+                        {
+                            llmTtftMs ??= speakSw.Elapsed.TotalMilliseconds;
+                            fullRaw.Append(delta);
+                        }
+                    }
+                    var r = fullRaw.ToString().Trim();
+                    return new StreamedStationSpeakResult(false, StationRule.AudioOwnerWeb, true, r, SpeechTextFormatter.FormatForSpeech(r, effectiveLang), turnId, Reason: "audio_owner_web_client", LlmTtftMs: llmTtftMs);
+                }
+
+                if (!speechWorker.IsConfigured)
+                {
+                    await foreach (var delta in tokenStream.WithCancellation(token))
+                    {
+                        if (!string.IsNullOrEmpty(delta))
+                        {
+                            llmTtftMs ??= speakSw.Elapsed.TotalMilliseconds;
+                            fullRaw.Append(delta);
+                        }
+                    }
+                    var r = fullRaw.ToString().Trim();
+                    return new StreamedStationSpeakResult(false, activeOwner, true, r, SpeechTextFormatter.FormatForSpeech(r, effectiveLang), turnId, Reason: "speech_worker_not_configured", LlmTtftMs: llmTtftMs);
+                }
+
+                var segChannel = System.Threading.Channels.Channel.CreateBounded<string>(
+                    new System.Threading.Channels.BoundedChannelOptions(12) { SingleWriter = true, SingleReader = true });
+                Exception? producerError = null;
+                var producerTask = Task.Run(async () =>
+                {
+                    var segmenter = new VoiceWebSocketEndpoint.IncrementalSpeechSegmenter(effectiveLang, maxSegmentChars: 135, firstMaxSegmentChars: 72);
+                    try
+                    {
+                        await foreach (var delta in tokenStream.WithCancellation(token))
+                        {
+                            if (string.IsNullOrEmpty(delta)) continue;
+                            llmTtftMs ??= speakSw.Elapsed.TotalMilliseconds;
+                            fullRaw.Append(delta);
+                            foreach (var readySeg in segmenter.Append(delta))
+                            {
+                                await segChannel.Writer.WriteAsync(readySeg, token);
+                            }
+                        }
+                        foreach (var tailSeg in segmenter.Flush())
+                        {
+                            await segChannel.Writer.WriteAsync(tailSeg, token);
+                        }
+                        segChannel.Writer.TryComplete();
+                    }
+                    catch (Exception ex)
+                    {
+                        producerError = ex;
+                        segChannel.Writer.TryComplete();
+                    }
+                }, CancellationToken.None);
+
+                var awaitPlayback = IsHybridOwner();
+                var completion = awaitPlayback ? new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously) : null;
+                var interSegmentSilenceBytes = new byte[(playbackRateHz * 140 / 1000) * 2];
+                var totalStreamedSamples = 0;
+                double totalDurMs = 0;
+
+                async Task StreamPcmChunkedAsync(byte[] bytes, CancellationToken ctSend)
+                {
+                    for (int offset = 0; offset < bytes.Length; offset += DownlinkPcmChunkBytes)
+                    {
+                        ctSend.ThrowIfCancellationRequested();
+                        var len = Math.Min(DownlinkPcmChunkBytes, bytes.Length - offset);
+                        await sendBinaryAsync(bytes.AsMemory(offset, len), ctSend);
+                    }
+                }
+
+                // True 1-segment lookahead consumer overlapped with LLM token streaming!
+                using var ttsCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                Task<SpeechSynthesisOutcome>? inFlightTts = null;
+                string? inFlightSegText = null;
+                int segIndex = 0;
+
+                async Task<bool> DrainOneSynthesizedSegmentAsync(Task<SpeechSynthesisOutcome> ttsTask, string segText)
+                {
+                    var tts = await ttsTask;
+                    if (tts.StatusCode != 200 || tts.WavBytes is null ||
+                        !PcmAudioProcessor.TryConvertWavToPcm16Mono(tts.WavBytes, playbackRateHz, out var rawPcmBytes, out _))
+                    {
+                        logger.LogWarning("Streamed device TTS failed for {DeviceId} seg={Seg} (status={Status}, diag={Diag}).",
+                            deviceId, segIndex + 1, tts.StatusCode, tts.DiagnosticCode);
+                        return false;
+                    }
+                    activeProvider ??= tts.Provider ?? "local-worker";
+                    var pcmBytes = PcmAudioProcessor.NormalizeSpeechForDacPcm16(rawPcmBytes, playbackRateHz);
+                    var postStats = PcmAudioProcessor.ComputePcm16Stats(pcmBytes, playbackRateHz);
+
+                    if (!audioStarted)
+                    {
+                        if (awaitPlayback)
+                        {
+                            var latest = stations.FindStationForAudioDevice(deviceId, stationId);
+                            if (!StationRule.IsLeaseActive(latest, DateTimeOffset.UtcNow) || latest?.BoundUsername != boundUser || !IsHybridOwner())
+                                return false;
+                        }
+                        if (completion is not null) playbackCompletions[turnId] = (-1, completion);
+                        audioStarted = true;
+                        ttfaMs = speakSw.Elapsed.TotalMilliseconds;
+                        PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "speaking", true, null, segText);
+                        await sendJsonAsync(new { type = "reply_caption", turnId, text = segText, language = effectiveLang }, token);
+                        await sendJsonAsync(new
+                        {
+                            type = "audio_start",
+                            turnId,
+                            sampleRateHz = playbackRateHz,
+                            format = "pcm16_le_mono",
+                            byteLength = 0,
+                            progressive = true,
+                            provider = activeProvider
+                        }, token);
+                    }
+                    else
+                    {
+                        await StreamPcmChunkedAsync(interSegmentSilenceBytes, token);
+                        totalStreamedSamples += interSegmentSilenceBytes.Length / 2;
+                        totalDurMs += 140.0;
+                    }
+
+                    await StreamPcmChunkedAsync(pcmBytes, token);
+                    totalStreamedSamples += pcmBytes.Length / 2;
+                    totalDurMs += postStats.DurationMs;
+                    segIndex++;
+                    return true;
+                }
+
+                try
+                {
+                    await foreach (var nextSeg in segChannel.Reader.ReadAllAsync(token))
+                    {
+                        if (string.IsNullOrWhiteSpace(nextSeg)) continue;
+                        if (inFlightTts is null)
+                        {
+                            inFlightSegText = nextSeg;
+                            inFlightTts = speechWorker.SynthesizeAsync(nextSeg, effectiveLang, ttsCts.Token);
+                        }
+                        else
+                        {
+                            var prevTask = inFlightTts;
+                            var prevText = inFlightSegText!;
+                            // Start synthesizing nextSeg concurrently while draining prevTask to COM13!
+                            inFlightSegText = nextSeg;
+                            inFlightTts = speechWorker.SynthesizeAsync(nextSeg, effectiveLang, ttsCts.Token);
+                            if (!await DrainOneSynthesizedSegmentAsync(prevTask, prevText))
+                            {
+                                if (!audioStarted)
+                                {
+                                    await producerTask;
+                                    var rFail = fullRaw.ToString().Trim();
+                                    return new StreamedStationSpeakResult(false, activeOwner, true, rFail, SpeechTextFormatter.FormatForSpeech(rFail, effectiveLang), turnId, Reason: "tts_failed", LlmTtftMs: llmTtftMs);
+                                }
+                                throw new InvalidOperationException("Mid-stream streamed TTS failure");
+                            }
+                        }
+                    }
+
+                    if (inFlightTts is not null)
+                    {
+                        var lastTask = inFlightTts;
+                        var lastText = inFlightSegText!;
+                        inFlightTts = null;
+                        if (!await DrainOneSynthesizedSegmentAsync(lastTask, lastText))
+                        {
+                            if (!audioStarted)
+                            {
+                                await producerTask;
+                                var rFail = fullRaw.ToString().Trim();
+                                return new StreamedStationSpeakResult(false, activeOwner, true, rFail, SpeechTextFormatter.FormatForSpeech(rFail, effectiveLang), turnId, Reason: "tts_failed", LlmTtftMs: llmTtftMs);
+                            }
+                            throw new InvalidOperationException("Final streamed TTS failure");
+                        }
+                    }
+                }
+                finally
+                {
+                    ttsCts.Cancel();
+                    if (inFlightTts is not null)
+                    {
+                        try { await inFlightTts; } catch { }
+                    }
+                }
+
+                await producerTask;
+                if (producerError is not null) throw producerError;
+
+                var rawReply = fullRaw.ToString().Trim();
+                var fullSpoken = SpeechTextFormatter.FormatForSpeech(rawReply, effectiveLang);
+                if (!audioStarted)
+                {
+                    return new StreamedStationSpeakResult(false, activeOwner, true, rawReply, fullSpoken, turnId, Reason: "empty_text", LlmTtftMs: llmTtftMs);
+                }
+
+                if (completion is not null) playbackCompletions[turnId] = (totalStreamedSamples, completion);
+                await sendJsonAsync(new { type = "audio_end", turnId }, token);
+                if (completion is not null && !await completion.Task.WaitAsync(TimeSpan.FromMilliseconds(Math.Clamp(totalDurMs + 5000, 5000, 120000)), token))
+                    return new StreamedStationSpeakResult(false, activeOwner, false, rawReply, fullSpoken, turnId, activeProvider, "playback_incomplete", llmTtftMs, ttfaMs);
+
+                logger.LogInformation(
+                    "Streamed hybrid voice turn delivered on {DeviceId}: turn={TurnId} segs={Segs} llmTtftMs={Ttft:0} ttfaMs={Ttfa:0} totalMs={Total:0}",
+                    deviceId, turnId, segIndex, llmTtftMs ?? 0, ttfaMs ?? 0, speakSw.Elapsed.TotalMilliseconds);
+                return new StreamedStationSpeakResult(true, activeOwner, false, rawReply, fullSpoken, turnId, activeProvider ?? "local-worker", null, llmTtftMs, ttfaMs);
+            }
+            catch (Exception) when (audioStarted)
+            {
+                try
+                {
+                    using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    stop.CancelAfter(TimeSpan.FromSeconds(2));
+                    await sendJsonAsync(new { type = "audio_stop", turnId }, stop.Token);
+                }
+                catch { }
+                var rawReply = fullRaw.ToString().Trim();
+                return new StreamedStationSpeakResult(false, activeOwner, false, rawReply, SpeechTextFormatter.FormatForSpeech(rawReply, effectiveLang), turnId, activeProvider, "playback_not_confirmed", llmTtftMs, ttfaMs);
+            }
+            finally
+            {
+                playbackCompletions.TryRemove(turnId, out _);
+                speakSerializeLock.Release();
+            }
+        });
+
         async Task HandleTranscriptAsync(string transcript)
         {
             var cleaned = transcript.Trim();
@@ -744,6 +1047,41 @@ public static class DeviceAudioWebSocketEndpoint
                     if (root.TryGetProperty("audioOutputSafetyMode", out var smEl) && smEl.GetString() is string sm && sm.Length <= 32)
                         safetyMode = sm;
                     await SendReadyAsync();
+                    // P31: Automatic one-time startup welcome on physical speakers once bound station & speech worker are ready.
+                    // Never repeats on reconnect/refresh and never starts an examination automatically.
+                    if (!registry.StartupWelcomeSpoken &&
+                        speechWorker.IsConfigured &&
+                        !string.Equals(Environment.GetEnvironmentVariable("MEDICARE_DISABLE_STARTUP_WELCOME"), "true", StringComparison.OrdinalIgnoreCase))
+                    {
+                        _ = Task.Run(async () =>
+                        {
+                            try
+                            {
+                                await Task.Delay(900, ct);
+                                if (ct.IsCancellationRequested || ws.State != WebSocketState.Open) return;
+                                if (Volatile.Read(ref turnSeq) > 0 || IsExamActiveForStation()) return;
+                                var nowW = DateTimeOffset.UtcNow;
+                                var bW = stations.FindStationForAudioDevice(deviceId, stationId);
+                                if (!StationRule.IsLeaseActive(bW, nowW)) return;
+                                var ownerW = StationRule.ResolveEffectiveAudioOwner(bW, audioNodeSocketConnected: true, nowW);
+                                if (ownerW != StationRule.AudioOwnerHybrid && ownerW != StationRule.AudioOwnerPhysical) return;
+                                var healthW = await speechWorker.GetHealthAsync(ct);
+                                if (!healthW.Available || string.Equals(healthW.TtsEngine, "disabled", StringComparison.OrdinalIgnoreCase)) return;
+                                if (!registry.TryClaimStartupWelcome()) return;
+
+                                const string welcomeAr = "مرحبًا بك، أنا يرعاني، رفيقك الصحي الذكي. كيف أستطيع مساعدتك اليوم؟";
+                                var tidW = Interlocked.Increment(ref turnSeq);
+                                PublishOwnerStationStatus(stations, realtime, deviceId, stationId, "startup_welcome", true, null, welcomeAr);
+                                await SpeakReplyAsync(welcomeAr, "ar", bW!.BoundUsername, tidW, null, null, ct, awaitPlayback: false);
+                                logger.LogInformation("Automatic startup welcome delivered once on {DeviceId} for station {StationId}.", deviceId, stationId);
+                            }
+                            catch (OperationCanceledException) { }
+                            catch (Exception ex)
+                            {
+                                logger.LogWarning("Automatic startup welcome skipped ({Type}).", ex.GetType().Name);
+                            }
+                        }, CancellationToken.None);
+                    }
                     break;
 
                 case "ping":
@@ -844,14 +1182,24 @@ public static class DeviceAudioWebSocketEndpoint
     private static string? TryParseArabicExamStartScope(string text)
     {
         var t = text.Trim();
-        // Reject negations / treatment / explanation questions deterministically.
+        // Reject negations / treatment / explanation / historical result queries deterministically.
         if (t.Contains("لا أريد", StringComparison.Ordinal) || t.Contains("ما أريد", StringComparison.Ordinal) ||
-            t.Contains("ما اشتي", StringComparison.Ordinal) || t.Contains("مش عايز", StringComparison.Ordinal) ||
+            t.Contains("ما اشتي", StringComparison.Ordinal) || t.Contains("ما أشتي", StringComparison.Ordinal) ||
+            t.Contains("ما اشتيش", StringComparison.Ordinal) || t.Contains("ما أشتيش", StringComparison.Ordinal) ||
+            t.Contains("مش عايز", StringComparison.Ordinal) || t.Contains("مش الآن", StringComparison.Ordinal) ||
             t.Contains("علاج", StringComparison.Ordinal) || t.Contains("لماذا", StringComparison.Ordinal) ||
-            t.Contains("كيف كانت", StringComparison.Ordinal) || t.Contains("نتيجة", StringComparison.Ordinal))
+            t.Contains("كيف كانت", StringComparison.Ordinal) || t.Contains("نتيجة", StringComparison.Ordinal) ||
+            t.Contains("كم كان", StringComparison.Ordinal) || t.Contains("السابق", StringComparison.Ordinal) ||
+            t.Contains("آخر فحص", StringComparison.Ordinal) || t.Contains("اخر فحص", StringComparison.Ordinal))
         {
             return null;
         }
+
+        var wantsWeight = t.Contains("وزن", StringComparison.Ordinal) || t.Contains("أوزن", StringComparison.Ordinal) ||
+                          t.Contains("اوزن", StringComparison.Ordinal) || t.Contains("نوزن", StringComparison.Ordinal) ||
+                          t.Contains("ميزان", StringComparison.Ordinal);
+        var wantsTemp = t.Contains("حرار", StringComparison.Ordinal) || t.Contains("سخون", StringComparison.Ordinal);
+        var wantsPulse = t.Contains("نبض", StringComparison.Ordinal) || t.Contains("أكسجين", StringComparison.Ordinal) || t.Contains("اكسجين", StringComparison.Ordinal);
 
         var wantsMeasure =
             t.Contains("فحص", StringComparison.Ordinal) ||
@@ -859,18 +1207,31 @@ public static class DeviceAudioWebSocketEndpoint
             t.Contains("افحص", StringComparison.Ordinal) ||
             t.Contains("أقيس", StringComparison.Ordinal) ||
             t.Contains("اقيس", StringComparison.Ordinal) ||
+            t.Contains("نقيس", StringComparison.Ordinal) ||
             t.Contains("قيس", StringComparison.Ordinal) ||
-            t.Contains("قياس", StringComparison.Ordinal);
+            t.Contains("قياس", StringComparison.Ordinal) ||
+            t.Contains("أوزن", StringComparison.Ordinal) ||
+            t.Contains("اوزن", StringComparison.Ordinal) ||
+            t.Contains("نوزن", StringComparison.Ordinal) ||
+            t.Contains("فقط", StringComparison.Ordinal) ||
+            t.Contains(" بس", StringComparison.Ordinal);
 
         if (!wantsMeasure) return null;
 
-        if (t.Contains("شامل", StringComparison.Ordinal)) return ExamScopeRule.Full;
-        if (t.Contains("وزن", StringComparison.Ordinal) || t.Contains("ميزان", StringComparison.Ordinal)) return ExamScopeRule.Weight;
-        if (t.Contains("حرار", StringComparison.Ordinal) || t.Contains("سخون", StringComparison.Ordinal)) return ExamScopeRule.Temperature;
-        if (t.Contains("نبض", StringComparison.Ordinal) || t.Contains("أكسجين", StringComparison.Ordinal) || t.Contains("اكسجين", StringComparison.Ordinal))
-            return ExamScopeRule.Pulse;
+        // Strictly separate single-metric requests from full examination (NEVER upgrade single metric to full!).
+        var singleCount = (wantsWeight ? 1 : 0) + (wantsTemp ? 1 : 0) + (wantsPulse ? 1 : 0);
+        if (singleCount == 1 && !t.Contains("شامل", StringComparison.Ordinal) && !t.Contains("كامل", StringComparison.Ordinal))
+        {
+            if (wantsWeight) return ExamScopeRule.Weight;
+            if (wantsTemp) return ExamScopeRule.Temperature;
+            if (wantsPulse) return ExamScopeRule.Pulse;
+        }
+        if (t.Contains("شامل", StringComparison.Ordinal) || t.Contains("كامل", StringComparison.Ordinal) || singleCount >= 2)
+            return ExamScopeRule.Full;
         if (t.Contains("ابدأ الفحص", StringComparison.Ordinal) || t.Contains("ابدا الفحص", StringComparison.Ordinal) ||
-            t.Contains("اشتي أفحص", StringComparison.Ordinal) || t.Contains("اشتي افحص", StringComparison.Ordinal))
+            t.Contains("افحصني", StringComparison.Ordinal) || t.Contains("أفحصني", StringComparison.Ordinal) ||
+            t.Contains("اشتي أفحص", StringComparison.Ordinal) || t.Contains("أشتي أفحص", StringComparison.Ordinal) ||
+            t.Contains("اشتي افحص", StringComparison.Ordinal) || t.Contains("نشتي نفحص", StringComparison.Ordinal))
             return ExamScopeRule.Full;
         return null;
     }
@@ -878,8 +1239,13 @@ public static class DeviceAudioWebSocketEndpoint
     private static bool IsLatestResultQuery(string text) =>
         text.Contains("كيف كانت نتيجة", StringComparison.Ordinal) ||
         text.Contains("نتيجة الفحص", StringComparison.Ordinal) ||
+        text.Contains("نتائج الفحص", StringComparison.Ordinal) ||
         text.Contains("آخر فحص", StringComparison.Ordinal) ||
-        text.Contains("اخر فحص", StringComparison.Ordinal);
+        text.Contains("اخر فحص", StringComparison.Ordinal) ||
+        text.Contains("كم كان وزني", StringComparison.Ordinal) ||
+        text.Contains("وزني السابق", StringComparison.Ordinal) ||
+        text.Contains("كم كانت حرارتي", StringComparison.Ordinal) ||
+        text.Contains("كم كان نبضي", StringComparison.Ordinal);
 
     private static string BuildExamStartGuidanceAr(string scope) => scope switch
     {

@@ -146,7 +146,7 @@
     <text x="510" y="326" text-anchor="middle" fill="#334155" font-size="10.5" class="ar">ميزان ذكي لاسلكي (kg)</text>
     <text x="510" y="344" text-anchor="middle" fill="#334155" font-size="10.5" class="ar">GATT FFF0/FFF1 · NVS</text>
     <rect x="72" y="380" width="521" height="70" rx="8" fill="#F8FAFC" stroke="#94A3B8" stroke-width="1.3"/>
-    <text x="332" y="403" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="800" class="mono">Firmware: 0.16.0-p27b07-sensor  |  MAC: f8:b3:b7:74:aa:10  |  min_spiffs</text>
+    <text x="332" y="403" text-anchor="middle" fill="#0F172A" font-size="12" font-weight="800" class="mono">Firmware: 0.16.6-p31-sensor  |  MAC: f8:b3:b7:74:aa:10  |  min_spiffs</text>
     <text x="332" y="425" text-anchor="middle" fill="#047857" font-size="11.5" font-weight="700" class="ar">مُتحقق ميدانيًا: فحص شامل 4/4 حقيقي + استقرار 31.07 دقيقة + maxPulseGap = 23–24 ms</text>
     <text x="332" y="443" text-anchor="middle" fill="#475569" font-size="10.8" class="ar">يتصل بالخادم عبر MQTT TLS (8883) وREST Heartbeat (5443)</text>
   </g>

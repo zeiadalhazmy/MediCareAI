@@ -481,5 +481,15 @@ export function createApiClient(baseUrl = '', fetchImpl = (...args) => globalThi
         },
         timeouts.stationSpeech,
       ),
+    sendStationVoiceTurn: (stationId = 'station-01', payload = {}, signal = undefined) =>
+      request(
+        `/api/v1/stations/${encodeURIComponent(stationId)}/voice-turn`,
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+          signal,
+        },
+        timeouts.stationSpeech,
+      ),
   };
 }

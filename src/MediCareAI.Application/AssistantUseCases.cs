@@ -229,11 +229,11 @@ public sealed class AssistantUseCases(
         var errors = AssistantPolicy.ValidateInput(input);
         if (transient && input.SessionId is null) errors.Remove("sessionId");
         if (transient && history is not null &&
-            (history.Count > 6 || history.Count % 2 != 0 ||
+            (history.Count > 10 || history.Count % 2 != 0 ||
              history.Select((turn, i) => turn is null || turn.Role != (i % 2 == 0 ? "user" : "assistant")
                 || string.IsNullOrWhiteSpace(turn.Content) || turn.Content.Length > AssistantPolicy.MaxMessageLength
                 || turn.Content.Any(ch => char.IsControl(ch) && ch is not ('\n' or '\r' or '\t'))).Any(invalid => invalid)))
-            errors["history"] = ["Provide up to three complete user/assistant turns, each at most 1000 characters."];
+            errors["history"] = ["Provide up to five complete user/assistant turns, each at most 1000 characters."];
         return errors;
     }
 
