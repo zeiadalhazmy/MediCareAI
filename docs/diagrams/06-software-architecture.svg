@@ -1,0 +1,189 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1680 1188" width="1680" height="1188" role="img" aria-label="06 — مخطط معمارية النظام البرمجي (Clean Architecture, AI, Speech &amp; Firmware)">
+  <defs>
+    <style>
+      text { font-family: "Segoe UI", "Tahoma", "Arial", sans-serif; }
+      .mono { font-family: "Consolas", "Courier New", monospace; }
+      .ar { direction: rtl; unicode-bidi: embed; }
+    </style>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E2E8F0" stroke-width="0.7"/>
+    </pattern>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D92D20"/>
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#EA580C"/>
+    </marker>
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1E293B"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#B45309"/>
+    </marker>
+    <marker id="arrow-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#DB2777"/>
+    </marker>
+    <linearGradient id="pcb-dark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/><stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="metal-can" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E2E8F0"/><stop offset="50%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="hdr-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#054D52"/><stop offset="100%" stop-color="#08767B"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1680" height="1188" fill="#F8FAFC"/>
+  <rect x="16" y="16" width="1648" height="1156" rx="12" fill="url(#grid)" stroke="#94A3B8" stroke-width="2"/>
+  <rect x="24" y="24" width="1632" height="84" rx="10" fill="url(#hdr-grad)"/>
+  <text x="1632" y="58" text-anchor="start" fill="#FFFFFF" font-size="24" font-weight="800" class="ar">06 — مخطط معمارية النظام البرمجي (Clean Architecture, AI, Speech &amp; Firmware)</text>
+  <text x="1632" y="86" text-anchor="start" fill="#CCFBF1" font-size="13.5" font-weight="600" class="ar">البنية الطبقية الصارمة لـ ASP.NET Core (.NET 10) والواجهة المحلية RTL ومحرك الصوت Python وبرمجيات لوحتي ESP32</text>
+  <rect x="42" y="37" width="320" height="58" rx="8" fill="#043A3E" stroke="#14B8A6" stroke-width="1.2"/>
+  <text x="56" y="57" fill="#5EEAD4" font-size="12" font-weight="700" class="mono">P30-D01-06  |  A3 LANDSCAPE  |  REV P30-D01</text>
+  <text x="56" y="75" fill="#FFFFFF" font-size="12.5" font-weight="700">06 — Software Architecture</text>
+  <text x="56" y="90" fill="#99F6E4" font-size="10.5" class="mono">MediCareAI / Yaraani  |  Base: f04a6aa7</text>
+  <g filter="url(#shadow)">
+    <rect x="52" y="140" width="360" height="420" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2.2"/>
+    <rect x="52" y="140" width="360" height="52" rx="12" fill="#1D4ED8"/>
+    <text x="232" y="164" text-anchor="middle" fill="#FFFFFF" font-size="14" font-weight="800">1) MediCareAI.Domain</text>
+    <text x="232" y="184" text-anchor="middle" fill="#E2E8F0" font-size="11" class="ar">طبقة المجال النقية (0 اعتماديات خارجية)</text>
+    <rect x="68" y="212" width="328" height="37" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="232" y="235" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">DeviceInfo, Reading, ExamSession</text>
+    <rect x="68" y="259" width="328" height="37" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="232" y="282" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">ExamResultSnapshot, ProductIdentity</text>
+    <rect x="68" y="306" width="328" height="37" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="232" y="329" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">VoiceConversationSummary, Reminders</text>
+    <rect x="68" y="353" width="328" height="37" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="232" y="376" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">ValidationRules &amp; MeasurementBounds</text>
+    <rect x="68" y="400" width="328" height="37" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="232" y="423" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">OwnershipRule &amp; StationPairingRule</text>
+    <rect x="68" y="447" width="328" height="37" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.2"/>
+    <text x="232" y="470" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">SensorQuality &amp; Dedup Contracts</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="438" y="140" width="390" height="420" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2.2"/>
+    <rect x="438" y="140" width="390" height="52" rx="12" fill="#0F766E"/>
+    <text x="633" y="164" text-anchor="middle" fill="#FFFFFF" font-size="14" font-weight="800">2) MediCareAI.Application</text>
+    <text x="633" y="184" text-anchor="middle" fill="#E2E8F0" font-size="11" class="ar">حالات الاستخدام وسياسات السلامة والصوت</text>
+    <rect x="454" y="212" width="358" height="37" rx="7" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="633" y="235" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">TelemetryUseCases &amp; ExamLifecycle</text>
+    <rect x="454" y="259" width="358" height="37" rx="7" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="633" y="282" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">StationUseCases (Hybrid / Device / Browser)</text>
+    <rect x="454" y="306" width="358" height="37" rx="7" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="633" y="329" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">HealthRecords &amp; RemindersUseCases</text>
+    <rect x="454" y="353" width="358" height="37" rx="7" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="633" y="376" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">ConversationMemoryUseCases &amp; Tracker</text>
+    <rect x="454" y="400" width="358" height="37" rx="7" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="633" y="423" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">AssistantPolicy (طوارئ حتمية 25 ms)</text>
+    <rect x="454" y="447" width="358" height="37" rx="7" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="633" y="470" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">SpeechTextFormatter (أرقام/تشكيل/تقسيم)</text>
+    <rect x="454" y="494" width="358" height="37" rx="7" fill="#FFFFFF" stroke="#0D9488" stroke-width="1.2"/>
+    <text x="633" y="517" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">PcmAudioProcessor (280–3400 Hz + AGC)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="854" y="140" width="385" height="420" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="2.2"/>
+    <rect x="854" y="140" width="385" height="52" rx="12" fill="#B45309"/>
+    <text x="1046" y="164" text-anchor="middle" fill="#FFFFFF" font-size="14" font-weight="800">3) MediCareAI.Infrastructure</text>
+    <text x="1046" y="184" text-anchor="middle" fill="#E2E8F0" font-size="11" class="ar">التخزين والاتصالات ومزودات الذكاء</text>
+    <rect x="870" y="212" width="353" height="37" rx="7" fill="#FFFFFF" stroke="#D97706" stroke-width="1.2"/>
+    <text x="1046" y="235" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">SqliteSimulationStore (13 جدولاً + WAL)</text>
+    <rect x="870" y="259" width="353" height="37" rx="7" fill="#FFFFFF" stroke="#D97706" stroke-width="1.2"/>
+    <text x="1046" y="282" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">Additive Migrations &amp; measurement_dedup</text>
+    <rect x="870" y="306" width="353" height="37" rx="7" fill="#FFFFFF" stroke="#D97706" stroke-width="1.2"/>
+    <text x="1046" y="329" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">MQTTnet.Server 5.2.0 (TLS Port 8883)</text>
+    <rect x="870" y="353" width="353" height="37" rx="7" fill="#FFFFFF" stroke="#D97706" stroke-width="1.2"/>
+    <text x="1046" y="376" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">GroqAiProvider (SSE) + FakeAiProvider</text>
+    <rect x="870" y="400" width="353" height="37" rx="7" fill="#FFFFFF" stroke="#D97706" stroke-width="1.2"/>
+    <text x="1046" y="423" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">SpeechWorkerClient (127.0.0.1:5109)</text>
+    <rect x="870" y="447" width="353" height="37" rx="7" fill="#FFFFFF" stroke="#D97706" stroke-width="1.2"/>
+    <text x="1046" y="470" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">NetworkSecurityConfig (RFC1918 + TLS)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1265" y="140" width="365" height="420" rx="12" fill="#F8FAFC" stroke="#0F172A" stroke-width="2.2"/>
+    <rect x="1265" y="140" width="365" height="52" rx="12" fill="#0F172A"/>
+    <text x="1447" y="164" text-anchor="middle" fill="#FFFFFF" font-size="14" font-weight="800">4) MediCareAI.Api</text>
+    <text x="1447" y="184" text-anchor="middle" fill="#E2E8F0" font-size="11" class="ar">نقطة التركيب والمحاور والواجهة المستضافة</text>
+    <rect x="1281" y="212" width="333" height="37" rx="7" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.2"/>
+    <text x="1447" y="235" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">Program.cs &amp; Minimal REST Endpoints</text>
+    <rect x="1281" y="259" width="333" height="37" rx="7" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.2"/>
+    <text x="1447" y="282" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">AppAuthService (HttpOnly + CSRF + Roles)</text>
+    <rect x="1281" y="306" width="333" height="37" rx="7" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.2"/>
+    <text x="1447" y="329" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">SignalR Hub (/hubs/simulation)</text>
+    <rect x="1281" y="353" width="333" height="37" rx="7" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.2"/>
+    <text x="1447" y="376" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">VoiceWebSocketEndpoint (/ws/voice)</text>
+    <rect x="1281" y="400" width="333" height="37" rx="7" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.2"/>
+    <text x="1447" y="423" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">DeviceAudioWebSocketEndpoint (Pipelined)</text>
+    <rect x="1281" y="447" width="333" height="37" rx="7" fill="#FFFFFF" stroke="#0F172A" stroke-width="1.2"/>
+    <text x="1447" y="470" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="700" class="ar">Static Hosting: wwwroot/ (Zero CDN)</text>
+  </g>
+  <path d="M 438 350 L 412 350" fill="none" stroke="#FFFFFF" stroke-width="6.6" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 438 350 L 412 350" fill="none" stroke="#2563EB" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-cyan)"/>
+  <path d="M 854 350 L 828 350" fill="none" stroke="#FFFFFF" stroke-width="6.6" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 854 350 L 828 350" fill="none" stroke="#0D9488" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <path d="M 1265 350 L 1239 350" fill="none" stroke="#FFFFFF" stroke-width="6.6" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 1265 350 L 1239 350" fill="none" stroke="#1E293B" stroke-width="3.4" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-dark)"/>
+  <g filter="url(#shadow)">
+    <rect x="52" y="610" width="385" height="305" rx="12" fill="#FDF2F8" stroke="#DB2777" stroke-width="2.2"/>
+    <rect x="52" y="610" width="385" height="38" rx="12" fill="#DB2777"/>
+    <text x="244" y="634" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="800" class="ar">الواجهة الأمامية (Hosted Vanilla RTL)</text>
+    <text x="421" y="676" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• HTML5 + CSS3 + ES Modules (بلا React/CDN)</text>
+    <text x="421" y="714" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• Three.js + yaraani-character.glb (3D)</text>
+    <text x="421" y="752" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• robotStateMachine.js (10 حالات بصرية)</text>
+    <text x="421" y="790" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• voiceSocket.js + micSuspension.js</text>
+    <text x="421" y="828" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• guidedExam.js + voiceCommands.js (يمني)</text>
+    <text x="421" y="866" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• @microsoft/signalr 8.0.29 (محلي)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="460" y="610" width="385" height="305" rx="12" fill="#F0F9FF" stroke="#0284C7" stroke-width="2.2"/>
+    <rect x="460" y="610" width="385" height="38" rx="12" fill="#0284C7"/>
+    <text x="652" y="634" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="800" class="ar">محرك الصوت المعزول (speech_worker/worker.py)</text>
+    <text x="829" y="676" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• Python 3.12.4 + FastAPI + Uvicorn</text>
+    <text x="829" y="714" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• Loopback-Only (127.0.0.1:5109)</text>
+    <text x="829" y="752" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• Silero VAD v6 ONNX + Faster-Whisper 1.2.1</text>
+    <text x="829" y="790" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• SILMA TTS v1 (NFE=12, FP16 VRAM Ref)</text>
+    <text x="829" y="828" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• تشكيل انتقائي + تطبيع أرقام + كاش RAM</text>
+    <text x="829" y="866" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• الاعتماديات عبر install_speech_env.ps1 -WithSilmaTts</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="868" y="610" width="370" height="305" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="2.2"/>
+    <rect x="868" y="610" width="370" height="38" rx="12" fill="#059669"/>
+    <text x="1053" y="634" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="800" class="ar">برمجيات العتاد (Dual-ESP32 Core 2.0.17)</text>
+    <text x="1222" y="676" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• COM5: MediCareAI.ino (0.16.6-p31)</text>
+    <text x="1222" y="714" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">•   • BleScaleAdapter.h + BleScaleProtocol.h</text>
+    <text x="1222" y="752" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">•   • SensorQuality.h (ISR HC-SR04 + Median)</text>
+    <text x="1222" y="790" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">•   • LanTransport.h + Mqtt5Packet.h</text>
+    <text x="1222" y="828" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• COM13: YaraaniAudioNode.ino (0.16.1-p27b08)</text>
+    <text x="1222" y="866" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">•   • AudioDsp.h (64kHz NS + LED RMS 25kHz)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1261" y="610" width="369" height="305" rx="12" fill="#F5F3FF" stroke="#7C3AED" stroke-width="2.2"/>
+    <rect x="1261" y="610" width="369" height="38" rx="12" fill="#7C3AED"/>
+    <text x="1445" y="634" text-anchor="middle" fill="#FFFFFF" font-size="13" font-weight="800" class="ar">الأتمتة والاختبارات وCI/CD</text>
+    <text x="1614" y="676" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• Launch-Yaraani.bat + Orchestrator (11 خطوة)</text>
+    <text x="1614" y="714" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• check_architecture.py (فرض حدود الطبقات)</text>
+    <text x="1614" y="752" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• MediCareAI.Tests (13 جناح .NET حتمي)</text>
+    <text x="1614" y="790" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• wwwroot.test.mjs (73) + p27_b09_eval (71/71)</text>
+    <text x="1614" y="828" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• 10 حزم دخان شاملة + Playwright E2E</text>
+    <text x="1614" y="866" text-anchor="start" fill="#0F172A" font-size="11.5" font-weight="600" class="ar">• GitHub Actions: 3 مسارات خضراء (3/3)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="52" y="945" width="1578" height="195" rx="10" fill="#F8FAFC" stroke="#64748B" stroke-width="1.8"/>
+    <rect x="52" y="945" width="1578" height="32" rx="10" fill="#0F172A"/>
+    <rect x="52" y="963" width="1578" height="14" fill="#0F172A"/>
+    <text x="1614" y="966" text-anchor="start" fill="#FFFFFF" font-size="12.5" font-weight="700" class="ar">قواعد المعمارية النظيفة المفروضة آليًا (Automated Clean Architecture Governance)</text>
+    <text x="1614" y="999" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• اتجاه الاعتمادية وحيد الاتجاه نحو الداخل: Api → Infrastructure / Application → Domain (يُفحص آليًا في كل Commit عبر scripts/check_architecture.py).</text>
+    <text x="1614" y="1026" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• طبقة Domain خالية تمامًا من ASP.NET Core أو SQLite أو MQTT أو HTTP، مما يسمح باختبار قواعد القياس والملكية والمحطة خلال أجزاء من الثانية.</text>
+    <text x="1614" y="1053" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• الأسرار والشهادات (ca.pem / server.key / DeviceSecrets.h / AudioSecrets.h) وdemo.db ونماذج الذكاء معزولة تمامًا خارج Git وحزمة التسليم.</text>
+    <text x="1614" y="1080" text-anchor="start" fill="#1E293B" font-size="11.3" font-weight="600" class="ar">• قواعد تحويل الأرقام والنطق (SpO2 / الأعداد العشرية / الكيلوجرام) متكافئة ومختبرة عابرًا للغات الثلاث: C# وJavaScript وPython.</text>
+  </g>
+</svg>

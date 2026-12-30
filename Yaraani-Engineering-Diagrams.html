@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>المخططات الهندسية النهائية — مشروع يرعاني (MediCareAI · P30-D01)</title>
+  <style>
+    :root {
+      --brand: #08767b;
+      --brand-dark: #054d52;
+      --brand-soft: #eaf7f5;
+      --ink: #0f172a;
+      --muted: #475569;
+      --bg: #f4f7f8;
+      --card: #ffffff;
+      --border: #cbd5e1;
+      --warn-bg: #fffbeb;
+      --warn-border: #f59e0b;
+      --danger-bg: #fef2f2;
+      --danger-border: #ef4444;
+      --radius: 14px;
+      --shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+    }
+    * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
+    body {
+      margin: 0;
+      font-family: "Segoe UI", "Tahoma", "Arial", sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      line-height: 1.7;
+    }
+    code, .mono {
+      font-family: "Consolas", "Courier New", monospace;
+      direction: ltr;
+      unicode-bidi: embed;
+      background: #eef2f6;
+      padding: 1px 6px;
+      border-radius: 5px;
+      font-size: 0.9em;
+    }
+    .container {
+      max-width: 1380px;
+      margin: 0 auto;
+      padding: 20px 18px 56px;
+    }
+    .hero {
+      background: linear-gradient(135deg, var(--brand-dark), var(--brand));
+      color: #fff;
+      border-radius: 18px;
+      padding: 28px 28px 24px;
+      box-shadow: var(--shadow);
+      margin-bottom: 20px;
+    }
+    .hero-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+    }
+    .hero h1 {
+      margin: 0 0 6px;
+      font-size: clamp(1.45rem, 2.5vw, 2.05rem);
+      line-height: 1.3;
+    }
+    .hero p {
+      margin: 0;
+      color: #ccfbf1;
+      font-size: 0.98rem;
+      max-width: 820px;
+    }
+    .hero-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-top: 16px;
+    }
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 9px 15px;
+      border-radius: 10px;
+      font-size: 0.9rem;
+      font-weight: 700;
+      text-decoration: none;
+      border: 1.5px solid transparent;
+      cursor: pointer;
+      transition: transform 0.15s ease, background 0.15s ease;
+    }
+    .btn:hover { transform: translateY(-1px); }
+    .btn-white { background: #fff; color: var(--brand-dark); }
+    .btn-outline { background: rgba(255, 255, 255, 0.12); color: #fff; border-color: rgba(255, 255, 255, 0.45); }
+    .btn-teal { background: var(--brand); color: #fff; }
+    .btn-soft { background: var(--brand-soft); color: var(--brand-dark); border-color: #99f6e4; }
+    .btn-neutral { background: #f1f5f9; color: var(--ink); border-color: #cbd5e1; }
+    .stats {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 12px;
+      margin-top: 18px;
+    }
+    .stat {
+      background: rgba(4, 58, 62, 0.55);
+      border: 1px solid rgba(94, 234, 212, 0.35);
+      border-radius: 11px;
+      padding: 10px 14px;
+    }
+    .stat b { display: block; font-size: 1.12rem; color: #fff; }
+    .stat span { font-size: 0.82rem; color: #99f6e4; }
+
+    .toc-bar {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(255, 255, 255, 0.96);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 12px;
+      margin-bottom: 18px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      box-shadow: 0 4px 14px rgba(15, 23, 42, 0.05);
+    }
+    .toc-bar a {
+      text-decoration: none;
+      color: var(--brand-dark);
+      background: var(--brand-soft);
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.86rem;
+      font-weight: 700;
+      border: 1px solid #b5e4de;
+    }
+    .toc-bar a:hover { background: var(--brand); color: #fff; }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 16px;
+      margin-bottom: 22px;
+    }
+    .info-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px 20px;
+      box-shadow: var(--shadow);
+    }
+    .info-card.warn { background: var(--warn-bg); border-color: var(--warn-border); }
+    .info-card h2 {
+      margin: 0 0 10px;
+      font-size: 1.08rem;
+      color: var(--brand-dark);
+    }
+    .info-card.warn h2 { color: #92400e; }
+    .info-card ul { margin: 0; padding-right: 20px; }
+    .info-card li { margin-bottom: 5px; font-size: 0.92rem; }
+
+    .legend-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 9px 14px;
+    }
+    .legend-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 0.88rem;
+      font-weight: 600;
+    }
+    .wire-swatch {
+      width: 34px;
+      height: 5px;
+      border-radius: 99px;
+      flex-shrink: 0;
+    }
+    .wire-swatch.dashed {
+      height: 0;
+      border-top: 4px dashed;
+      background: transparent !important;
+    }
+
+    .diagram-card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 20px 22px 22px;
+      margin-bottom: 22px;
+      box-shadow: var(--shadow);
+      break-inside: avoid;
+    }
+    .diagram-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+    .diagram-title {
+      margin: 0;
+      font-size: 1.24rem;
+      color: var(--ink);
+    }
+    .badge {
+      display: inline-block;
+      background: var(--brand);
+      color: #fff;
+      font-size: 0.8rem;
+      font-weight: 800;
+      padding: 2px 10px;
+      border-radius: 999px;
+      margin-left: 8px;
+      vertical-align: middle;
+    }
+    .diagram-sub {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+    .format-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+    .format-links a, .format-links button {
+      font-size: 0.83rem;
+      padding: 6px 11px;
+      border-radius: 8px;
+    }
+    .diagram-frame {
+      border: 1.5px solid #cbd5e1;
+      border-radius: 12px;
+      overflow: hidden;
+      background: #f8fafc;
+      cursor: zoom-in;
+      position: relative;
+    }
+    .diagram-frame img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    .zoom-hint {
+      position: absolute;
+      bottom: 10px;
+      left: 10px;
+      background: rgba(15, 23, 42, 0.78);
+      color: #fff;
+      font-size: 0.78rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      pointer-events: none;
+    }
+    .diagram-notes {
+      margin: 14px 0 0;
+      padding-right: 20px;
+      font-size: 0.92rem;
+      color: #1e293b;
+    }
+    .diagram-notes li { margin-bottom: 4px; }
+
+    /* Offline Zoom Lightbox */
+    .lightbox {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: rgba(15, 23, 42, 0.92);
+      flex-direction: column;
+      padding: 14px;
+    }
+    .lightbox.open { display: flex; }
+    .lightbox-bar {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      color: #fff;
+      padding-bottom: 10px;
+    }
+    .lightbox-canvas {
+      flex: 1;
+      overflow: auto;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+      background: #f8fafc;
+      border-radius: 12px;
+      padding: 12px;
+    }
+    .lightbox-canvas img {
+      transform-origin: top center;
+      transition: width 0.15s ease;
+      max-width: none;
+      height: auto;
+    }
+
+    footer {
+      text-align: center;
+      color: var(--muted);
+      font-size: 0.88rem;
+      margin-top: 24px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
+    }
+
+    @media print {
+      @page { size: A3 landscape; margin: 8mm; }
+      body { background: #fff; }
+      .toc-bar, .hero-actions, .format-links, .zoom-hint, .lightbox { display: none !important; }
+      .container { max-width: none; padding: 0; }
+      .diagram-card { box-shadow: none; page-break-after: always; border: 1px solid #94a3b8; }
+      .diagram-card:last-of-type { page-break-after: auto; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <div class="hero-top">
+        <div>
+          <h1>المخططات الهندسية النهائية — مشروع يرعاني (MediCareAI · P30-D01)</h1>
+          <p>مجموعة المخططات الكهربائية والتوصيلات بأسلوب Fritzing والمعمارية البرمجية وتدفق البيانات المعتمدة للتركيب الفعلي والعرض الجامعي — تعمل محليًا بالكامل بدون إنترنت.</p>
+        </div>
+      </div>
+      <div class="hero-actions">
+        <a class="btn btn-white" href="docs/diagrams/Yaraani-All-Engineering-Diagrams-A3.pdf" target="_blank">تحميل الكتيّب الكامل للطباعة (A3 PDF — 7 صفحات)</a>
+        <button class="btn btn-outline" type="button" onclick="window.print()">طباعة الصفحة بحجم A3</button>
+        <a class="btn btn-outline" href="Yaraani-Project-Guide.html">العودة إلى دليل المشروع الشامل</a>
+      </div>
+      <div class="stats">
+        <div class="stat"><b>7 مخططات هندسية</b><span>نظام · COM5 · COM13 · طاقة · توصيلات · برمجيات · تدفق</span></div>
+        <div class="stat"><b>4 صيغ لكل مخطط</b><span>Draw.io (قابل للتعديل) · SVG · PNG 3360×2376 · A3 PDF</span></div>
+        <div class="stat"><b>التزام صارم بـ Firmware</b><span>COM5 (0.16.0-p27b07) + COM13 (0.16.1-p27b08)</span></div>
+        <div class="stat"><b>صدق هندسي 100%</b><span>تمييز القيم غير المؤكدة عن التوصيات الهندسية المنفصلة</span></div>
+      </div>
+    </header>
+
+    <nav class="toc-bar" aria-label="التنقل السريع بين المخططات">
+      <a href="#d01">01 النظام الكامل</a>
+      <a href="#d02">02 كهربائي COM5</a>
+      <a href="#d03">03 كهربائي COM13</a>
+      <a href="#d04">04 الطاقة والأرضي</a>
+      <a href="#d05">05 التوصيلات الكامل</a>
+      <a href="#d06">06 معمارية البرمجيات</a>
+      <a href="#d07">07 تدفق البيانات والاتصالات</a>
+    </nav>
+
+    <section class="grid-2">
+      <div class="info-card">
+        <h2>مفتاح ألوان الأسلاك الموحد (Unified Wire Color Legend)</h2>
+        <div class="legend-grid">
+          <div class="legend-item"><span class="wire-swatch" style="background:#D92D20"></span>تغذية <code>5V</code> (USB / VIN / 5V منفصل لـ LM386)</div>
+          <div class="legend-item"><span class="wire-swatch" style="background:#EA580C"></span>تغذية <code>3.3V</code> (MLX90614 / MAX30100 / HW-511)</div>
+          <div class="legend-item"><span class="wire-swatch" style="background:#1E293B"></span>الأرضي المشترك <code>GND</code></div>
+          <div class="legend-item"><span class="wire-swatch" style="background:#2563EB"></span>ناقل <code>I2C SDA</code> (<code>GPIO 21</code>)</div>
+          <div class="legend-item"><span class="wire-swatch" style="background:#7C3AED"></span>ناقل <code>I2C SCL</code> (<code>GPIO 22</code>)</div>
+          <div class="legend-item"><span class="wire-swatch" style="background:#0D9488"></span>حساسات وبازر (<code>GPIO 27 / 32 / 35 / 25</code>)</div>
+          <div class="legend-item"><span class="wire-swatch" style="background:#16A34A"></span>مصابيح الحالة على COM5 (<code>GPIO 18 / 19 / 23</code>)</div>
+          <div class="legend-item"><span class="wire-swatch" style="background:#B45309"></span>إشارة الصوت <code>DAC2</code> (<code>GPIO 26 · MAX_DAC=16</code>)</div>
+          <div class="legend-item"><span class="wire-swatch" style="background:#DB2777"></span>ليدات الصوت <code>25 kHz PWM</code> (<code>GPIO 18</code>)</div>
+          <div class="legend-item"><span class="wire-swatch dashed" style="border-color:#0284C7"></span>لاسلكي (<code>BLE GATT FFF0/FFF1</code> / Wi-Fi TLS)</div>
+          <div class="legend-item"><span class="wire-swatch dashed" style="border-color:#94A3B8"></span>مستثنى / غير موصول (<code>MAX4466 GPIO34</code> / <code>GPIO19 NC</code>)</div>
+        </div>
+      </div>
+
+      <div class="info-card warn">
+        <h2>قاعدة الصدق الهندسي والقيم غير المؤكدة (مفصولة عن التوصيات)</h2>
+        <ul>
+          <li><strong>القيم المركّبة فعليًا وغير المقاسة مخبريًا:</strong> قيم مقاومات الليدات الثلاثة على <code>COM5</code>، ومقاومات الليدات الأربعة على <code>COM13</code>، ومقاومتَي مقسّم الجهد على <code>HC-SR04 ECHO</code>، ومواصفات السماعتين (الأوم/الواط) موثّقة صراحةً بعبارة <strong>«غير مؤكدة»</strong>.</li>
+          <li><strong>التوصيات الهندسية المنفصلة (ليست قياسات مخبرية):</strong> مقسّم الجهد <code>1 kΩ + 2 kΩ</code> (≤ 3.33V لحماية <code>GPIO35</code>)، ومقاومات الليدات <code>≥ 220–330 Ω</code> لكل ليد (للبقاء تحت <code>24 mA</code> على <code>GPIO18</code>)، وإبقاء <code>MAX_DAC = 16</code>.</li>
+          <li><strong>العناصر المستثناة:</strong> ميكروفون <code>MAX4466 (GPIO34)</code> وجهاز قياس الضغط <code>USB-C</code> مستثنيان صراحةً، ولم تُضَف أي مكثفات أو مكونات إضافية غير مثبت وجودها.</li>
+        </ul>
+      </div>
+    </section>
+
+    <main>
+      <article class="diagram-card" id="d01">
+        <div class="diagram-head">
+          <div>
+            <h2 class="diagram-title"><span class="badge">01</span>مخطط النظام الكامل (Full System Overview)</h2>
+            <p class="diagram-sub">التكامل بين الواجهة العربية RTL، خادم ASP.NET Core (.NET 10)، محرك الصوت المحلي المعزول، Groq، ولوحتي ESP32 (COM5 + COM13).</p>
+          </div>
+          <div class="format-links">
+            <button class="btn btn-teal" type="button" onclick="openLightbox('docs/diagrams/01-full-system-overview.svg', '01 — مخطط النظام الكامل')">تكبير تفاعلي</button>
+            <a class="btn btn-soft" href="docs/diagrams/01-full-system-overview.svg" target="_blank">SVG</a>
+            <a class="btn btn-neutral" href="docs/diagrams/01-full-system-overview.png" target="_blank">PNG عالي الدقة</a>
+            <a class="btn btn-neutral" href="docs/diagrams/01-full-system-overview.pdf" target="_blank">A3 PDF</a>
+            <a class="btn btn-neutral" href="docs/diagrams/01-full-system-overview.drawio" download>Draw.io</a>
+          </div>
+        </div>
+        <div class="diagram-frame" onclick="openLightbox('docs/diagrams/01-full-system-overview.svg', '01 — مخطط النظام الكامل')">
+          <img src="docs/diagrams/01-full-system-overview.svg" alt="01 — مخطط النظام الكامل لمشروع يرعاني" />
+          <span class="zoom-hint">انقر للتكبير والفحص التفصيلي</span>
+        </div>
+        <ul class="diagram-notes">
+          <li>يُبيّن دور كل طبقة في النظام وتوزيع المسؤوليات بين لوحة الحساسات <code>COM5</code> ولوحة الصوت والليدات <code>COM13</code> والوضع الهجين <code>Hybrid Audio</code>.</li>
+          <li>يوضّح عزل محرك الصوت على <code>127.0.0.1:5109</code> واستثناء <code>MAX4466</code> وجهاز الضغط <code>USB-C</code> صراحةً.</li>
+        </ul>
+      </article>
+
+      <article class="diagram-card" id="d02">
+        <div class="diagram-head">
+          <div>
+            <h2 class="diagram-title"><span class="badge">02</span>المخطط الكهربائي للوحة COM5 وجميع ملحقاتها (ESP32 #1 Schematic)</h2>
+            <p class="diagram-sub">أسلوب Fritzing التفصيلي لجميع الحساسات والمنافذ ومقسّم الجهد ومصابيح الحالة والجرس والميزان اللاسلكي BLE.</p>
+          </div>
+          <div class="format-links">
+            <button class="btn btn-teal" type="button" onclick="openLightbox('docs/diagrams/02-com5-sensor-node-schematic.svg', '02 — المخطط الكهربائي للوحة COM5')">تكبير تفاعلي</button>
+            <a class="btn btn-soft" href="docs/diagrams/02-com5-sensor-node-schematic.svg" target="_blank">SVG</a>
+            <a class="btn btn-neutral" href="docs/diagrams/02-com5-sensor-node-schematic.png" target="_blank">PNG عالي الدقة</a>
+            <a class="btn btn-neutral" href="docs/diagrams/02-com5-sensor-node-schematic.pdf" target="_blank">A3 PDF</a>
+            <a class="btn btn-neutral" href="docs/diagrams/02-com5-sensor-node-schematic.drawio" download>Draw.io</a>
+          </div>
+        </div>
+        <div class="diagram-frame" onclick="openLightbox('docs/diagrams/02-com5-sensor-node-schematic.svg', '02 — المخطط الكهربائي للوحة COM5')">
+          <img src="docs/diagrams/02-com5-sensor-node-schematic.svg" alt="02 — المخطط الكهربائي للوحة COM5 وجميع ملحقاتها" />
+          <span class="zoom-hint">انقر للتكبير والفحص التفصيلي</span>
+        </div>
+        <ul class="diagram-notes">
+          <li><code>I2C</code> مشترك على <code>GPIO21 (SDA)</code> و<code>GPIO22 (SCL)</code> لكل من <code>MLX90614 (0x5A)</code> و<code>MAX30100 (0x57, IR=14.2 mA)</code> بتغذية <code>3.3V</code>.</li>
+          <li><code>HW-511</code> على <code>GPIO27</code>، و<code>HC-SR04</code> على <code>5V</code> و<code>TRIG=GPIO32</code> و<code>ECHO→مقسّم جهد→GPIO35</code> (قيم مقاومتَي المقسّم ومقاومات الليدات الثلاثة <code>GPIO18/19/23</code> موثّقة كـ «غير مؤكدة»).</li>
+          <li>الميزان الذكي <code>IF_B2A</code> يتصل لاسلكيًا فقط عبر <code>BLE GATT (FFF0/FFF1)</code> بكيلوجرام حصريًا وبطاريات ذاتية.</li>
+        </ul>
+      </article>
+
+      <article class="diagram-card" id="d03">
+        <div class="diagram-head">
+          <div>
+            <h2 class="diagram-title"><span class="badge">03</span>المخطط الكهربائي للوحة COM13 وجميع ملحقاتها (ESP32 #2 Schematic)</h2>
+            <p class="diagram-sub">مضخّما الصوت المستقلان LM386 والسماعتان على GPIO26 + الليدات الأربعة المتفاعلة بالتوازي على GPIO18 + استثناء MAX4466.</p>
+          </div>
+          <div class="format-links">
+            <button class="btn btn-teal" type="button" onclick="openLightbox('docs/diagrams/03-com13-audio-led-schematic.svg', '03 — المخطط الكهربائي للوحة COM13')">تكبير تفاعلي</button>
+            <a class="btn btn-soft" href="docs/diagrams/03-com13-audio-led-schematic.svg" target="_blank">SVG</a>
+            <a class="btn btn-neutral" href="docs/diagrams/03-com13-audio-led-schematic.png" target="_blank">PNG عالي الدقة</a>
+            <a class="btn btn-neutral" href="docs/diagrams/03-com13-audio-led-schematic.pdf" target="_blank">A3 PDF</a>
+            <a class="btn btn-neutral" href="docs/diagrams/03-com13-audio-led-schematic.drawio" download>Draw.io</a>
+          </div>
+        </div>
+        <div class="diagram-frame" onclick="openLightbox('docs/diagrams/03-com13-audio-led-schematic.svg', '03 — المخطط الكهربائي للوحة COM13')">
+          <img src="docs/diagrams/03-com13-audio-led-schematic.svg" alt="03 — المخطط الكهربائي للوحة COM13 وجميع ملحقاتها" />
+          <span class="zoom-hint">انقر للتكبير والفحص التفصيلي</span>
+        </div>
+        <ul class="diagram-notes">
+          <li><code>GPIO26 (DAC2)</code> يغذّي إشارة الصوت المشتركة لمدخلَي <code>LM386 #1</code> و<code>LM386 #2</code> بحد أمان صارم <code>MAX_DAC = 16</code> وإطفاء كامل أثناء الصمت.</li>
+          <li><code>GPIO18</code> يقود <strong>4 ليدات بالتوازي</strong> بمقاومة مستقلة لكل ليد (<code>R1..R4</code> — غير مؤكدة القيمة الفعلية) عبر PWM فوق صوتي <code>25 kHz</code>، و<code>GPIO19</code> غير موصول، و<code>MAX4466 (GPIO34)</code> مستثنى.</li>
+        </ul>
+      </article>
+
+      <article class="diagram-card" id="d04">
+        <div class="diagram-head">
+          <div>
+            <h2 class="diagram-title"><span class="badge">04</span>مخطط توزيع الطاقة والأرضي (Power &amp; Ground Distribution)</h2>
+            <p class="diagram-sub">مصادر التغذية الموثّقة فعليًا، وعزل خط 5V المنفصل لمضخّمي الصوت، وتوحيد الأرضي المرجعي Common GND.</p>
+          </div>
+          <div class="format-links">
+            <button class="btn btn-teal" type="button" onclick="openLightbox('docs/diagrams/04-power-and-ground-distribution.svg', '04 — مخطط توزيع الطاقة والأرضي')">تكبير تفاعلي</button>
+            <a class="btn btn-soft" href="docs/diagrams/04-power-and-ground-distribution.svg" target="_blank">SVG</a>
+            <a class="btn btn-neutral" href="docs/diagrams/04-power-and-ground-distribution.png" target="_blank">PNG عالي الدقة</a>
+            <a class="btn btn-neutral" href="docs/diagrams/04-power-and-ground-distribution.pdf" target="_blank">A3 PDF</a>
+            <a class="btn btn-neutral" href="docs/diagrams/04-power-and-ground-distribution.drawio" download>Draw.io</a>
+          </div>
+        </div>
+        <div class="diagram-frame" onclick="openLightbox('docs/diagrams/04-power-and-ground-distribution.svg', '04 — مخطط توزيع الطاقة والأرضي')">
+          <img src="docs/diagrams/04-power-and-ground-distribution.svg" alt="04 — مخطط توزيع الطاقة والأرضي" />
+          <span class="zoom-hint">انقر للتكبير والفحص التفصيلي</span>
+        </div>
+        <ul class="diagram-notes">
+          <li>يُظهر فصل تغذية <code>5V</code> لمضخّمي <code>LM386</code> (الموثّقة في R05 عبر مخرج <code>Arduino Due 5V</code>) مع اشتراك الأرضي المرجعي <code>GND</code> فقط لإزالة ضوضاء USB/Wi-Fi.</li>
+          <li>الميزان <code>IF_B2A</code> معزول كلفانيًا ببطارياته الداخلية، ولم تُضَف أي مكونات طاقة غير مثبت وجودها.</li>
+        </ul>
+      </article>
+
+      <article class="diagram-card" id="d05">
+        <div class="diagram-head">
+          <div>
+            <h2 class="diagram-title"><span class="badge">05</span>مخطط التوصيلات الكامل (Complete Wiring Diagram)</h2>
+            <p class="diagram-sub">الخريطة التجميعية الكاملة للوحتين COM5 وCOM13 معًا بأسلوب Fritzing مع ألوان الأسلاك الموحدة والملاحظات الهندسية المنفصلة.</p>
+          </div>
+          <div class="format-links">
+            <button class="btn btn-teal" type="button" onclick="openLightbox('docs/diagrams/05-complete-wiring-diagram.svg', '05 — مخطط التوصيلات الكامل')">تكبير تفاعلي</button>
+            <a class="btn btn-soft" href="docs/diagrams/05-complete-wiring-diagram.svg" target="_blank">SVG</a>
+            <a class="btn btn-neutral" href="docs/diagrams/05-complete-wiring-diagram.png" target="_blank">PNG عالي الدقة</a>
+            <a class="btn btn-neutral" href="docs/diagrams/05-complete-wiring-diagram.pdf" target="_blank">A3 PDF</a>
+            <a class="btn btn-neutral" href="docs/diagrams/05-complete-wiring-diagram.drawio" download>Draw.io</a>
+          </div>
+        </div>
+        <div class="diagram-frame" onclick="openLightbox('docs/diagrams/05-complete-wiring-diagram.svg', '05 — مخطط التوصيلات الكامل')">
+          <img src="docs/diagrams/05-complete-wiring-diagram.svg" alt="05 — مخطط التوصيلات الكامل Wiring Diagram" />
+          <span class="zoom-hint">انقر للتكبير والفحص التفصيلي</span>
+        </div>
+        <ul class="diagram-notes">
+          <li>يجمع كامل عتاد المشروع في لوحة واحدة جاهزة للطباعة على ورق <code>A3</code> كمرجع مباشر للتركيب والفحص الميداني قبل التشغيل.</li>
+        </ul>
+      </article>
+
+      <article class="diagram-card" id="d06">
+        <div class="diagram-head">
+          <div>
+            <h2 class="diagram-title"><span class="badge">06</span>مخطط معمارية النظام البرمجي (Software Architecture)</h2>
+            <p class="diagram-sub">طبقات Clean Architecture الأربع في .NET 10 والواجهة المحلية RTL ومحرك الصوت Python وبرمجيات اللوحتين وCI/CD.</p>
+          </div>
+          <div class="format-links">
+            <button class="btn btn-teal" type="button" onclick="openLightbox('docs/diagrams/06-software-architecture.svg', '06 — مخطط معمارية النظام البرمجي')">تكبير تفاعلي</button>
+            <a class="btn btn-soft" href="docs/diagrams/06-software-architecture.svg" target="_blank">SVG</a>
+            <a class="btn btn-neutral" href="docs/diagrams/06-software-architecture.png" target="_blank">PNG عالي الدقة</a>
+            <a class="btn btn-neutral" href="docs/diagrams/06-software-architecture.pdf" target="_blank">A3 PDF</a>
+            <a class="btn btn-neutral" href="docs/diagrams/06-software-architecture.drawio" download>Draw.io</a>
+          </div>
+        </div>
+        <div class="diagram-frame" onclick="openLightbox('docs/diagrams/06-software-architecture.svg', '06 — مخطط معمارية النظام البرمجي')">
+          <img src="docs/diagrams/06-software-architecture.svg" alt="06 — مخطط معمارية النظام البرمجي" />
+          <span class="zoom-hint">انقر للتكبير والفحص التفصيلي</span>
+        </div>
+        <ul class="diagram-notes">
+          <li>اتجاه الاعتمادية وحيد الاتجاه نحو طبقة <code>Domain</code> النقية، ويُفرض آليًا عبر <code>scripts/check_architecture.py</code>.</li>
+        </ul>
+      </article>
+
+      <article class="diagram-card" id="d07">
+        <div class="diagram-head">
+          <div>
+            <h2 class="diagram-title"><span class="badge">07</span>مخطط تدفق البيانات والاتصالات (Data &amp; Communication Flow)</h2>
+            <p class="diagram-sub">مسار المحادثة الصوتية الهجينة (4.58 ثانية حتى أول صوت) ومسار الفحص الشامل 4/4 وملخص المنافذ والبروتوكولات وضوابط الأمان.</p>
+          </div>
+          <div class="format-links">
+            <button class="btn btn-teal" type="button" onclick="openLightbox('docs/diagrams/07-data-and-communication-flow.svg', '07 — مخطط تدفق البيانات والاتصالات')">تكبير تفاعلي</button>
+            <a class="btn btn-soft" href="docs/diagrams/07-data-and-communication-flow.svg" target="_blank">SVG</a>
+            <a class="btn btn-neutral" href="docs/diagrams/07-data-and-communication-flow.png" target="_blank">PNG عالي الدقة</a>
+            <a class="btn btn-neutral" href="docs/diagrams/07-data-and-communication-flow.pdf" target="_blank">A3 PDF</a>
+            <a class="btn btn-neutral" href="docs/diagrams/07-data-and-communication-flow.drawio" download>Draw.io</a>
+          </div>
+        </div>
+        <div class="diagram-frame" onclick="openLightbox('docs/diagrams/07-data-and-communication-flow.svg', '07 — مخطط تدفق البيانات والاتصالات')">
+          <img src="docs/diagrams/07-data-and-communication-flow.svg" alt="07 — مخطط تدفق البيانات والاتصالات" />
+          <span class="zoom-hint">انقر للتكبير والفحص التفصيلي</span>
+        </div>
+        <ul class="diagram-notes">
+          <li>يوثّق أزمنة الاستجابة الفعلية المقاسة ميدانيًا في <code>P28</code> و<code>P29-HW-01</code> ومسار الإلغاء الفوري <code>audio_stop</code> والعودة التلقائية للمتصفح.</li>
+        </ul>
+      </article>
+    </main>
+
+    <footer>
+      يرعاني — نرعاك بين أهلك (MediCareAI) · حزمة المخططات الهندسية النهائية (P30-D01) · جميع الملفات تعمل محليًا بدون إنترنت · قابلة للطباعة بحجم A3
+    </footer>
+  </div>
+
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="عرض مكبّر للمخطط">
+    <div class="lightbox-bar">
+      <strong id="lbTitle">المخطط</strong>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-outline" type="button" onclick="zoomBy(25)">تكبير +</button>
+        <button class="btn btn-outline" type="button" onclick="zoomBy(-25)">تصغير −</button>
+        <button class="btn btn-outline" type="button" onclick="resetZoom()">100%</button>
+        <button class="btn btn-white" type="button" onclick="closeLightbox()">إغلاق (Esc)</button>
+      </div>
+    </div>
+    <div class="lightbox-canvas" id="lbCanvas" onclick="if (event.target === this) closeLightbox()">
+      <img id="lbImg" src="" alt="مخطط مكبّر" />
+    </div>
+  </div>
+
+  <script>
+    let currentZoom = 100;
+    function openLightbox(src, title) {
+      const lb = document.getElementById('lightbox');
+      const img = document.getElementById('lbImg');
+      document.getElementById('lbTitle').textContent = title;
+      img.src = src;
+      currentZoom = 100;
+      img.style.width = '100%';
+      lb.classList.add('open');
+    }
+    function closeLightbox() {
+      document.getElementById('lightbox').classList.remove('open');
+    }
+    function zoomBy(delta) {
+      currentZoom = Math.max(50, Math.min(300, currentZoom + delta));
+      document.getElementById('lbImg').style.width = currentZoom + '%';
+    }
+    function resetZoom() {
+      currentZoom = 100;
+      document.getElementById('lbImg').style.width = '100%';
+    }
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeLightbox();
+    });
+  </script>
+</body>
+</html>

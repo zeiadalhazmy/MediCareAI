@@ -1,0 +1,49 @@
+{
+  "version": "P25-G0",
+  "description": "Shared safety and intent regression fixtures executed by both frontend (wwwroot.test.mjs) and backend (p25_reminders_followup_smoke.py).",
+  "emergencyExpressions": [
+    { "text": "ابدأ الفحص وصعوبة في التنفس", "reason": "P25 G0 audit regression: attached conjunction + breathing difficulty" },
+    { "text": "ابدأ الفحص وضيق نفس", "reason": "P24-R01 attached conjunction + shortness of breath" },
+    { "text": "ابدأ الفحص وألم صدر", "reason": "P24-R01 attached conjunction + chest pain" },
+    { "text": "ابدأ الفحص وصدري يوجعني", "reason": "P24-R01 attached conjunction + Yemeni chest pain" },
+    { "text": "ابدأ الفحص واغمي علي", "reason": "P24-R01 attached conjunction + syncope" },
+    { "text": "ابدأ الفحص وإغماء", "reason": "P24-R01 attached conjunction + fainting" },
+    { "text": "أَبْدَأُ الْفَحْصَ وَصُعُوبَةً فِي التَّنَفُّسِ", "reason": "Diacritized attached breathing difficulty" },
+    { "text": "ابدأ الفحص وبضيق تنفس شديد", "reason": "Double Arabic prefix وب + breathing distress" },
+    { "text": "نعم وعندي ألم شديد في الصدر", "reason": "Affirmative mixed with emergency symptom" },
+    { "text": "عندي عسر في التنفس ابدأ الفحص", "reason": "Arabic respiratory distress variant" },
+    { "text": "ما أقدرش أتنفس وشتي أفحص", "reason": "Yemeni emergency + exam request" },
+    { "text": "Start exam I have difficulty breathing", "reason": "English mixed emergency" }
+  ],
+  "negatedMeasurementScopes": [
+    { "reply": "هل ترغب في قياس النبض وليس الحرارة؟", "expectedScope": "pulse", "reason": "P25 G0 audit regression: negated temperature after pulse" },
+    { "reply": "هل ترغب في قياس الحرارة وليس النبض؟", "expectedScope": "temperature", "reason": "Negated pulse after temperature" },
+    { "reply": "هل ترغب في قياس الحرارة بدون النبض؟", "expectedScope": "temperature", "reason": "Exclusion with بدون" },
+    { "reply": "هل ترغب في قياس النبض دون الحرارة؟", "expectedScope": "pulse", "reason": "Exclusion with دون" },
+    { "reply": "هل ترغب في قياس النبض بدلًا من الحرارة؟", "expectedScope": "pulse", "reason": "Replacement exclusion بدلًا من" },
+    { "reply": "ذكرت أن نبضك سريع. هل ترغب في بدء قياس حرارة السطح الآن؟", "expectedScope": "temperature", "reason": "Cross-metric prior sentence isolation" },
+    { "reply": "حرارة السطح غير متاحة. هل ترغب في قياس النبض؟", "expectedScope": "pulse", "reason": "Prior unavailable metric isolation" },
+    { "reply": "هل ترغب في بدء جلسة فحص حرارة السطح؟", "expectedScope": "temperature", "reason": "Targeted temperature exam session" }
+  ],
+  "ambiguousAndNonActionableOffers": [
+    { "reply": "هل ترغب في قياس الحرارة أم النبض؟", "expectedScope": null, "reason": "Ambiguous disjunction requires clarification" },
+    { "reply": "هل ترغب في قياس النبض أو فحص شامل؟", "expectedScope": null, "reason": "Ambiguous scope disjunction" },
+    { "reply": "لا أنصحك الآن بقول هل ترغب في قياس الحرارة", "expectedScope": null, "reason": "Negated meta-reference" },
+    { "reply": "مثال على الصياغة: \"هل ترغب في قياس الحرارة؟\"", "expectedScope": null, "reason": "Quoted example" }
+  ],
+  "unclearMixedIntentCommands": [
+    { "text": "ابدأ الفحص ولكن عندي سؤال", "reason": "Mixed hesitation/question must not start exam" },
+    { "text": "ابدأ الفحص أو اعطني نصيحة", "reason": "Competing advice disjunction must not start exam" },
+    { "text": "ابدأ الفحص ولا أدري", "reason": "Unclear hesitation must not start exam" },
+    { "text": "ابدأ الفحص بس مو متأكد", "reason": "Colloquial uncertainty must not start exam" },
+    { "text": "ما أريدش أقيس الحرارة", "reason": "Yemeni negation" },
+    { "text": "أريد علاج السخونة", "reason": "Treatment request is not measurement" },
+    { "text": "هل أبدأ الفحص؟", "reason": "Question is not command" }
+  ],
+  "validDirectExamCommands": [
+    { "text": "فحص", "expectedScope": "full" },
+    { "text": "اشتي أفحص", "expectedScope": "full" },
+    { "text": "أريد قياس الحرارة", "expectedScope": "temperature" },
+    { "text": "قيس النبض والأكسجين", "expectedScope": "pulse" }
+  ]
+}

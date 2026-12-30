@@ -7,18 +7,325 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
-      - run: dotnet build src/MediCareAI.Api -c Release
-      - name: API smoke tests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify Clean Architecture dependency boundaries
+        run: python3 scripts/check_architecture.py
+      - name: Build solution (Release)
+        run: dotnet build MediCareAI.slnx -c Release
+      - name: Vanilla Web UI (wwwroot) unit and security tests
+        run: node --test tests/wwwroot/wwwroot.test.mjs
+      - name: ESP32 firmware protocol and TLS IPv4 SAN verification tests
         shell: bash
         run: |
-          dotnet run --project src/MediCareAI.Api -c Release --no-build -- --urls http://127.0.0.1:5100 > /tmp/medicare.log 2>&1 &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true; cat /tmp/medicare.log' EXIT
+          set -euo pipefail
+          if grep -En "setInsecure[[:space:]]*\(" firmware/esp32/MediCareAI/* firmware/esp32/YaraaniAudioNode/*; then
+            echo "ERROR: setInsecure() is forbidden in ESP32 firmware"
+            exit 1
+          fi
+          temp=$(mktemp -d)
+          trap 'rm -rf "$temp"' EXIT
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/mqtt5_packet_test.cpp -o "$temp/mqtt5_packet_test"
+          "$temp/mqtt5_packet_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/sensor_quality_test.cpp -o "$temp/sensor_quality_test"
+          "$temp/sensor_quality_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/indicators_test.cpp -o "$temp/indicators_test"
+          "$temp/indicators_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/ble_scale_protocol_test.cpp -o "$temp/ble_scale_protocol_test"
+          "$temp/ble_scale_protocol_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/audio_dsp_test.cpp -o "$temp/audio_dsp_test"
+          "$temp/audio_dsp_test"
+          g++ -std=c++11 -Wall -Wextra -Werror firmware/esp32/tests/tls_verify_test.cpp -o "$temp/tls_verify_test"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=MediCareAI LAN Demo CA" \
+            -addext "basicConstraints=critical,CA:TRUE,pathlen:0" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout "$temp/ca.key" -out "$temp/ca.pem" >/dev/null 2>&1
+          cat > "$temp/san.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          req_extensions = v3_req
+          prompt = no
+          [dn]
+          CN = 192.168.8.111
+          [v3_req]
+          subjectAltName = IP:192.168.8.111
+          basicConstraints = CA:FALSE
+          keyUsage = digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          EOF
+          openssl req -newkey rsa:2048 -nodes -keyout "$temp/server.key" -out "$temp/server.csr" -config "$temp/san.cnf" >/dev/null 2>&1
+          openssl x509 -req -in "$temp/server.csr" -CA "$temp/ca.pem" -CAkey "$temp/ca.key" -CAcreateserial \
+            -out "$temp/server.pem" -days 1 -extensions v3_req -extfile "$temp/san.cnf" >/dev/null 2>&1
+          openssl x509 -in "$temp/server.pem" -outform der -out "$temp/server.der"
+          "$temp/tls_verify_test" "$temp/server.der" 192.168.8.111 192.168.8.112
+      - name: Install MQTT, SignalR and Playwright test clients
+        run: |
+          python3 -m venv /tmp/medicare-test-venv
+          /tmp/medicare-test-venv/bin/pip install paho-mqtt==2.1.0 websockets==15.0.1 playwright==1.52.0
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            /tmp/medicare-test-venv/bin/playwright install chromium
+          fi
+      - name: API, MQTT, session, realtime and AI assistant smoke tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
+          export MEDICARE_MQTT_ENABLED=true
+          export MEDICARE_DB_PATH="$temp/medicare.db"
+          trap 'if [[ -n "${pid:-}" ]]; then kill "$pid" 2>/dev/null || true; fi; cat "$temp/server.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          start() {
+            dotnet src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll --urls http://127.0.0.1:5100 >> "$temp/server.log" 2>&1 &
+            pid=$!
+            for i in {1..30}; do
+              if curl -fsS http://127.0.0.1:5100/health >/dev/null 2>&1; then return; fi
+              sleep 1
+            done
+            return 1
+          }
+          start
+          pwsh -NoProfile -File scripts/smoke.ps1 -StateFile "$temp/state.json"
+          /tmp/medicare-test-venv/bin/python scripts/mqtt_smoke.py
+          python3 scripts/session_smoke.py "$temp/session-state.json"
+          /tmp/medicare-test-venv/bin/python scripts/realtime_smoke.py
+          python3 scripts/assistant_smoke.py "$temp/assistant-state.json"
+          kill "$pid"
+          wait "$pid" || true
+          pid=
+          export MEDICARE_DEVICE_ONLINE_SECONDS=5
+          start
+          pwsh -NoProfile -File scripts/smoke.ps1 -StateFile "$temp/state.json" -VerifyRestart
+          python3 scripts/session_smoke.py "$temp/session-state.json" --restart
+          python3 scripts/assistant_smoke.py "$temp/assistant-state.json" --restart
+          python3 scripts/device_sync_smoke.py \
+            --phase run \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/device-sync-state.json" \
+            --offline-wait-seconds 6
+          /tmp/medicare-test-venv/bin/python scripts/idempotency_smoke.py \
+            --phase run \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/idempotency-state.json" \
+            --db-path "$MEDICARE_DB_PATH"
+          kill "$pid"
+          wait "$pid" || true
+          pid=
+          start
+          python3 scripts/device_sync_smoke.py \
+            --phase restart \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/device-sync-state.json"
+          /tmp/medicare-test-venv/bin/python scripts/idempotency_smoke.py \
+            --phase restart \
+            --base-url http://127.0.0.1:5100 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --state-file "$temp/idempotency-state.json" \
+            --db-path "$MEDICARE_DB_PATH"
+          kill "$pid"
+          wait "$pid" || true
+          pid=
+          export MEDICARE_AI_PROVIDER=Unavailable
+          start
+          python3 scripts/assistant_smoke.py "$temp/assistant-state.json" --provider-unavailable
+          kill "$pid"
+          wait "$pid" || true
+          pid=
+          python3 scripts/groq_mock_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          python3 scripts/groq_benchmark.py --mode mock --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          python3 scripts/p16_exam_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          python3 scripts/p17_journey_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          python3 scripts/p18_speech_quality_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          python3 scripts/p20_validation_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          /tmp/medicare-test-venv/bin/python scripts/p23_health_records_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          /tmp/medicare-test-venv/bin/python scripts/p24_companion_acceptance_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          dotnet run --project tests/MediCareAI.Tests/MediCareAI.Tests.csproj -c Release
+          /tmp/medicare-test-venv/bin/python scripts/p25_reminders_followup_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          /tmp/medicare-test-venv/bin/python scripts/p26_reliability_capacity_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          /tmp/medicare-test-venv/bin/python scripts/p27_ble_scale_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+          /tmp/medicare-test-venv/bin/python scripts/p27_dual_esp32_smoke.py --api-dll src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll
+      - name: Verify dotnet publish and standalone ASP.NET Core hosting of wwwroot
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          pub_dir="$temp/publish"
+          trap 'if [[ -n "${pub_pid:-}" ]]; then kill "$pub_pid" 2>/dev/null || true; fi; cat "$temp/publish-server.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          dotnet publish src/MediCareAI.Api/MediCareAI.Api.csproj -c Release -o "$pub_dir"
+          test -f "$pub_dir/wwwroot/index.html"
+          test -f "$pub_dir/wwwroot/vendor/signalr.min.js"
+          test -f "$pub_dir/wwwroot/vendor/SIGNALR-NOTICE.md"
+          test -f "$pub_dir/wwwroot/models/yaraani-character.glb"
+          test -f "$pub_dir/wwwroot/models/YARAANI-MODEL-PROVENANCE.md"
+          export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
+          export MEDICARE_ADMIN_USERNAME=admin
+          export MEDICARE_ADMIN_PASSWORD=$(openssl rand -hex 16)
+          export MEDICARE_USER_USERNAME=operator
+          export MEDICARE_USER_PASSWORD=$(openssl rand -hex 16)
+          export MEDICARE_DB_PATH="$temp/publish-medicare.db"
+          (cd /tmp && exec dotnet "$pub_dir/MediCareAI.Api.dll" --urls http://127.0.0.1:5105) >> "$temp/publish-server.log" 2>&1 &
+          pub_pid=$!
           for i in {1..30}; do
-            if curl -fsS http://127.0.0.1:5100/health >/dev/null; then break; fi
+            if curl -fsS http://127.0.0.1:5105/health >/dev/null 2>&1; then break; fi
             sleep 1
           done
-          pwsh -NoProfile -File scripts/smoke.ps1
+          /tmp/medicare-test-venv/bin/python scripts/wwwroot_smoke.py \
+            --base-url http://127.0.0.1:5105 \
+            --admin-user "$MEDICARE_ADMIN_USERNAME" \
+            --admin-password "$MEDICARE_ADMIN_PASSWORD" \
+            --user-name "$MEDICARE_USER_USERNAME" \
+            --user-password "$MEDICARE_USER_PASSWORD"
+          MEDICARE_TEST_USER="$MEDICARE_USER_USERNAME" \
+          MEDICARE_TEST_PASS="$MEDICARE_USER_PASSWORD" \
+          MEDICARE_TEST_ADMIN="$MEDICARE_ADMIN_USERNAME" \
+          MEDICARE_TEST_ADMIN_PASS="$MEDICARE_ADMIN_PASSWORD" \
+            python3 scripts/voice_ws_smoke.py http://127.0.0.1:5105
+          kill "$pub_pid"
+          wait "$pub_pid" || true
+          pub_pid=
+          /tmp/medicare-test-venv/bin/python scripts/conversation_memory_smoke.py "$pub_dir/MediCareAI.Api.dll"
+      - name: R05 SQLite backward compatibility from R01 (0558fa9b) to published Clean Architecture build
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          r01_dir="$temp/r01"
+          pub_dir="$temp/publish"
+          db_path="$temp/r05-compat.db"
+          state_file="$temp/r05-state.json"
+          export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
+          export MEDICARE_DB_PATH="$db_path"
+          trap 'if [[ -n "${srv_pid:-}" ]]; then kill "$srv_pid" 2>/dev/null || true; fi; git worktree remove --force "$r01_dir" 2>/dev/null || true; cat "$temp/r01.log" 2>/dev/null || true; cat "$temp/r05.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          wait_ready() {
+            for i in {1..30}; do
+              if curl -fsS http://127.0.0.1:5109/health >/dev/null 2>&1; then return; fi
+              sleep 1
+            done
+            return 1
+          }
+          # 1. Seed SQLite DB using the real R01 binary at SHA 0558fa9b37b42a39fcd837adc399f6220619f283
+          git worktree add --detach "$r01_dir" 0558fa9b37b42a39fcd837adc399f6220619f283
+          dotnet build "$r01_dir/src/MediCareAI.Api/MediCareAI.Api.csproj" -c Release
+          dotnet "$r01_dir/src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll" --urls http://127.0.0.1:5109 >> "$temp/r01.log" 2>&1 &
+          srv_pid=$!
+          wait_ready
+          python3 scripts/r05_db_compat_smoke.py \
+            --phase seed-r01 \
+            --base-url http://127.0.0.1:5109 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --db-path "$db_path" \
+            --state-file "$state_file"
+          kill "$srv_pid"
+          wait "$srv_pid" || true
+          srv_pid=
+          git worktree remove --force "$r01_dir"
+
+          # 2. Publish current Clean Architecture API and open the exact R01 DB standalone from /tmp
+          dotnet publish src/MediCareAI.Api/MediCareAI.Api.csproj -c Release -o "$pub_dir"
+          (cd /tmp && exec dotnet "$pub_dir/MediCareAI.Api.dll" --urls http://127.0.0.1:5109) >> "$temp/r05.log" 2>&1 &
+          srv_pid=$!
+          wait_ready
+          python3 scripts/r05_db_compat_smoke.py \
+            --phase verify-and-extend \
+            --base-url http://127.0.0.1:5109 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --db-path "$db_path" \
+            --state-file "$state_file"
+          kill "$srv_pid"
+          wait "$srv_pid" || true
+          srv_pid=
+
+          # 3. Restart published binary and confirm persistence + SQLite integrity across restart
+          (cd /tmp && exec dotnet "$pub_dir/MediCareAI.Api.dll" --urls http://127.0.0.1:5109) >> "$temp/r05.log" 2>&1 &
+          srv_pid=$!
+          wait_ready
+          python3 scripts/r05_db_compat_smoke.py \
+            --phase verify-restart \
+            --base-url http://127.0.0.1:5109 \
+            --admin-key "$MEDICARE_ADMIN_KEY" \
+            --db-path "$db_path" \
+            --state-file "$state_file"
+          kill "$srv_pid"
+          wait "$srv_pid" || true
+          srv_pid=
+      - name: P09-A HTTPS, WSS SignalR, MQTT TLS, RBAC and Playwright E2E tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          temp=$(mktemp -d)
+          trap 'if [[ -n "${sec_pid:-}" ]]; then kill "$sec_pid" 2>/dev/null || true; fi; cat "$temp/secure-server.log" 2>/dev/null || true; rm -rf "$temp"' EXIT
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=MediCareAI Test CA" \
+            -addext "basicConstraints=critical,CA:TRUE" \
+            -addext "keyUsage=critical,keyCertSign,cRLSign" \
+            -keyout "$temp/ca.key" -out "$temp/ca.pem" >/dev/null 2>&1
+          cat > "$temp/san.cnf" <<'EOF'
+          [req]
+          distinguished_name = dn
+          req_extensions = v3_req
+          prompt = no
+          [dn]
+          CN = 127.0.0.1
+          [v3_req]
+          subjectAltName = IP:127.0.0.1,DNS:localhost
+          basicConstraints = CA:FALSE
+          keyUsage = digitalSignature, keyEncipherment
+          extendedKeyUsage = serverAuth
+          EOF
+          openssl req -newkey rsa:2048 -nodes -keyout "$temp/server.key" -out "$temp/server.csr" -config "$temp/san.cnf" >/dev/null 2>&1
+          openssl x509 -req -in "$temp/server.csr" -CA "$temp/ca.pem" -CAkey "$temp/ca.key" -CAcreateserial \
+            -out "$temp/server.pem" -days 1 -extensions v3_req -extfile "$temp/san.cnf" >/dev/null 2>&1
+          export MEDICARE_ADMIN_KEY=$(openssl rand -hex 32)
+          export MEDICARE_ADMIN_USERNAME=admin
+          export MEDICARE_ADMIN_PASSWORD=$(openssl rand -hex 16)
+          export MEDICARE_USER_USERNAME=operator
+          export MEDICARE_USER_PASSWORD=$(openssl rand -hex 16)
+          export MEDICARE_NETWORK_MODE=lan-demo
+          export MEDICARE_LAN_ALLOWED_CIDRS="127.0.0.1/32,192.168.50.0/24"
+          export MEDICARE_TLS_CA_PATH="$temp/ca.pem"
+          export MEDICARE_TLS_CERT_PATH="$temp/server.pem"
+          export MEDICARE_TLS_KEY_PATH="$temp/server.key"
+          export MEDICARE_MQTT_ENABLED=true
+          export MEDICARE_MQTT_TLS_ENABLED=true
+          export MEDICARE_MQTT_TLS_PORT=8883
+          export MEDICARE_DEVICE_ONLINE_SECONDS=5
+          export MEDICARE_DB_PATH="$temp/secure-medicare.db"
+          export MEDICARE_API_DLL="src/MediCareAI.Api/bin/Release/net10.0/MediCareAI.Api.dll"
+          export MEDICARE_SECURE_URL="https://127.0.0.1:5443"
+          dotnet "$MEDICARE_API_DLL" --urls https://127.0.0.1:5443 >> "$temp/secure-server.log" 2>&1 &
+          sec_pid=$!
+          for i in {1..30}; do
+            if curl -fsS --cacert "$temp/ca.pem" https://127.0.0.1:5443/health >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          /tmp/medicare-test-venv/bin/python scripts/security_smoke.py
+          /tmp/medicare-test-venv/bin/python scripts/wwwroot_smoke.py \
+            --base-url https://127.0.0.1:5443 \
+            --ca-cert "$temp/ca.pem" \
+            --admin-user "$MEDICARE_ADMIN_USERNAME" \
+            --admin-password "$MEDICARE_ADMIN_PASSWORD" \
+            --user-name "$MEDICARE_USER_USERNAME" \
+            --user-password "$MEDICARE_USER_PASSWORD"
+          mkdir -p "${{ runner.temp }}/r03-ui-screenshots"
+          /tmp/medicare-test-venv/bin/python tests/wwwroot/e2e_playwright.py \
+            --base-url https://127.0.0.1:5443 \
+            --ignore-https-errors \
+            --admin-user "$MEDICARE_ADMIN_USERNAME" \
+            --admin-password "$MEDICARE_ADMIN_PASSWORD" \
+            --user-name "$MEDICARE_USER_USERNAME" \
+            --user-password "$MEDICARE_USER_PASSWORD" \
+            --screenshot-dir "${{ runner.temp }}/r03-ui-screenshots"
+      - name: Upload R04 Vanilla RTL UI screenshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: r04-wwwroot-ui-screenshots
+          path: ${{ runner.temp }}/r03-ui-screenshots/*.png
+          if-no-files-found: error

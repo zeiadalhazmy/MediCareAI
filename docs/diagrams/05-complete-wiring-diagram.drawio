@@ -1,0 +1,80 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mxfile host="app.diagrams.net" modified="2026-12-29T21:00:00.000Z" agent="MediCareAI-P30-D01" version="24.7.17">
+  <diagram id="p30-d01-05" name="05 - Complete Wiring Diagram">
+    <mxGraphModel dx="1422" dy="794" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1680" pageHeight="1188" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="n2" value="&lt;b&gt;05 — مخطط التوصيلات الكامل Wiring Diagram (COM5 + COM13)&lt;/b&gt;&lt;br/&gt;خريطة التوصيلات الموحدة لكامل عتاد مشروع يرعاني المعتمدة في P30" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#08767B;strokeColor=#054D52;strokeWidth=2;fontColor=#FFFFFF;fontSize=13;fontFamily=Segoe UI;fontStyle=1;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="40" y="20" width="1600" height="65" as="geometry"/>
+        </mxCell>
+        <mxCell id="n3" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F0FDFA;strokeColor=#0D9488;strokeWidth=2;fontColor=#0F172A;fontSize=12;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="40" y="110" width="770" height="690" as="geometry"/>
+        </mxCell>
+        <mxCell id="n4" value="" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFBEB;strokeColor=#B45309;strokeWidth=2;fontColor=#0F172A;fontSize=12;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=1;" vertex="1" parent="1">
+          <mxGeometry x="840" y="110" width="800" height="690" as="geometry"/>
+        </mxCell>
+        <mxCell id="n5" value="&lt;b&gt;ESP32 #1 (COM5)&lt;/b&gt;&lt;br/&gt;GPIO21/22 I2C&lt;br/&gt;GPIO27 HW-511&lt;br/&gt;GPIO32/35 HC-SR04&lt;br/&gt;GPIO18/19/23 LEDs&lt;br/&gt;GPIO25 Buzzer&lt;br/&gt;BLE Radio" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0F172A;strokeColor=#334155;strokeWidth=2;fontColor=#FFFFFF;fontSize=11;fontFamily=Segoe UI;fontStyle=1;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="310" y="160" width="220" height="440" as="geometry"/>
+        </mxCell>
+        <mxCell id="n6" value="&lt;b&gt;MLX90614 + MAX30100&lt;/b&gt;&lt;br/&gt;3.3V · GND · SDA · SCL" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#312E81;strokeColor=#4338CA;strokeWidth=2;fontColor=#FFFFFF;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="60" y="160" width="200" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="n7" value="&lt;b&gt;HW-511&lt;/b&gt;&lt;br/&gt;3.3V · GND · OUT→GPIO27" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0C4A6E;strokeColor=#0284C7;strokeWidth=2;fontColor=#FFFFFF;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="60" y="320" width="200" height="90" as="geometry"/>
+        </mxCell>
+        <mxCell id="n8" value="&lt;b&gt;HC-SR04 + مقسّم جهد&lt;/b&gt;&lt;br/&gt;5V · TRIG→32 · ECHO→مقسّم→35&lt;br/&gt;(قيم المقاومات غير مؤكدة)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#1E3A8A;strokeColor=#1D4ED8;strokeWidth=2;fontColor=#FFFFFF;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="60" y="440" width="200" height="140" as="geometry"/>
+        </mxCell>
+        <mxCell id="n9" value="&lt;b&gt;3× LEDs + Active Buzzer&lt;/b&gt;&lt;br/&gt;GPIO18/19/23 (مقاومات غير مؤكدة)&lt;br/&gt;GPIO25 Buzzer → GND" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#ECFDF5;strokeColor=#16A34A;strokeWidth=2;fontColor=#0F172A;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="580" y="180" width="200" height="200" as="geometry"/>
+        </mxCell>
+        <mxCell id="n10" value="&lt;b&gt;IF_B2A Scale&lt;/b&gt;&lt;br/&gt;BLE لاسلكي FFF0/FFF1&lt;br/&gt;kg-only · بطاريات ذاتية" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#F0F9FF;strokeColor=#0284C7;strokeWidth=2;fontColor=#0F172A;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="580" y="430" width="200" height="130" as="geometry"/>
+        </mxCell>
+        <mxCell id="n11" value="&lt;b&gt;ESP32 #2 (COM13)&lt;/b&gt;&lt;br/&gt;GPIO26 DAC2 (MAX_DAC=16)&lt;br/&gt;GPIO18 PWM 25 kHz&lt;br/&gt;GPIO19 NC&lt;br/&gt;GPIO34 MAX4466 (مستثنى)&lt;br/&gt;Common GND" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#0F172A;strokeColor=#334155;strokeWidth=2;fontColor=#FFFFFF;fontSize=11;fontFamily=Segoe UI;fontStyle=1;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="870" y="160" width="220" height="410" as="geometry"/>
+        </mxCell>
+        <mxCell id="n12" value="&lt;b&gt;2× LM386 Amplifiers&lt;/b&gt;&lt;br/&gt;IN مشترك من GPIO26&lt;br/&gt;VCC من 5V منفصل (R05)&lt;br/&gt;Common GND" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#1E3A8A;strokeColor=#1D4ED8;strokeWidth=2;fontColor=#FFFFFF;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="1160" y="160" width="220" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="n13" value="&lt;b&gt;2× Independent Speakers&lt;/b&gt;&lt;br/&gt;سماعة #1 + سماعة #2&lt;br/&gt;(Ω/W غير مؤكدة)" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FFFFFF;strokeColor=#334155;strokeWidth=2;fontColor=#0F172A;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="1430" y="160" width="180" height="180" as="geometry"/>
+        </mxCell>
+        <mxCell id="n14" value="&lt;b&gt;4× Audio-Reactive LEDs (Parallel)&lt;/b&gt;&lt;br/&gt;GPIO18 → R1..R4 (غير مؤكدة) → LED1..LED4 → Common GND" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FDF2F8;strokeColor=#DB2777;strokeWidth=2;fontColor=#0F172A;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="1160" y="400" width="450" height="170" as="geometry"/>
+        </mxCell>
+        <mxCell id="n15" value="&lt;b&gt;تغذية 5V منفصلة (R05) + مستثنيات&lt;/b&gt;&lt;br/&gt;5V → LM386 VCC | GND مشترك فقط&lt;br/&gt;✕ MAX4466 وجهاز الضغط مستثنيان" style="rounded=1;whiteSpace=wrap;html=1;fillColor=#FEF2F2;strokeColor=#D92D20;strokeWidth=2;fontColor=#7F1D1D;fontSize=10;fontFamily=Segoe UI;fontStyle=0;align=center;verticalAlign=middle;dashed=0;" vertex="1" parent="1">
+          <mxGeometry x="870" y="620" width="350" height="120" as="geometry"/>
+        </mxCell>
+        <mxCell id="e16" value="3.3V/SDA/SCL" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#2563EB;strokeWidth=2;fontColor=#2563EB;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=classic;dashed=0;" edge="1" parent="1" source="n5" target="n6">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e17" value="GPIO27" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#0D9488;strokeWidth=2;fontColor=#0D9488;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n7" target="n5">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e18" value="5V/32/35" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#D92D20;strokeWidth=2;fontColor=#D92D20;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=classic;dashed=0;" edge="1" parent="1" source="n5" target="n8">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e19" value="18/19/23/25" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#16A34A;strokeWidth=2;fontColor=#16A34A;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n5" target="n9">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e20" value="BLE" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#0284C7;strokeWidth=2;fontColor=#0284C7;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=classic;dashed=1;" edge="1" parent="1" source="n5" target="n10">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e21" value="GPIO26 DAC2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#B45309;strokeWidth=2;fontColor=#B45309;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n11" target="n12">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e22" value="OUT1 / OUT2" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#B45309;strokeWidth=2;fontColor=#B45309;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n12" target="n13">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e23" value="GPIO18 PWM + GND" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#DB2777;strokeWidth=2;fontColor=#DB2777;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n11" target="n14">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+        <mxCell id="e24" value="5V منفصل" style="edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;jettySize=auto;html=1;strokeColor=#D92D20;strokeWidth=2;fontColor=#D92D20;fontSize=11;fontStyle=1;fontFamily=Segoe UI;labelBackgroundColor=#FFFFFF;endArrow=classic;startArrow=none;dashed=0;" edge="1" parent="1" source="n15" target="n12">
+          <mxGeometry relative="1" as="geometry"/>
+        </mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>

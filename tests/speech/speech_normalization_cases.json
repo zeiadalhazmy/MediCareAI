@@ -1,0 +1,202 @@
+[
+  {
+    "id": "neg_start_dot_celsius",
+    "lang": "ar",
+    "input": "-2.05°C",
+    "expectedCSharpJs": "سالب 2 فاصلة صفر 5 درجة مئوية",
+    "expectedPython": "سالب اثنان فاصلة صفر خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "neg_start_comma_celsius",
+    "lang": "ar",
+    "input": "-2,05°C",
+    "expectedCSharpJs": "سالب 2 فاصلة صفر 5 درجة مئوية",
+    "expectedPython": "سالب اثنان فاصلة صفر خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "neg_unicode_minus",
+    "lang": "ar",
+    "input": "−2.05°C",
+    "expectedCSharpJs": "سالب 2 فاصلة صفر 5 درجة مئوية",
+    "expectedPython": "سالب اثنان فاصلة صفر خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "neg_start_integer",
+    "lang": "ar",
+    "input": "-5",
+    "expectedCSharpJs": "سالب 5",
+    "expectedPython": "سالب خمسة",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "neg_mid_text_and_parens",
+    "lang": "ar",
+    "input": "القراءة: -0.05% و(-12.5°C)",
+    "expectedCSharpJs": "القراءة: سالب 0 فاصلة صفر 5 بالمئة و(سالب 12 فاصلة 5 درجة مئوية)",
+    "expectedPython": "القراءة: سالب صفر فاصلة صفر خمسة بالمئة و(سالب اثنا عشر فاصلة خمسة درجة مئوية)",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "signed_range_neg_to_pos",
+    "lang": "ar",
+    "input": "المدى -5-10°C",
+    "expectedCSharpJs": "المدى من سالب 5 إلى 10 درجة مئوية",
+    "expectedPython": "المدى من سالب خمسة إلى عشرة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "signed_range_neg_to_neg",
+    "lang": "ar",
+    "input": "-10--2°C",
+    "expectedCSharpJs": "من سالب 10 إلى سالب 2 درجة مئوية",
+    "expectedPython": "من سالب عشرة إلى سالب اثنان درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "signed_comma_decimal_range",
+    "lang": "ar",
+    "input": "-5,05 - 2,50°C",
+    "expectedCSharpJs": "من سالب 5 فاصلة صفر 5 إلى 2 فاصلة 50 درجة مئوية",
+    "expectedPython": "من سالب خمسة فاصلة صفر خمسة إلى اثنان فاصلة خمسون درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "positive_range_bpm",
+    "lang": "ar",
+    "input": "المدى 60-100 bpm",
+    "expectedCSharpJs": "المدى من 60 إلى 100 نبضة في الدقيقة",
+    "expectedPython": "المدى من ستون إلى مئة نبضة في الدقيقة",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "comma_decimal_zero_preserve",
+    "lang": "ar",
+    "input": "36,05°C",
+    "expectedCSharpJs": "36 فاصلة صفر 5 درجة مئوية",
+    "expectedPython": "ستة وثلاثون فاصلة صفر خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "comma_decimal_3digits_with_unit",
+    "lang": "ar",
+    "input": "36,005°C",
+    "expectedCSharpJs": "36 فاصلة صفر صفر 5 درجة مئوية",
+    "expectedPython": "ستة وثلاثون فاصلة صفر صفر خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "comma_decimal_leading_zero",
+    "lang": "ar",
+    "input": "0,005%",
+    "expectedCSharpJs": "0 فاصلة صفر صفر 5 بالمئة",
+    "expectedPython": "صفر فاصلة صفر صفر خمسة بالمئة",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "comma_thousands_vs_decimal_and_list",
+    "lang": "ar",
+    "input": "مشيت 1,000 خطوة وسجلت 36,05°C والقيم 36, 37",
+    "expectedCSharpJs": "مشيت 1000 خطوة وسجلت 36 فاصلة صفر 5 درجة مئوية والقيم 36, 37",
+    "expectedPython": "مشيت ألف خطوة وسجلت ستة وثلاثون فاصلة صفر خمسة درجة مئوية والقيم ستة وثلاثون, سبعة وثلاثون",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "comma_multi_group_thousands_and_dot",
+    "lang": "ar",
+    "input": "العدد 1,250,000 والقياس 1,250.05",
+    "expectedCSharpJs": "العدد 1250000 والقياس 1250 فاصلة صفر 5",
+    "expectedPython": "العدد مليون ومئتان وخمسون ألف والقياس ألف ومئتان وخمسون فاصلة صفر خمسة",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "arabic_indic_comma_and_thousands",
+    "lang": "ar",
+    "input": "١٬٠٠٠ خطوة وحرارة ٣٦,٠٥°C",
+    "expectedCSharpJs": "1000 خطوة وحرارة 36 فاصلة صفر 5 درجة مئوية",
+    "expectedPython": "ألف خطوة وحرارة ستة وثلاثون فاصلة صفر خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "spo2_vs_o2_semantic_distinction",
+    "lang": "ar",
+    "input": "SpO2: 98% بينما O2 هو الغاز وSpO₂ وO₂",
+    "expectedCSharpJs": "تشبع الأكسجين: 98 بالمئة بينما الأكسجين هو الغاز وتشبع الأكسجين والأكسجين",
+    "expectedPython": "تشبع الأكسجين: ثمانية وتسعون بالمئة بينما الأكسجين هو الغاز وتشبع الأكسجين والأكسجين",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "o2_preserves_co2_h2o2",
+    "lang": "ar",
+    "input": "CO2 وH2O2 وO2 وSpO2",
+    "expectedCSharpJs": "CO2 وH2O2 والأكسجين وتشبع الأكسجين",
+    "expectedPython": "CO2 وH2O2 والأكسجين وتشبع الأكسجين",
+    "requireNoDigitsInPython": false
+  },
+  {
+    "id": "long_fraction_dot",
+    "lang": "ar",
+    "input": "36.12345°C",
+    "expectedCSharpJs": "36 فاصلة 1 2 3 4 5 درجة مئوية",
+    "expectedPython": "ستة وثلاثون فاصلة واحد اثنان ثلاثة أربعة خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "long_fraction_comma",
+    "lang": "ar",
+    "input": "36,12345°C",
+    "expectedCSharpJs": "36 فاصلة 1 2 3 4 5 درجة مئوية",
+    "expectedPython": "ستة وثلاثون فاصلة واحد اثنان ثلاثة أربعة خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "long_fraction_with_zeros_and_sign",
+    "lang": "ar",
+    "input": "36.01234°C و-0.0005%",
+    "expectedCSharpJs": "36 فاصلة صفر 1 2 3 4 درجة مئوية وسالب 0 فاصلة صفر صفر صفر 5 بالمئة",
+    "expectedPython": "ستة وثلاثون فاصلة صفر واحد اثنان ثلاثة أربعة درجة مئوية وسالب صفر فاصلة صفر صفر صفر خمسة بالمئة",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "iso_date_not_range_or_negative",
+    "lang": "ar",
+    "input": "تاريخ 2026-12-26",
+    "expectedCSharpJs": "تاريخ 2026-12-26",
+    "expectedPython": "تاريخ ألفان وستة وعشرون-اثنا عشر-ستة وعشرون",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "significant_zeros_short_variants",
+    "lang": "ar",
+    "input": "36.0°C و36.50°C و36.005°C",
+    "expectedCSharpJs": "36 فاصلة 0 درجة مئوية و36 فاصلة 50 درجة مئوية و36 فاصلة صفر صفر 5 درجة مئوية",
+    "expectedPython": "ستة وثلاثون فاصلة صفر درجة مئوية وستة وثلاثون فاصلة خمسون درجة مئوية وستة وثلاثون فاصلة صفر صفر خمسة درجة مئوية",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "clinical_units_bmi_weight_bp_height",
+    "lang": "ar",
+    "input": "الوزن 68.4 kg وBMI 22.8 kg/m² والضغط 120/80 mmHg والطول 172 cm",
+    "expectedCSharpJs": "الوزن 68 فاصلة 4 كيلوغرام ومؤشر كتلة الجسم 22 فاصلة 8 كيلوغرام لكل متر مربع والضغط 120 على 80 مليمتر زئبق والطول 172 سنتيمتر",
+    "expectedPython": "الوزن ثمانية وستون فاصلة أربعة كيلوغرام ومؤشر كتلة الجسم اثنان وعشرون فاصلة ثمانية كيلوغرام لكل متر مربع والضغط مئة وعشرون على ثمانون مليمتر زئبق والطول مئة واثنان وسبعون سنتيمتر",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "vitals_temp_hr_spo2_spoken_ar",
+    "lang": "ar",
+    "input": "الحرارة 36.5°C والنبض 72 bpm والأكسجين 98%",
+    "expectedCSharpJs": "الحرارة 36 فاصلة 5 درجة مئوية والنبض 72 نبضة في الدقيقة والأكسجين 98 بالمئة",
+    "expectedPython": "الحرارة ستة وثلاثون فاصلة خمسة درجة مئوية والنبض اثنان وسبعون نبضة في الدقيقة والأكسجين ثمانية وتسعون بالمئة",
+    "requireNoDigitsInPython": true
+  },
+  {
+    "id": "en_signed_comma_spo2_o2_range_long_frac",
+    "lang": "en",
+    "input": "-2,05°C, SpO2 98%, O2 flow, -5-10°C, 36.12345°C, 1,000 steps",
+    "expectedCSharpJs": "minus 2.05 degrees Celsius, oxygen saturation 98 percent, oxygen flow, minus 5 to 10 degrees Celsius, 36.12345 degrees Celsius, 1000 steps",
+    "expectedPython": "-2,05°C, SpO2 98%, O2 flow, -5-10°C, 36.12345°C, 1,000 steps",
+    "requireNoDigitsInPython": false
+  }
+]

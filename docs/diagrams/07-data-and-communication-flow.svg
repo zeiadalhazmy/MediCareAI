@@ -1,0 +1,210 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1680 1188" width="1680" height="1188" role="img" aria-label="07 — مخطط تدفق البيانات والاتصالات (Data &amp; Communication Flow Diagram)">
+  <defs>
+    <style>
+      text { font-family: "Segoe UI", "Tahoma", "Arial", sans-serif; }
+      .mono { font-family: "Consolas", "Courier New", monospace; }
+      .ar { direction: rtl; unicode-bidi: embed; }
+    </style>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <path d="M 24 0 L 0 0 0 24" fill="none" stroke="#E2E8F0" stroke-width="0.7"/>
+    </pattern>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="0.10"/>
+    </filter>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0D9488"/>
+    </marker>
+    <marker id="arrow-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0284C7"/>
+    </marker>
+    <marker id="arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#D92D20"/>
+    </marker>
+    <marker id="arrow-orange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#EA580C"/>
+    </marker>
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1E293B"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#B45309"/>
+    </marker>
+    <marker id="arrow-pink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#DB2777"/>
+    </marker>
+    <linearGradient id="pcb-dark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1E293B"/><stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="metal-can" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#E2E8F0"/><stop offset="50%" stop-color="#CBD5E1"/><stop offset="100%" stop-color="#94A3B8"/>
+    </linearGradient>
+    <linearGradient id="hdr-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#054D52"/><stop offset="100%" stop-color="#08767B"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1680" height="1188" fill="#F8FAFC"/>
+  <rect x="16" y="16" width="1648" height="1156" rx="12" fill="url(#grid)" stroke="#94A3B8" stroke-width="2"/>
+  <rect x="24" y="24" width="1632" height="84" rx="10" fill="url(#hdr-grad)"/>
+  <text x="1632" y="58" text-anchor="start" fill="#FFFFFF" font-size="24" font-weight="800" class="ar">07 — مخطط تدفق البيانات والاتصالات (Data &amp; Communication Flow Diagram)</text>
+  <text x="1632" y="86" text-anchor="start" fill="#CCFBF1" font-size="13.5" font-weight="600" class="ar">المسار الكامل لزمن الاستجابة للمحادثة الصوتية الهجينة (4.58s TTFA) ومسار الفحص الشامل (4/4) مع بروتوكولات الأمان ومنع التكرار</text>
+  <rect x="42" y="37" width="320" height="58" rx="8" fill="#043A3E" stroke="#14B8A6" stroke-width="1.2"/>
+  <text x="56" y="57" fill="#5EEAD4" font-size="12" font-weight="700" class="mono">P30-D01-07  |  A3 LANDSCAPE  |  REV P30-D01</text>
+  <text x="56" y="75" fill="#FFFFFF" font-size="12.5" font-weight="700">07 — Data &amp; Communication Flow</text>
+  <text x="56" y="90" fill="#99F6E4" font-size="10.5" class="mono">MediCareAI / Yaraani  |  Base: f04a6aa7</text>
+  <rect x="44" y="132" width="1592" height="335" rx="14" fill="#FFFFFF" stroke="#08767B" stroke-width="2.4"/>
+  <rect x="44" y="132" width="1592" height="40" rx="14" fill="#08767B"/>
+  <text x="1612" y="158" text-anchor="start" fill="#FFFFFF" font-size="14.5" font-weight="800" class="ar">أولاً: تدفق المحادثة الصوتية الهجينة (Hybrid Audio Turn — الزمن الفعلي المقاس حتى أول صوت على السماعتين = 4.58 ثانية)</text>
+  <g filter="url(#shadow)">
+    <rect x="1345" y="200" width="260" height="170" rx="12" fill="#F0FDFA" stroke="#08767B" stroke-width="2"/>
+    <rect x="1345" y="200" width="260" height="34" rx="12" fill="#08767B"/>
+    <text x="1475" y="222" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">1) التقاط كلام المستخدم</text>
+    <text x="1475" y="256" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800">ميكروفون الهاتف / الحاسوب</text>
+    <text x="1475" y="284" text-anchor="middle" fill="#334155" font-size="11" class="ar">Pre-roll 700 ms + تعليق تلقائي</text>
+    <text x="1475" y="308" text-anchor="middle" fill="#334155" font-size="11" class="ar">أثناء القياس أو نطق الروبوت</text>
+    <text x="1475" y="332" text-anchor="middle" fill="#334155" font-size="11" class="ar">بث PCM16 عبر WSS /ws/voice</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1045" y="200" width="260" height="170" rx="12" fill="#F0F9FF" stroke="#0284C7" stroke-width="2"/>
+    <rect x="1045" y="200" width="260" height="34" rx="12" fill="#0284C7"/>
+    <text x="1175" y="222" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">2) التفريغ الصوتي المحلي</text>
+    <text x="1175" y="256" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800">Silero VAD + Faster-Whisper</text>
+    <text x="1175" y="284" text-anchor="middle" fill="#334155" font-size="11" class="ar">127.0.0.1:5109/stt (لا يغادر الجهاز)</text>
+    <text x="1175" y="308" text-anchor="middle" fill="#334155" font-size="11" class="ar">تكييف مفردات عربية ويمنية</text>
+    <text x="1175" y="332" text-anchor="middle" fill="#334155" font-size="11" class="ar">الزمن الفعلي المقاس: ~1.38 s</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="745" y="200" width="260" height="170" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+    <rect x="745" y="200" width="260" height="34" rx="12" fill="#D97706"/>
+    <text x="875" y="222" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">3) الفهم والذاكرة والذكاء</text>
+    <text x="875" y="256" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800">Policy + Memory + Groq SSE</text>
+    <text x="875" y="284" text-anchor="middle" fill="#334155" font-size="11" class="ar">طوارئ حتمية أولاً: ~25 ms</text>
+    <text x="875" y="308" text-anchor="middle" fill="#334155" font-size="11" class="ar">استرجاع ملخصات + آخر فحص للمالك</text>
+    <text x="875" y="332" text-anchor="middle" fill="#334155" font-size="11" class="ar">Groq gpt-oss-20b: ~0.63 s</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="445" y="200" width="260" height="170" rx="12" fill="#FAF5FF" stroke="#7C3AED" stroke-width="2"/>
+    <rect x="445" y="200" width="260" height="34" rx="12" fill="#7C3AED"/>
+    <text x="575" y="222" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">4) النطق التدريجي المتوازي</text>
+    <text x="575" y="256" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800">SpeechTextFormatter + SILMA</text>
+    <text x="575" y="284" text-anchor="middle" fill="#334155" font-size="11" class="ar">تطبيع أرقام + تشكيل انتقائي</text>
+    <text x="575" y="308" text-anchor="middle" fill="#334155" font-size="11" class="ar">تقسيم مقاطع متوازٍ (NFE=12, FP16)</text>
+    <text x="575" y="332" text-anchor="middle" fill="#334155" font-size="11" class="ar">TTFA محسّن -54.6% (~2.56 s)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="72" y="200" width="332" height="170" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="2"/>
+    <rect x="72" y="200" width="332" height="34" rx="12" fill="#059669"/>
+    <text x="238" y="222" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">5) البث والتشغيل الفيزيائي (COM13)</text>
+    <text x="238" y="256" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800">WSS /ws/device-audio (≤2048 B)</text>
+    <text x="238" y="284" text-anchor="middle" fill="#334155" font-size="11" class="ar">PcmAudioProcessor (280–3400Hz + AGC)</text>
+    <text x="238" y="308" text-anchor="middle" fill="#334155" font-size="11" class="ar">64 kHz DAC + NS 8/16 (MAX_DAC=16)</text>
+    <text x="238" y="332" text-anchor="middle" fill="#334155" font-size="11" class="ar">سماعتان LM386 + 4 ليدات (25kHz PWM)</text>
+  </g>
+  <path d="M 1345 285 L 1305 285" fill="none" stroke="#FFFFFF" stroke-width="6.800000000000001" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 1345 285 L 1305 285" fill="none" stroke="#0284C7" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-cyan)"/>
+  <path d="M 1045 285 L 1005 285" fill="none" stroke="#FFFFFF" stroke-width="6.800000000000001" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 1045 285 L 1005 285" fill="none" stroke="#0D9488" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <path d="M 745 285 L 705 285" fill="none" stroke="#FFFFFF" stroke-width="6.800000000000001" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 745 285 L 705 285" fill="none" stroke="#B45309" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-amber)"/>
+  <path d="M 445 285 L 404 285" fill="none" stroke="#FFFFFF" stroke-width="6.800000000000001" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 445 285 L 404 285" fill="none" stroke="#DB2777" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-pink)"/>
+  <rect x="72" y="392" width="1533" height="56" rx="10" fill="#FEF2F2" stroke="#EF4444" stroke-width="1.5"/>
+  <text x="838" y="416" text-anchor="middle" fill="#991B1B" font-size="12" font-weight="800" class="ar">مسار الإلغاء الفوري والعودة التلقائية (Interrupt &amp; Fallback):</text>
+  <text x="838" y="437" text-anchor="middle" fill="#7F1D1D" font-size="11.2" class="ar">عند الإلغاء يرسل الخادم audio_stop فيُوقف COM13 المؤقت ويطفئ الليدات الأربع فورًا ولا تُرسل المقاطع المتبقية؛ وعند انقطاع COM13 يعود الصوت تلقائيًا للمتصفح.</text>
+  <rect x="44" y="495" width="1592" height="365" rx="14" fill="#FFFFFF" stroke="#0D9488" stroke-width="2.4"/>
+  <rect x="44" y="495" width="1592" height="40" rx="14" fill="#0D9488"/>
+  <text x="1612" y="521" text-anchor="start" fill="#FFFFFF" font-size="14.5" font-weight="800" class="ar">ثانيًا: تدفق الفحص الصحي الشامل 4/4 والقياسات اللحظية (Guided Examination &amp; Telemetry Integrity Flow)</text>
+  <g filter="url(#shadow)">
+    <rect x="1345" y="562" width="260" height="180" rx="12" fill="#F0FDFA" stroke="#0D9488" stroke-width="2"/>
+    <rect x="1345" y="562" width="260" height="34" rx="12" fill="#0D9488"/>
+    <text x="1475" y="584" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">1) بدء الجلسة الموحّدة</text>
+    <text x="1475" y="618" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">POST /simulation/sessions</text>
+    <text x="1475" y="644" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">scope = full + sessionId</text>
+    <text x="1475" y="666" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">ربط بالمالك والمحطة station-01</text>
+    <text x="1475" y="688" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">تعليق ميكروفون المتصفح تلقائيًا</text>
+    <text x="1475" y="710" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">إرشاد صوتي على سماعتي COM13</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="1045" y="562" width="260" height="180" rx="12" fill="#EFF6FF" stroke="#2563EB" stroke-width="2"/>
+    <rect x="1045" y="562" width="260" height="34" rx="12" fill="#2563EB"/>
+    <text x="1175" y="584" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">2) اقتناء القياسات (COM5)</text>
+    <text x="1175" y="618" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">I2C + ISR + BLE Scale</text>
+    <text x="1175" y="644" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">حرارة السطح: HW-511 + MLX90614</text>
+    <text x="1175" y="666" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">النبض/SpO2: MAX30100 (14.2mA)</text>
+    <text x="1175" y="688" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">المسافة: HC-SR04 (تموضع)</text>
+    <text x="1175" y="710" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">الوزن: IF_B2A (دورة صعود جديدة)</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="745" y="562" width="260" height="180" rx="12" fill="#ECFDF5" stroke="#059669" stroke-width="2"/>
+    <rect x="745" y="562" width="260" height="34" rx="12" fill="#059669"/>
+    <text x="875" y="584" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">3) النقل الآمن (MQTT TLS)</text>
+    <text x="875" y="618" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">Port 8883 + X-Device-Key</text>
+    <text x="875" y="644" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">تشفير TLS بشهادة CA محلية</text>
+    <text x="875" y="666" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">إرفاق measurementId فريد</text>
+    <text x="875" y="688" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">رفض القراءات القديمة وخارج النطاق</text>
+    <text x="875" y="710" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">عدم حفظ الوزن خارج جلسة نشطة</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="445" y="562" width="260" height="180" rx="12" fill="#FFFBEB" stroke="#D97706" stroke-width="2"/>
+    <rect x="445" y="562" width="260" height="34" rx="12" fill="#D97706"/>
+    <text x="575" y="584" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">4) التثبيت والتحقق (SQLite)</text>
+    <text x="575" y="618" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">measurement_dedup + WAL</text>
+    <text x="575" y="644" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">منع التكرار (409 عند التعارض)</text>
+    <text x="575" y="666" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">حساب BMI عند توفر الطول</text>
+    <text x="575" y="688" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">تقييم اكتمال الجلسة 4/4</text>
+    <text x="575" y="710" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">عزل كامل لحساب المالك</text>
+  </g>
+  <g filter="url(#shadow)">
+    <rect x="72" y="562" width="332" height="180" rx="12" fill="#FDF2F8" stroke="#DB2777" stroke-width="2"/>
+    <rect x="72" y="562" width="332" height="34" rx="12" fill="#DB2777"/>
+    <text x="238" y="584" text-anchor="middle" fill="#FFFFFF" font-size="12.5" font-weight="800" class="ar">5) الدفع اللحظي والتقرير</text>
+    <text x="238" y="618" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">SignalR + COM13 + History</text>
+    <text x="238" y="644" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">دفع فوري عبر /hubs/simulation</text>
+    <text x="238" y="666" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">نطق النتائج الأربعة عبر SILMA→COM13</text>
+    <text x="238" y="688" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">حفظ التقرير والمقارنة بالسجل الصحي</text>
+    <text x="238" y="710" text-anchor="middle" fill="#334155" font-size="10.8" class="ar">استئناف الاستماع تلقائيًا بعد الإكمال</text>
+  </g>
+  <path d="M 1345 652 L 1305 652" fill="none" stroke="#FFFFFF" stroke-width="6.800000000000001" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 1345 652 L 1305 652" fill="none" stroke="#0D9488" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <path d="M 1045 652 L 1005 652" fill="none" stroke="#FFFFFF" stroke-width="6.800000000000001" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 1045 652 L 1005 652" fill="none" stroke="#16A34A" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-teal)"/>
+  <path d="M 745 652 L 705 652" fill="none" stroke="#FFFFFF" stroke-width="6.800000000000001" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 745 652 L 705 652" fill="none" stroke="#B45309" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-amber)"/>
+  <path d="M 445 652 L 404 652" fill="none" stroke="#FFFFFF" stroke-width="6.800000000000001" stroke-linejoin="round" stroke-linecap="round" opacity="0.85"/>
+  <path d="M 445 652 L 404 652" fill="none" stroke="#DB2777" stroke-width="3.6" stroke-linejoin="round" stroke-linecap="round" marker-end="url(#arrow-pink)"/>
+  <rect x="72" y="766" width="1533" height="72" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.6"/>
+  <text x="838" y="792" text-anchor="middle" fill="#047857" font-size="12.5" font-weight="800" class="ar">دليل ميداني حقيقي موثّق (P28 — جلسة الفحص الشامل 7c946c7a):</text>
+  <text x="838" y="818" text-anchor="middle" fill="#065F46" font-size="12" font-weight="700" class="mono">Surface Temp: 32.6 °C  |  Pulse: 66 bpm  |  SpO2: 94 %  |  Weight: 59.55 kg (IF_B2A LCD = 59.55 kg, Δ = 0.00 kg)</text>
+  <g filter="url(#shadow)">
+    <rect x="44" y="886" width="1592" height="260" rx="14" fill="#FFFFFF" stroke="#64748B" stroke-width="1.8"/>
+    <rect x="44" y="886" width="1592" height="36" rx="14" fill="#0F172A"/>
+    <text x="1612" y="910" text-anchor="start" fill="#FFFFFF" font-size="13.5" font-weight="800" class="ar">ملخص منافذ وبروتوكولات الاتصال الفعلية في النظام (Ports, Protocols &amp; Security Controls)</text>
+    <text x="1605" y="944" text-anchor="end" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">HTTPS / REST + SignalR</text>
+    <text x="1315" y="944" text-anchor="end" fill="#0369A1" font-size="11" font-weight="700" class="mono">5443 (LAN) / 5100 (Loopback)</text>
+    <text x="1030" y="944" text-anchor="start" fill="#0F766E" font-size="11.5" font-weight="700" class="ar">المتصفح/الهاتف ↔ الخادم</text>
+    <text x="720" y="944" text-anchor="start" fill="#334155" font-size="11.2" class="ar">TLS + كوكي HttpOnly; SameSite=Strict + CSRF Same-Origin + CIDR RFC1918</text>
+    <rect x="58" y="958" width="1564" height="30" rx="5" fill="#F8FAFC"/>
+    <text x="1605" y="977" text-anchor="end" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">WSS /ws/voice</text>
+    <text x="1315" y="977" text-anchor="end" fill="#0369A1" font-size="11" font-weight="700" class="mono">5443 (TLS)</text>
+    <text x="1030" y="977" text-anchor="start" fill="#0F766E" font-size="11.5" font-weight="700" class="ar">ميكروفون المتصفح ↔ الخادم</text>
+    <text x="720" y="977" text-anchor="start" fill="#334155" font-size="11.2" class="ar">بث PCM16 في الوضع الهجين + كوكي جلسة مصادق + حماية الصدى</text>
+    <text x="1605" y="1010" text-anchor="end" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">WSS /ws/device-audio</text>
+    <text x="1315" y="1010" text-anchor="end" fill="#0369A1" font-size="11" font-weight="700" class="mono">5443 (TLS)</text>
+    <text x="1030" y="1010" text-anchor="start" fill="#0F766E" font-size="11.5" font-weight="700" class="ar">الخادم ↔ ESP32 #2 (COM13)</text>
+    <text x="720" y="1010" text-anchor="start" fill="#334155" font-size="11.2" class="ar">مفتاح جهاز X-Device-Key + إطارات ≤2048 B + audio_stop فوري</text>
+    <rect x="58" y="1024" width="1564" height="30" rx="5" fill="#F8FAFC"/>
+    <text x="1605" y="1043" text-anchor="end" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">MQTT TLS Broker</text>
+    <text x="1315" y="1043" text-anchor="end" fill="#0369A1" font-size="11" font-weight="700" class="mono">8883 (TLS)</text>
+    <text x="1030" y="1043" text-anchor="start" fill="#0F766E" font-size="11.5" font-weight="700" class="ar">ESP32 #1 (COM5) ↔ الخادم</text>
+    <text x="720" y="1043" text-anchor="start" fill="#334155" font-size="11.2" class="ar">MQTTnet.Server 5.2.0 + X-Device-Key + measurementId لمنع التكرار</text>
+    <text x="1605" y="1076" text-anchor="end" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">Local Speech Worker HTTP</text>
+    <text x="1315" y="1076" text-anchor="end" fill="#0369A1" font-size="11" font-weight="700" class="mono">127.0.0.1:5109 (Loopback)</text>
+    <text x="1030" y="1076" text-anchor="start" fill="#0F766E" font-size="11.5" font-weight="700" class="ar">الخادم ↔ Python Worker</text>
+    <text x="720" y="1076" text-anchor="start" fill="#334155" font-size="11.2" class="ar">معزول محليًا على الجهاز فقط — لا يغادر الصوت الخام الحاسوب</text>
+    <rect x="58" y="1090" width="1564" height="30" rx="5" fill="#F8FAFC"/>
+    <text x="1605" y="1109" text-anchor="end" fill="#0F172A" font-size="11.5" font-weight="800" class="mono">BLE GATT Wireless</text>
+    <text x="1315" y="1109" text-anchor="end" fill="#0369A1" font-size="11" font-weight="700" class="mono">Radio 2.4 GHz (FFF0/FFF1)</text>
+    <text x="1030" y="1109" text-anchor="start" fill="#0F766E" font-size="11.5" font-weight="700" class="ar">IF_B2A Scale ↔ ESP32 #1</text>
+    <text x="720" y="1109" text-anchor="start" fill="#334155" font-size="11.2" class="ar">ارتباط NVS دائم + Checksum + 0xAA مستقر + kg-only</text>
+  </g>
+</svg>

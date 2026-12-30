@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/MediCareAI.Api/MediCareAI.Api.csproj" />
+    <Project Path="src/MediCareAI.Application/MediCareAI.Application.csproj" />
+    <Project Path="src/MediCareAI.Domain/MediCareAI.Domain.csproj" />
+    <Project Path="src/MediCareAI.Infrastructure/MediCareAI.Infrastructure.csproj" />
+  </Folder>
+</Solution>

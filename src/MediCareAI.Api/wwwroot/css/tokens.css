@@ -1,0 +1,130 @@
+/*
+ * Yaraani 2.0 (يرعاني — نرعاك بين أهلك) Unified Design System Tokens
+ * Healthcare-oriented palette: Deep Teal, Warm Alabaster, Deep Navy & Soft Mint.
+ * WCAG AA+ contrast for elderly readability, offline-only (zero CDN), strict CSP, RTL-first.
+ */
+:root {
+  /* Brand & palette */
+  --yr-teal-800: #054d52;
+  --yr-teal-700: #066166;
+  --yr-teal-600: #08767b;
+  --yr-teal-500: #119397;
+  --yr-teal-100: #d1ece8;
+  --yr-teal-50: #eaf7f5;
+
+  --yr-navy-900: #0b212e;
+  --yr-navy-800: #153447;
+  --yr-navy-700: #244a60;
+
+  --yr-mint-500: #18a88b;
+  --yr-mint-300: #7be0ca;
+  --yr-mint-100: #dcf6ef;
+  --yr-mint-50: #f2fbf8;
+
+  --yr-bg: #f3f8f8;
+  --yr-surface: #ffffff;
+  --yr-surface-warm: #f9fcfc;
+  --yr-surface-subtle: #eef5f5;
+  --yr-border: #d0e0e3;
+  --yr-border-strong: #aec8ce;
+
+  /* High-contrast text (WCAG AA+ >= 7:1 primary, >= 5.5:1 secondary) */
+  --yr-text: #0b212e;
+  --yr-text-secondary: #395566;
+  --yr-text-muted: #4b6778;
+
+  /* Semantic healthcare states (WCAG AA+ contrast) */
+  --yr-ok: #0c6844;
+  --yr-ok-bg: #e5f6ee;
+  --yr-ok-border: #a9dec6;
+
+  --yr-info: #095361;
+  --yr-info-bg: #e4f3f6;
+  --yr-info-border: #addce5;
+
+  --yr-warn: #854406;
+  --yr-warn-bg: #fef4de;
+  --yr-warn-border: #f0ce82;
+
+  --yr-danger: #99191d;
+  --yr-danger-bg: #fdebec;
+  --yr-danger-border: #f3b1b5;
+
+  /* Typography — Arabic-first readable scale for all ages */
+  --yr-font-sans: 'Tajawal', 'Cairo', 'Segoe UI', 'Tahoma', 'Arial', system-ui, sans-serif;
+  --yr-font-mono: ui-monospace, 'Cascadia Code', Consolas, monospace;
+  --yr-text-xs: 0.8rem;
+  --yr-text-sm: 0.88rem;
+  --yr-text-base: 0.98rem;
+  --yr-text-lg: 1.15rem;
+  --yr-text-xl: 1.42rem;
+  --yr-text-2xl: 1.72rem;
+
+  /* Spacing, touch targets & radii */
+  --yr-space-1: 4px;
+  --yr-space-2: 8px;
+  --yr-space-3: 12px;
+  --yr-space-4: 16px;
+  --yr-space-5: 20px;
+  --yr-space-6: 24px;
+  --yr-touch-min: 44px;
+
+  --yr-radius-sm: 10px;
+  --yr-radius-md: 14px;
+  --yr-radius-lg: 20px;
+  --yr-radius-xl: 26px;
+  --yr-radius-pill: 999px;
+
+  /* Calm, layered elevation */
+  --yr-shadow-sm: 0 2px 8px rgba(11, 33, 46, 0.05);
+  --yr-shadow-md: 0 8px 24px rgba(11, 33, 46, 0.08);
+  --yr-shadow-lg: 0 18px 44px rgba(11, 33, 46, 0.13);
+
+  /* Motion */
+  --yr-dur-fast: 140ms;
+  --yr-dur-base: 220ms;
+  --yr-ease: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* Legacy variable aliases for management view compatibility */
+  --bg: var(--yr-bg);
+  --surface: var(--yr-surface);
+  --surface-subtle: var(--yr-surface-warm);
+  --border: var(--yr-border);
+  --text: var(--yr-text);
+  --muted: var(--yr-text-secondary);
+  --primary: var(--yr-teal-600);
+  --primary-hover: var(--yr-teal-700);
+  --success: var(--yr-ok);
+  --success-bg: var(--yr-ok-bg);
+  --info: var(--yr-info);
+  --info-bg: var(--yr-info-bg);
+  --warn: var(--yr-warn);
+  --warn-bg: var(--yr-warn-bg);
+  --danger: var(--yr-danger);
+  --danger-bg: var(--yr-danger-bg);
+  --neutral-bg: var(--yr-surface-subtle);
+  --radius: var(--yr-radius-md);
+  --shadow: var(--yr-shadow-sm);
+}
+
+html,
+body {
+  overflow-x: clip;
+}
+
+/* Unified WCAG keyboard focus ring across every interactive control */
+:where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
+  outline: 2.5px solid var(--yr-teal-600);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
